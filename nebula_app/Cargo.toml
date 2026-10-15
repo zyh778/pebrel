@@ -144,6 +144,8 @@ winit = { version = "0.30.9", default-features = false, features = ["rwh_06", "s
 global-hotkey = "0.8.0"
 getrandom = "0.3.3"
 regex = "1.13.1"
+# 资源监控复用锁文件中已有的系统指标库，不扫描进程或引入常驻服务。
+sysinfo = { version = "=0.31.4", default-features = false, features = ["system", "network", "disk"] }
 # `image` 被 GPUI 壳的壁纸、文档 tab、行内图片、数学视图无条件使用，必须是
 # 无条件依赖；此前按 `cfg(not(target_os = "macos"))` 排除会让 macOS 目标在
 # 编译期找不到 crate（2026-09-02 交叉 check 首个暴露的问题）。
