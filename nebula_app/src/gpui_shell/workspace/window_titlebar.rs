@@ -96,6 +96,36 @@ fn title_bar_frame() -> gpui::Div {
     })
 }
 
+/// 系统已提供窗口按钮时，只绘制应用工具栏，同时保留空白处拖窗和双击最大化。
+fn system_decorated_toolbar(window: &mut Window, cx: &mut App) -> gpui::Stateful<gpui::Div> {
+    let moving = window.use_state(cx, |_, _| false);
+    h_flex()
+        .id("workspace-system-titlebar")
+        .debug_selector(|| "workspace-system-titlebar".to_owned())
+        .w_full()
+        .flex_shrink_0()
+        .pl_3()
+        .border_b_1()
+        .border_color(cx.theme().title_bar_border)
+        .bg(cx.theme().tokens.title_bar)
+        .on_double_click(|_, window, _| window.zoom_window())
+        .on_mouse_down_out(window.listener_for(&moving, |moving, _, _, _| *moving = false))
+        .on_mouse_down(
+            MouseButton::Left,
+            window.listener_for(&moving, |moving, _, _, _| *moving = true),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            window.listener_for(&moving, |moving, _, _, _| *moving = false),
+        )
+        .on_mouse_move(window.listener_for(&moving, |moving, _, window, _| {
+            if *moving {
+                *moving = false;
+                window.start_window_move();
+            }
+        }))
+}
+
 impl NebulaWorkspace {
     pub(super) fn render_window_title_bar(
         &self,
@@ -106,21 +136,37 @@ impl NebulaWorkspace {
         let top_tabs = self.tabs_position == nebula_settings::TabsPositionName::Top;
         let native_layout = crate::platform::window_chrome::layout(window);
         let title_bar_height = effective_title_bar_height(self.density, native_layout);
-        let bar = TitleBar::new()
-            .h(px(title_bar_height))
-            .when(!settings_active, |bar| bar.bg(gpui::transparent_black()).border_b_0())
-            .when(settings_active, |bar| {
-                bar.border_b_1().border_color(crate::gpui_shell::theme::settings_hairline(cx))
-            })
-            .when(top_tabs && native_layout.is_none(), |bar| {
-                bar.pl(px(top_tabs::TOP_TAB_LEFT_INSET))
-            })
-            .when(top_tabs, |bar| bar.child(self.render_top_title_bar(settings_active, window, cx)))
-            .when(!top_tabs, |bar| bar.child(self.render_sidebar_title_bar(settings_active, cx)));
-
-        // AppKit owns both the control group and its geometry. Read the live
-        // frames so system layout, resize and full-screen transitions agree.
-        let bar = if let Some((_, inset)) = native_layout { bar.pl(px(inset)) } else { bar };
+        let content = if top_tabs {
+            self.render_top_title_bar(settings_active, window, cx)
+        } else {
+            self.render_sidebar_title_bar(settings_active, cx)
+        };
+        // Ubuntu 的系统标题栏已包含窗口按钮，内部仅保留工具栏；客户端装饰仍使用原组件。
+        let bar = if crate::platform::window_chrome::uses_system_title_bar(window) {
+            system_decorated_toolbar(window, cx)
+                .h(px(title_bar_height))
+                .when(!settings_active, |bar| bar.bg(gpui::transparent_black()).border_b_0())
+                .when(settings_active, |bar| {
+                    bar.border_color(crate::gpui_shell::theme::settings_hairline(cx))
+                })
+                .when(top_tabs, |bar| bar.pl(px(top_tabs::TOP_TAB_LEFT_INSET)))
+                .child(content)
+                .into_any_element()
+        } else {
+            let bar = TitleBar::new()
+                .h(px(title_bar_height))
+                .when(!settings_active, |bar| bar.bg(gpui::transparent_black()).border_b_0())
+                .when(settings_active, |bar| {
+                    bar.border_b_1().border_color(crate::gpui_shell::theme::settings_hairline(cx))
+                })
+                .when(top_tabs && native_layout.is_none(), |bar| {
+                    bar.pl(px(top_tabs::TOP_TAB_LEFT_INSET))
+                })
+                .child(content);
+            // AppKit 控件及其位置继续由系统拥有，保留原有窗口控件布局。
+            let bar = if let Some((_, inset)) = native_layout { bar.pl(px(inset)) } else { bar };
+            bar.into_any_element()
+        };
 
         title_bar_frame()
             .debug_selector(|| "workspace-titlebar".to_owned())
@@ -141,8 +187,14 @@ mod tests {
     struct DocumentWindow(Entity<TextViewState>);
 
     impl Render for DocumentWindow {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            v_flex().size_full().child(title_bar_frame().child(TitleBar::new().h(px(48.0)))).child(
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // 选择测试复用实际平台的工具栏，覆盖去掉重复窗口按钮后的拖窗路径。
+            let bar = if crate::platform::window_chrome::uses_system_title_bar(window) {
+                system_decorated_toolbar(window, cx).h(px(48.0)).into_any_element()
+            } else {
+                TitleBar::new().h(px(48.0)).into_any_element()
+            };
+            v_flex().size_full().child(title_bar_frame().child(bar)).child(
                 div()
                     .debug_selector(|| "titlebar-selection-document".to_owned())
                     .child(TextView::new(&self.0).selectable(true)),

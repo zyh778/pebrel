@@ -41,3 +41,8 @@ pub(crate) fn layout(_window: &Window) -> Option<(f32, f32)> {
         None
     }
 }
+
+/// Linux 使用系统标题栏时，应用工具栏不再重复绘制最小化、最大化和关闭按钮。
+pub(crate) fn uses_system_title_bar(window: &Window) -> bool {
+    cfg!(target_os = "linux") && matches!(window.window_decorations(), gpui::Decorations::Server)
+}
