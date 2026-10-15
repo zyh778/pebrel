@@ -128,11 +128,27 @@ def run(app: ResolvedApp, root: Path, require_tray: bool) -> dict:
     settings = ctx.config_dir / "pebrel_settings.txt"
     text = settings.read_text().replace("keep_session=0", "keep_session=1").replace("tray=0", "tray=1")
     text = text.replace("windowing_behavior=use_new", "windowing_behavior=use_existing")
-    text += "silent_start=0\nquick_terminal_hotkey=ctrl+win+t\nquick_terminal_mode=existing\n"
+    text += "silent_start=1\nquick_terminal_hotkey=ctrl+win+t\nquick_terminal_mode=existing\n"
     settings.write_text(text)
     report = {}
     try:
-        ctx.start()
+        cold_id = f"pebrel-cold-{os.getpid()}-{time.monotonic_ns()}_TIME0"
+        spawn = ctx._spawn_process
+
+        def cold_launch(command, env):
+            """只给本次冷启动附加桌面启动 ID，不改父进程环境。"""
+            env["DESKTOP_STARTUP_ID"] = cold_id
+            return spawn(command, env)
+
+        ctx._spawn_process = cold_launch
+        try:
+            with StartupCompletion(cold_id) as completion:
+                ctx.start(explicit_working_directory=False)
+                wait_for(completion.completed, "Silent cold launch did not complete startup",
+                         timeout=2.0)
+        finally:
+            ctx._spawn_process = spawn
+        report["silent_cold_startup_completion"] = "passed"
         assert ctx.process is not None
         pid = ctx.process.pid
 
@@ -144,6 +160,8 @@ def run(app: ResolvedApp, root: Path, require_tray: bool) -> dict:
             return result.stdout.split()
 
         original = wait_for(windows, "No native Pebrel window")[0]
+        # 无窗口管理器时首窗可能仍被映射；通知完成不应依赖 show=false 的实现。
+        report["cold_launch_activation_ms"] = relaunch_native(ctx, original)
         desktop_root = Path(__file__).resolve().parents[2] / "packaging/linux"
         wmclass = native("xprop", "-id", original, "WM_CLASS")
         classes = re.findall(r'"([^"]*)"', wmclass)

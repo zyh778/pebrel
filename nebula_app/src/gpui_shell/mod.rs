@@ -233,6 +233,9 @@ pub fn run_shell(
             initial_command,
             shell_id,
         );
+        // 静默首窗不会产生可见映射，初始化完成后也必须结束 Dock 的启动等待。
+        #[cfg(target_os = "linux")]
+        crate::platform::startup::complete_desktop_startup();
     });
     crate::tray::shutdown();
     crate::ai_hook::shutdown();
