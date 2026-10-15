@@ -3,6 +3,7 @@
 use super::*;
 use crate::i18n::Message;
 use crate::saved_commands::BUILTIN_GROUP_ID;
+use crate::saved_commands::builtins::Category;
 use gpui::{Anchor, AnyElement, DismissEvent, Point, anchored, deferred};
 use gpui_component::menu::PopupMenuItem;
 
@@ -61,12 +62,24 @@ impl NebulaWorkspace {
         groups
     }
 
+    /// 内置分类只存在于导航状态，用户分组和命令搬移仍由 SavedCommands 持有。
+    pub(super) fn builtin_command_category(&self) -> Option<Category> {
+        self.command_manager_group.as_deref().and_then(Category::from_group_id)
+    }
+
+    /// 分类目录返回内置根目录，其余目录返回全部命令，鼠标和键盘共用该路径。
+    pub(super) fn leave_command_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = self.builtin_command_category().map(|_| BUILTIN_GROUP_ID.to_owned());
+        self.enter_command_group(parent, window, cx);
+    }
+
     pub(super) fn command_manager_rows(&self, cx: &App) -> Vec<ManagerRow> {
         let input = self.command_manager_input.read(cx).value();
         let query = input.trim();
         if query.len() > MAX_SEARCH_BYTES {
             return Vec::new();
         }
+        let builtin_root = self.command_manager_group.as_deref() == Some(BUILTIN_GROUP_ID);
         let mut rows = self
             .filtered_saved_commands(cx)
             .into_iter()
@@ -90,6 +103,25 @@ impl NebulaWorkspace {
                     rows.push(ManagerRow::Folder { id, name, count });
                 }
             }
+        } else if builtin_root && query.is_empty() {
+            let available = self.available_saved_commands(cx);
+            let language = crate::gpui_shell::config::ui_language(cx);
+            for category in Category::ALL {
+                let count = available
+                    .iter()
+                    .filter(|command| {
+                        self.saved_commands.group_for(&command.id) == Some(BUILTIN_GROUP_ID)
+                            && Category::for_command(&command.id) == Some(category)
+                    })
+                    .count();
+                if count > 0 {
+                    rows.push(ManagerRow::Folder {
+                        id: category.group_id().into(),
+                        name: category.name(language).into(),
+                        count,
+                    });
+                }
+            }
         }
         rows
     }
@@ -101,7 +133,8 @@ impl NebulaWorkspace {
         cx: &mut Context<Self>,
     ) {
         if id.as_ref().is_some_and(|id| {
-            !self.command_groups(cx).iter().any(|(group, _)| group.as_ref() == Some(id))
+            Category::from_group_id(id).is_none()
+                && !self.command_groups(cx).iter().any(|(group, _)| group.as_ref() == Some(id))
         }) {
             return;
         }
@@ -119,12 +152,16 @@ impl NebulaWorkspace {
 
     pub(super) fn render_command_group_navigation(&self, cx: &mut Context<Self>) -> AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let name = self
-            .command_groups(cx)
-            .into_iter()
-            .find(|(group, _)| *group == self.command_manager_group)
-            .map(|(_, name)| name)
-            .unwrap_or_default();
+        let category = self.builtin_command_category();
+        let parent = category.map(|_| BUILTIN_GROUP_ID);
+        let name =
+            category.map(|category| category.name(language).to_owned()).unwrap_or_else(|| {
+                self.command_groups(cx)
+                    .into_iter()
+                    .find(|(group, _)| *group == self.command_manager_group)
+                    .map(|(_, name)| name)
+                    .unwrap_or_default()
+            });
         let hover = cx.theme().list_hover;
         h_flex()
             .id("saved-command-group-back")
@@ -140,19 +177,25 @@ impl NebulaWorkspace {
             .hover(move |row| row.bg(hover))
             .active(move |row| row.bg(hover))
             .role(gpui::Role::Button)
-            .aria_label(language.text(Message::CommandsBackToRoot))
-            .on_click(cx.listener(|this, _, window, cx| this.enter_command_group(None, window, cx)))
+            .aria_label(language.text(if category.is_some() {
+                Message::CommandsBackToBuiltins
+            } else {
+                Message::CommandsBackToRoot
+            }))
+            .on_click(cx.listener(|this, _, window, cx| this.leave_command_group(window, cx)))
             .drag_over::<CommandDrag>(move |row, _, _, _| row.bg(hover))
-            .on_drop(cx.listener(|this, command: &CommandDrag, window, cx| {
+            .on_drop(cx.listener(move |this, command: &CommandDrag, window, cx| {
                 cx.stop_propagation();
-                this.move_command_to_group(&command.id, None, window, cx);
+                this.move_command_to_group(&command.id, parent, window, cx);
             }))
             .child(Icon::new(IconName::ChevronLeft).xsmall())
-            .child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(language.text(Message::CommandsRoot)),
-            )
+            .child(div().text_color(cx.theme().muted_foreground).child(language.text(
+                if category.is_some() {
+                    Message::CommandsBuiltinGroup
+                } else {
+                    Message::CommandsRoot
+                },
+            )))
             .child(
                 Icon::new(IconName::ChevronRight).xsmall().text_color(cx.theme().muted_foreground),
             )
@@ -222,7 +265,9 @@ impl NebulaWorkspace {
         let active = cx.theme().list_active;
         let muted = cx.theme().muted_foreground;
         let selected = index == self.command_manager_selection.cursor;
-        let delete_id = Some(id.clone());
+        // 分类来自静态目录，仅供导航，不允许写入用户分组或删除分类本身。
+        let virtual_category = Category::from_group_id(&id).is_some();
+        let delete_id = (!virtual_category).then(|| id.clone());
         let click_id = id.clone();
         let language = crate::gpui_shell::config::ui_language(cx);
         h_flex()
@@ -245,11 +290,14 @@ impl NebulaWorkspace {
             .when(selected, |row| row.bg(active))
             .when(!selected, |row| row.hover(move |row| row.bg(hover)))
             .active(move |row| row.bg(active))
-            .drag_over::<CommandDrag>(move |row, _, _, _| row.bg(active))
-            .on_drop(cx.listener(move |this, command: &CommandDrag, window, cx| {
-                cx.stop_propagation();
-                this.move_command_to_group(&command.id, Some(&id), window, cx);
-            }))
+            .when(!virtual_category, |row| {
+                row.drag_over::<CommandDrag>(move |row, _, _, _| row.bg(active)).on_drop(
+                    cx.listener(move |this, command: &CommandDrag, window, cx| {
+                        cx.stop_propagation();
+                        this.move_command_to_group(&command.id, Some(&id), window, cx);
+                    }),
+                )
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.enter_command_group(Some(click_id.clone()), window, cx);
             }))

@@ -118,17 +118,24 @@ impl NebulaWorkspace {
     }
 
     fn filtered_saved_commands(&self, cx: &App) -> Vec<crate::saved_commands::SavedCommand> {
+        use crate::saved_commands::{BUILTIN_GROUP_ID, builtins::Category};
         let value = self.command_manager_input.read(cx).value();
         let query = value.trim();
         if query.len() > MAX_SEARCH_BYTES {
             return Vec::new();
         }
+        let category = self.builtin_command_category();
         let commands = self
             .available_saved_commands(cx)
             .into_iter()
             .filter(|command| {
-                if let Some(group) = self.command_manager_group.as_deref() {
+                if let Some(category) = category {
+                    self.saved_commands.group_for(&command.id) == Some(BUILTIN_GROUP_ID)
+                        && Category::for_command(&command.id) == Some(category)
+                } else if let Some(group) = self.command_manager_group.as_deref() {
                     self.saved_commands.group_for(&command.id) == Some(group)
+                        // 内置根目录只展示分类入口和自定义条目，批量选择必须与可见命令一致。
+                        && (group != BUILTIN_GROUP_ID || !query.is_empty() || Category::for_command(&command.id).is_none())
                 } else {
                     !query.is_empty() || self.saved_commands.group_for(&command.id).is_none()
                 }
@@ -431,21 +438,27 @@ impl NebulaWorkspace {
                         return true;
                     };
                     let result = workspace.update(cx, |workspace, cx| {
+                        // 虚拟分类不写入存储；新增自定义命令保存在内置根目录并返回那里显示。
+                        let category = workspace.builtin_command_category().is_some();
+                        let group = if category {
+                            Some(crate::saved_commands::BUILTIN_GROUP_ID.to_owned())
+                        } else {
+                            workspace.command_manager_group.clone()
+                        };
                         let result = match save_id.as_deref() {
                             Some(id) => {
                                 workspace.saved_commands.update(id, &name, &command, append_enter)
                             },
                             None => workspace
                                 .saved_commands
-                                .insert_in_group(
-                                    &name,
-                                    &command,
-                                    append_enter,
-                                    workspace.command_manager_group.as_deref(),
-                                )
+                                .insert_in_group(&name, &command, append_enter, group.as_deref())
                                 .map(|_| ()),
                         };
                         if result.is_ok() {
+                            if category {
+                                workspace.command_manager_group = group;
+                                workspace.command_manager_selection.cursor = 0;
+                            }
                             cx.notify();
                         }
                         result
@@ -634,7 +647,7 @@ impl NebulaWorkspace {
                     },
                     "escape" => {
                         if this.command_manager_group.is_some() {
-                            this.enter_command_group(None, window, cx);
+                            this.leave_command_group(window, cx);
                         } else {
                             this.close_command_manager(window, cx);
                         }
@@ -644,7 +657,7 @@ impl NebulaWorkspace {
                         if this.command_manager_group.is_some()
                             && this.command_manager_input.read(cx).value().is_empty() =>
                     {
-                        this.enter_command_group(None, window, cx);
+                        this.leave_command_group(window, cx);
                         cx.stop_propagation();
                     },
                     _ => {},

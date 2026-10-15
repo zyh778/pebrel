@@ -50,6 +50,138 @@ fn open_manager(
     (workspace, cx)
 }
 
+/// 鼠标进入内置分类、目录内搜索与逐层返回不得修改用户存储或执行命令。
+#[gpui::test]
+fn builtin_categories_support_mouse_search_and_keyboard_navigation(cx: &mut TestAppContext) {
+    use crate::saved_commands::builtins::Category;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved_commands.json");
+    let saved = crate::saved_commands::SavedCommands::load_from(&path).unwrap();
+    let before = std::fs::read(&path).ok();
+    let (workspace, mut cx) = open_manager(saved, cx);
+    let folder = cx.debug_bounds("command-group-builtin").unwrap();
+    cx.simulate_click(folder.center(), Modifiers::default());
+    draw(&mut cx);
+    workspace.read_with(&cx, |this, cx| {
+        let rows = this.command_manager_rows(cx);
+        assert_eq!(rows.len(), Category::ALL.len());
+        assert!(rows.iter().all(|row| matches!(row, ManagerRow::Folder { .. })));
+    });
+    // 分类入口不是命令，“选择当前列表”不能选中目录下尚未显示的模板。
+    let mode = cx.debug_bounds("command-select-mode").unwrap();
+    cx.simulate_click(mode.center(), Modifiers::default());
+    draw(&mut cx);
+    let select = cx.debug_bounds("command-select-visible").unwrap();
+    cx.simulate_click(select.center(), Modifiers::default());
+    draw(&mut cx);
+    workspace.read_with(&cx, |this, _| assert!(this.command_manager_selection.ids.is_empty()));
+    let mode = cx.debug_bounds("command-select-mode").unwrap();
+    cx.simulate_click(mode.center(), Modifiers::default());
+    draw(&mut cx);
+    let folder = cx.debug_bounds("command-group-builtin-category:conda").unwrap();
+    assert!(cx.debug_bounds("delete-command-group-builtin-category:conda").is_none());
+    cx.simulate_click(folder.center(), Modifiers::default());
+    draw(&mut cx);
+    workspace.read_with(&cx, |this, cx| {
+        assert_eq!(this.builtin_command_category(), Some(Category::Conda));
+        assert!(
+            this.filtered_saved_commands(cx)
+                .iter()
+                .all(|row| Category::for_command(&row.id) == Some(Category::Conda))
+        );
+        assert!(this.tabs.is_empty());
+    });
+    cx.simulate_input("conda env list");
+    draw(&mut cx);
+    workspace.read_with(&cx, |this, cx| {
+        let rows = this.filtered_saved_commands(cx);
+        assert!(rows.iter().any(|row| row.id == "builtin:conda_list"));
+        assert!(rows.iter().all(|row| Category::for_command(&row.id) == Some(Category::Conda)));
+    });
+    cx.simulate_keystrokes("escape");
+    draw(&mut cx);
+    workspace.read_with(&cx, |this, _| {
+        assert_eq!(
+            this.command_manager_group.as_deref(),
+            Some(crate::saved_commands::BUILTIN_GROUP_ID)
+        )
+    });
+    cx.simulate_keystrokes("enter");
+    draw(&mut cx);
+    workspace.read_with(&cx, |this, _| {
+        assert_eq!(this.builtin_command_category(), Some(Category::Algorithm));
+        assert!(this.tabs.is_empty(), "进入目录不得执行命令");
+    });
+    let back = cx.debug_bounds("saved-command-group-back").unwrap();
+    cx.simulate_click(back.center(), Modifiers::default());
+    draw(&mut cx);
+    cx.simulate_keystrokes("escape");
+    draw(&mut cx);
+    workspace.read_with(&cx, |this, _| {
+        assert!(this.command_manager_group.is_none() && this.command_manager_open)
+    });
+    assert_eq!(std::fs::read(&path).ok(), before, "浏览分类不应写入分组元数据");
+}
+
+/// 升级目录和恢复内置命令不能覆盖用户已经做出的命令搬移。
+#[gpui::test]
+fn builtin_categories_preserve_explicit_moves_and_restore_deleted_recipes(cx: &mut TestAppContext) {
+    use crate::saved_commands::builtins::Category;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved_commands.json");
+    let mut saved = crate::saved_commands::SavedCommands::load_from(&path).unwrap();
+    saved.create_group("Project").unwrap();
+    let group = saved.groups()[0].id.clone();
+    saved.move_to_group("builtin:conda_list", Some(&group)).unwrap();
+    saved.remove("builtin:gpu_metrics").unwrap();
+    saved.restore_builtin_commands().unwrap();
+    assert_eq!(saved.group_for("builtin:conda_list"), Some(group.as_str()));
+    let (workspace, mut cx) = open_manager(saved, cx);
+    workspace.update_in(&mut cx, |this, window, cx| {
+        this.enter_command_group(Some(Category::Conda.group_id().into()), window, cx);
+        assert!(this.filtered_saved_commands(cx).iter().all(|row| row.id != "builtin:conda_list"));
+        this.enter_command_group(Some(Category::Gpu.group_id().into()), window, cx);
+        assert!(this.filtered_saved_commands(cx).iter().any(|row| row.id == "builtin:gpu_metrics"));
+    });
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("builtin-category:"));
+}
+
+/// 在分类页新增自定义命令时使用真实保存对话框，虚拟目录不能进入持久化文件。
+#[gpui::test]
+fn adding_custom_command_in_a_builtin_category_returns_to_builtin_root(cx: &mut TestAppContext) {
+    use crate::saved_commands::{BUILTIN_GROUP_ID, builtins::Category};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved_commands.json");
+    let saved = crate::saved_commands::SavedCommands::load_from(&path).unwrap();
+    let (workspace, mut cx) = open_manager(saved, cx);
+    workspace.update_in(&mut cx, |this, window, cx| {
+        this.enter_command_group(Some(Category::Conda.group_id().into()), window, cx);
+        this.open_saved_command_editor(None, window, cx);
+    });
+    draw(&mut cx);
+    cx.simulate_input("Inspect environment");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("conda info");
+    draw(&mut cx);
+    let save = cx.debug_bounds("saved-command-save").unwrap();
+    cx.simulate_click(save.center(), Modifiers::default());
+    draw(&mut cx);
+    let saved = crate::saved_commands::SavedCommands::load_from(&path).unwrap();
+    let command = saved.commands().iter().find(|row| row.name == "Inspect environment").unwrap();
+    assert_eq!(command.command, "conda info");
+    assert_eq!(saved.group_for(&command.id), Some(BUILTIN_GROUP_ID));
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("builtin-category:"));
+    workspace.read_with(&cx, |this, cx| {
+        assert_eq!(this.command_manager_group.as_deref(), Some(BUILTIN_GROUP_ID));
+        assert!(
+            this.command_manager_rows(cx)
+                .iter()
+                .any(|row| matches!(row, ManagerRow::Command(row) if row.id == command.id))
+        );
+        assert!(this.tabs.is_empty());
+    });
+}
+
 #[gpui::test]
 fn batch_selection_never_runs_commands_and_cancel_keeps_the_store(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -294,6 +426,10 @@ fn builtin_delete_can_be_cancelled_and_stays_deleted_after_reopening(cx: &mut Te
     let folder = cx.debug_bounds("command-group-builtin").unwrap();
     cx.simulate_click(folder.center(), Modifiers::default());
     draw(&mut cx);
+    // 命令现在位于分类目录内，继续从真实删除按钮验证原有取消和持久化合同。
+    let folder = cx.debug_bounds("command-group-builtin-category:conda").unwrap();
+    cx.simulate_click(folder.center(), Modifiers::default());
+    draw(&mut cx);
     let deleted_id =
         workspace.read_with(&cx, |this, cx| this.filtered_saved_commands(cx)[0].id.clone());
     assert!(deleted_id.starts_with("builtin:"));
@@ -322,8 +458,11 @@ fn builtin_delete_can_be_cancelled_and_stays_deleted_after_reopening(cx: &mut Te
     let folder = cx.debug_bounds("command-group-builtin").unwrap();
     cx.simulate_click(folder.center(), Modifiers::default());
     draw(&mut cx);
+    let folder = cx.debug_bounds("command-group-builtin-category:conda").unwrap();
+    cx.simulate_click(folder.center(), Modifiers::default());
+    draw(&mut cx);
     workspace.read_with(&cx, |this, cx| {
-        assert!(this.filtered_saved_commands(cx).iter().all(|row| row.id != deleted_id));
+        assert!(this.filtered_saved_commands(cx).iter().all(|row| row.id != deleted_id))
     });
     let saved = crate::saved_commands::SavedCommands::load_from(&path).unwrap();
     assert!(

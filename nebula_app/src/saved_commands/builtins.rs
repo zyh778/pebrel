@@ -3,6 +3,9 @@
 use super::SavedCommand;
 use crate::i18n::{Message, UiLanguage};
 
+mod catalog;
+pub(crate) use catalog::Category;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CommandPlatform {
     Windows,
@@ -12,7 +15,8 @@ pub(crate) enum CommandPlatform {
 
 pub(crate) fn commands(language: UiLanguage, platform: CommandPlatform) -> Vec<SavedCommand> {
     use CommandPlatform::*;
-    let mut commands = Vec::new();
+    // 常用查询与诊断优先显示，安装和项目工作流模板随后追加。
+    let mut commands = catalog::commands(language, platform);
     if platform == Windows {
         commands.push(SavedCommand {
             id: "builtin:docker_install_windows".into(),
@@ -181,7 +185,11 @@ mod tests {
     fn recipes_are_unique_reviewable_and_platform_specific() {
         for platform in [CommandPlatform::Windows, CommandPlatform::Mac, CommandPlatform::Posix] {
             let rows = commands(UiLanguage::EnUs, platform);
-            assert!(rows.len() <= 13, "keep the builtin catalog small");
+            // 扩展后的目录按用途检查覆盖，避免旧总数上限阻止已要求的新分类。
+            for category in Category::ALL {
+                assert!(rows.iter().any(|row| Category::for_command(&row.id) == Some(category)));
+            }
+            assert!(rows.iter().all(|row| Category::for_command(&row.id).is_some()));
             let ids: std::collections::HashSet<_> = rows.iter().map(|row| &row.id).collect();
             assert_eq!(ids.len(), rows.len());
             assert!(rows.iter().all(|row| !row.append_enter && !row.command.contains('\n')));
@@ -192,5 +200,59 @@ mod tests {
             assert!(rows.iter().any(|row| row.command == "conda create -n dev python=3.12"));
             assert!(rows.iter().any(|row| row.command == "docker compose up -d --build"));
         }
+    }
+
+    /// 科学计算模板保持稳定 ID，并按平台提供本机可用的监控语法。
+    #[test]
+    fn scientific_and_monitoring_recipes_cover_native_platforms() {
+        for platform in [CommandPlatform::Windows, CommandPlatform::Mac, CommandPlatform::Posix] {
+            let rows = commands(UiLanguage::ZhCn, platform);
+            for id in [
+                "conda_list",
+                "conda_packages",
+                "conda_clone",
+                "python_profile",
+                "gpu_torch_env",
+                "monitor_memory",
+                "disk_usage",
+                "network_listen",
+                "git_status",
+            ] {
+                assert!(
+                    rows.iter().any(|row| row.id == format!("builtin:{id}")),
+                    "{platform:?}: {id}"
+                );
+            }
+            let cpu = rows.iter().find(|row| row.id == "builtin:monitor_cpu").unwrap();
+            assert_eq!(
+                cpu.command.starts_with("powershell "),
+                platform == CommandPlatform::Windows
+            );
+            assert_eq!(
+                rows.iter().any(|row| row.command.starts_with("nvidia-smi")),
+                platform != CommandPlatform::Mac
+            );
+            assert_eq!(
+                rows.iter().any(|row| row.command.starts_with("torchrun ")),
+                platform == CommandPlatform::Posix
+            );
+            assert!(rows.iter().all(|row| !row.append_enter));
+        }
+    }
+
+    /// 虚拟目录和命令使用不同 ID，未知目录与自定义命令不应误归类。
+    #[test]
+    fn category_ids_are_unique_and_only_registered_groups_are_accepted() {
+        let ids = Category::ALL.map(|category| category.group_id());
+        assert_eq!(
+            ids.into_iter().collect::<std::collections::HashSet<_>>().len(),
+            Category::ALL.len()
+        );
+        for category in Category::ALL {
+            assert_eq!(Category::from_group_id(category.group_id()), Some(category));
+        }
+        assert!(Category::from_group_id("builtin-category:unknown").is_none());
+        assert!(Category::from_group_id("builtin:conda_list").is_none());
+        assert!(Category::for_command("user-command").is_none());
     }
 }
