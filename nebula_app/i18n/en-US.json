@@ -1,4 +1,23 @@
 {
+  "resource_monitor": {
+    "title": "Resources",
+    "local_machine": "Local machine",
+    "waiting_connection": "Waiting for an SSH connection",
+    "loading": "Sampling…",
+    "unavailable": "Resource information is unavailable. Retrying automatically.",
+    "unsupported": "Remote monitoring requires Linux with /proc support.",
+    "retry": "Retry now",
+    "cpu": "CPU",
+    "memory": "Memory",
+    "swap": "Swap",
+    "swap_disabled": "Swap not enabled",
+    "network": "Network total",
+    "upload": "Upload",
+    "download": "Download",
+    "disks": "Disks",
+    "no_disks": "No filesystem data",
+    "refresh_interval": "Updates about every 2 seconds"
+  },
   "tray": {
     "show": "Show Pebrel",
     "quit": "Quit"

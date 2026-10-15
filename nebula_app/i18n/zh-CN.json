@@ -1,4 +1,23 @@
 {
+  "resource_monitor": {
+    "title": "资源监控",
+    "local_machine": "本机",
+    "waiting_connection": "等待 SSH 会话就绪",
+    "loading": "正在采样…",
+    "unavailable": "暂时无法读取资源信息，正在自动重试。",
+    "unsupported": "远端监控需要支持 /proc 的 Linux 系统。",
+    "retry": "立即重试",
+    "cpu": "CPU",
+    "memory": "内存",
+    "swap": "交换空间",
+    "swap_disabled": "交换空间未启用",
+    "network": "网络合计",
+    "upload": "上传",
+    "download": "下载",
+    "disks": "磁盘",
+    "no_disks": "暂无文件系统数据",
+    "refresh_interval": "约每 2 秒更新"
+  },
   "tray": {
     "show": "显示 Pebrel",
     "quit": "退出"

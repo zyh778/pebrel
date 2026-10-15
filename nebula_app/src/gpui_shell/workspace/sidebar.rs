@@ -2,6 +2,16 @@ use super::*;
 use crate::gpui_shell::widgets::toolbar_button;
 use crate::i18n::Message;
 
+mod resources;
+
+/// 左栏分区的临时状态由侧栏拥有，不扩散监控实现到主工作区。
+#[derive(Default)]
+pub(super) struct SidebarSections {
+    /// 只折叠 TABS 分区，不改变整个左栏或资源监控区的开关。
+    pub(super) tabs_collapsed: bool,
+    resources: resources::ResourcePanel,
+}
+
 /// 折叠箭头的固定布局槽。图标是 SVG，不应借任一字体的 advance 决定留白。
 const TABS_DISCLOSURE_SLOT_W: f32 = 24.0;
 
@@ -673,7 +683,7 @@ impl NebulaWorkspace {
                                     .flex_shrink_0()
                                     .items_center()
                                     .child(
-                                        Icon::new(if self.tabs_section_collapsed {
+                                        Icon::new(if self.sidebar_sections.tabs_collapsed {
                                             IconName::ChevronRight
                                         } else {
                                             IconName::ChevronDown
@@ -764,7 +774,8 @@ impl NebulaWorkspace {
                             ),
                     ),
             )
-            .child(self.render_tabs_section(items, cx));
+            .child(self.render_tabs_section(items, cx))
+            .child(self.render_resource_monitor(window, cx));
         self.spinner_visible.set(items_running.get());
         if items_running.get() {
             self.arm_activity_spinner_frame(window, cx);
@@ -776,7 +787,7 @@ impl NebulaWorkspace {
     /// 卷帘只裁剪槽位，视口高度在动画期间冻结，避免量到裁剪高后把溢出
     /// 列表锁成一行滚动区。
     fn toggle_tabs_section(&mut self, cx: &mut Context<Self>) {
-        self.tabs_section_collapsed = !self.tabs_section_collapsed;
+        self.sidebar_sections.tabs_collapsed = !self.sidebar_sections.tabs_collapsed;
         // 卷帘一动，菜单锚定的那一行就不在原处了。
         self.tab_menu = None;
         self.tabs_fold_armed = true;
@@ -804,7 +815,7 @@ impl NebulaWorkspace {
         I: IntoIterator,
         I::Item: IntoElement,
     {
-        let collapsed = self.tabs_section_collapsed;
+        let collapsed = self.sidebar_sections.tabs_collapsed;
         let list =
             self.wrap_tabs_scroll_list(items.into_iter().map(|item| item.into_any_element()), cx);
         if collapsed && !self.tabs_fold_frozen {

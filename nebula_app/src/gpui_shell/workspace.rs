@@ -624,8 +624,8 @@ pub struct NebulaWorkspace {
     settings_restore_sidebar_collapsed: Option<bool>,
     settings_restore_side_panel_open: bool,
     sidebar_collapsed: bool,
-    /// 只折叠 TABS 分区，不影响整个左栏；与旧壳分区标题的 chevron 同义。
-    tabs_section_collapsed: bool,
+    /// 侧栏模块统一拥有各分区的折叠与监控状态，工作区只负责组合。
+    sidebar_sections: sidebar::SidebarSections,
     /// 标签栏布局：默认沿用左侧栏；Top 将同一组 tab 放进标题栏。
     tabs_position: nebula_settings::TabsPositionName,
     density: nebula_settings::DensityName,
@@ -914,7 +914,7 @@ impl NebulaWorkspace {
             settings_restore_sidebar_collapsed: None,
             settings_restore_side_panel_open: false,
             sidebar_collapsed: false,
-            tabs_section_collapsed: false,
+            sidebar_sections: sidebar::SidebarSections::default(),
             tabs_position: runtime.tabs_position,
             density: runtime.density,
             sidebar_width,
