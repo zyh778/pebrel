@@ -17,8 +17,7 @@ impl Processor {
                 return (None, None);
             },
         };
-        let hotkey = combo
-            .parse::<HotKey>()
+        let hotkey = crate::display::keymap::parse_global_hotkey(combo)
             .unwrap_or_else(|_| HotKey::new(Some(HotKeyModifiers::CONTROL), Code::Backquote));
         match manager.register(hotkey) {
             Ok(()) => (Some(manager), Some(hotkey)),
@@ -59,8 +58,8 @@ impl Processor {
             self.quick_hotkey_combo.clear();
             return Ok(());
         }
-        let new_hotkey =
-            requested.parse::<HotKey>().map_err(|err| format!("快捷键格式无效：{err}"))?;
+        let new_hotkey = crate::display::keymap::parse_global_hotkey(requested)
+            .map_err(|err| format!("快捷键格式无效：{err}"))?;
         if self.quick_hotkey == Some(new_hotkey) {
             self.quick_hotkey_combo = requested.to_owned();
             return Ok(());

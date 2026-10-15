@@ -352,6 +352,21 @@ fn parse_key_name(lower: &str) -> Option<BindingKey> {
     Some(BindingKey::Keycode { key, location: KeyLocation::Any })
 }
 
+/// 把设置页保存的 `win` 修饰键转换成 global-hotkey 使用的 `super` 别名。
+pub(crate) fn parse_global_hotkey(
+    combo: &str,
+) -> Result<global_hotkey::hotkey::HotKey, global_hotkey::hotkey::HotKeyParseError> {
+    let normalized = combo
+        .split('+')
+        .map(|part| {
+            let part = part.trim();
+            if part.eq_ignore_ascii_case("win") { "super" } else { part }
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    normalized.parse()
+}
+
 /// (mods, key) → 存储格式 `ctrl+shift+t`。捕获结果与 parse 往返一致。
 pub(crate) fn canonical_combo(mods: ModifiersState, key: &BindingKey) -> Option<String> {
     let mut out = String::new();
@@ -774,6 +789,21 @@ mod tests {
             let (mods, key) = parse_combo(combo).unwrap();
             assert_eq!(canonical_combo(mods, &key).as_deref(), Some(combo), "{combo}");
         }
+    }
+
+    /// 保存捕获结果后必须能交给实际注册器，并拒绝非法或空的组合键。
+    #[test]
+    fn captured_super_shortcuts_are_registrable_global_hotkeys() {
+        let (mods, key) = parse_combo("ctrl+win+t").unwrap();
+        let stored = canonical_combo(mods, &key).unwrap();
+        let parsed = parse_global_hotkey(&stored).unwrap();
+        assert_eq!(parsed.key, global_hotkey::hotkey::Code::KeyT);
+        assert!(parsed.mods.contains(global_hotkey::hotkey::Modifiers::CONTROL));
+        assert!(parsed.mods.contains(global_hotkey::hotkey::Modifiers::SUPER));
+        assert_eq!(parse_global_hotkey(" CTRL + WIN + t ").unwrap(), parsed);
+        assert_eq!(parse_global_hotkey("ctrl+super+t").unwrap(), parsed);
+        assert!(parse_global_hotkey("ctrl+win+invalid").is_err());
+        assert!(parse_global_hotkey("").is_err());
     }
 
     #[test]

@@ -114,8 +114,8 @@ async fn register(
 }
 
 fn preferred_trigger(combo: &str) -> Option<String> {
-    use global_hotkey::hotkey::{HotKey, Modifiers};
-    let key = combo.parse::<HotKey>().ok()?;
+    use global_hotkey::hotkey::Modifiers;
+    let key = crate::display::keymap::parse_global_hotkey(combo).ok()?;
     let mut parts = Vec::new();
     for (modifier, name) in [
         (Modifiers::CONTROL, "CTRL"),

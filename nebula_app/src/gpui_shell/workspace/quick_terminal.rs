@@ -137,7 +137,7 @@ fn register(manager: &GlobalHotKeyManager, combo: &str) -> Option<HotKey> {
     if combo.trim().is_empty() {
         return None;
     }
-    let hotkey = match combo.parse::<HotKey>() {
+    let hotkey = match crate::display::keymap::parse_global_hotkey(combo) {
         Ok(hotkey) => hotkey,
         Err(err) => {
             log::warn!("quick terminal hotkey {combo:?} is not a valid combo: {err}");
