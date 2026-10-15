@@ -175,6 +175,10 @@ notify-rust = "=4.18.0"
 # 原生菜单栏 / StatusNotifierItem，复用维护中的系统适配，避免第二套 GTK 事件循环。
 tray-icon = { version = "=0.25.1", default-features = false, features = ["ksni"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# 复用已在 GPUI 依赖树中的协议库，完成驻留进程转交后的 X11 启动通知。
+x11rb = { version = "0.13.2", default-features = false }
+
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 # GPUI 壳只把 winit 当类型库（EventLoopProxy / WindowId / ModifiersState），
 # 不启动它的事件循环；但 winit 在 Linux 上没有任何后端 feature 就拒绝编译

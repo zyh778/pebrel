@@ -243,8 +243,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             platform::startup::report_error(&error, true);
             return Err(error.into());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if try_hand_over_to_resident(&options) {
+            // 启动器进程没有新窗口；转交后主动结束 Dock 的启动等待。
+            #[cfg(target_os = "linux")]
+            platform::startup::complete_desktop_startup();
             return Ok(());
         }
         // The first WSL pane spawns before any guest could answer; ask its guest
@@ -556,9 +559,9 @@ fn wants_gpui_shell(options: &Options) -> bool {
     true
 }
 
-/// Windows 单实例交接：普通启动或带工作目录、无 `-e` 时，先 ATTACH 到
-/// 驻留进程，再 `tab.new`。GPUI 与 winit 共用，避免第二份进程无声退出。
-#[cfg(windows)]
+/// 普通启动先交给驻留实例，再按窗口策略打开工作区或标签。
+/// Linux 在托盘等服务初始化前完成交接，避免二次启动重复初始化后台服务。
+#[cfg(any(windows, target_os = "linux"))]
 fn try_hand_over_to_resident(options: &Options) -> bool {
     if platform::elevation::requires_isolation() {
         return false;

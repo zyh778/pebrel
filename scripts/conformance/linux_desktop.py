@@ -21,6 +21,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from conformance.harness import ConformanceContext, ResolvedApp, require
+from conformance.x11_startup import StartupCompletion
 
 
 def native(*args: str) -> str:
@@ -81,12 +82,52 @@ def close_native(window: str) -> None:
         lib.XCloseDisplay(display)
 
 
+def relaunch_native(ctx: ConformanceContext, window: str) -> int:
+    """桌面二次启动必须恢复原窗口、结束启动提示，并及时退出转交进程。"""
+    env = os.environ.copy()
+    for key in ("PEBREL_RUNTIME_ENDPOINT", "PEBREL_CONFIG_FILE", "NEBULA_CONFIG_FILE",
+                "PEBREL_GPUI_CONFIG", "NEBULA_GPUI_CONFIG"):
+        env.pop(key, None)
+    env.update(PEBREL_CONFIG_DIR=str(ctx.config_dir), NEBULA_CONFIG_DIR=str(ctx.config_dir))
+    startup_id = f"pebrel-reopen-{ctx.process.pid}-{time.monotonic_ns()}_TIME0"
+    env["DESKTOP_STARTUP_ID"] = startup_id
+    child = ConformanceContext(ctx.app, ctx.platform, ctx.config_dir,
+                               ctx.work_dir, ctx.artifact_dir)
+    try:
+        with StartupCompletion(startup_id) as completion:
+            child._log_handle = (ctx.artifact_dir / "relaunch.log").open("wb")
+            started = time.monotonic()
+            child.process = child._spawn_process([str(ctx.app.executable)], env)
+
+            observed = {}
+
+            def ready():
+                # 先观察通知，即使窗口映射已完成，也不能遗漏 Dock 仍在等待的情况。
+                observed.update(
+                    startup_completed=completion.completed(),
+                    window_visible="Map State: IsViewable" in native("xwininfo", "-id", window),
+                    launcher_exit=child._poll_process(),
+                )
+                return (observed["startup_completed"] and observed["window_visible"]
+                        and observed["launcher_exit"] == 0)
+
+            try:
+                wait_for(ready, "Desktop relaunch did not complete within two seconds", timeout=2.0)
+            except AssertionError as error:
+                raise AssertionError(f"{error}; last state: {observed}") from error
+            require(ctx._poll_process() is None, "Relaunch replaced the resident process")
+            return round((time.monotonic() - started) * 1000)
+    finally:
+        child.stop(force=True)
+
+
 def run(app: ResolvedApp, root: Path, require_tray: bool) -> dict:
     """独立配置与现有进程组所有权合同保证只关闭验收实例。"""
     ctx = ConformanceContext(app, "linux-x11", root / "config", root / "work", root / "artifacts")
     ctx.prepare()
     settings = ctx.config_dir / "pebrel_settings.txt"
     text = settings.read_text().replace("keep_session=0", "keep_session=1").replace("tray=0", "tray=1")
+    text = text.replace("windowing_behavior=use_new", "windowing_behavior=use_existing")
     text += "silent_start=0\nquick_terminal_hotkey=ctrl+win+t\nquick_terminal_mode=existing\n"
     settings.write_text(text)
     report = {}
@@ -141,6 +182,14 @@ def run(app: ResolvedApp, root: Path, require_tray: bool) -> dict:
             require(not require_tray, "StatusNotifierWatcher is required for tray acceptance")
             report["resident_tray"] = "skipped: no StatusNotifierWatcher in this session"
 
+        # 启动器重开先恢复原驻留进程；再次隐藏后独立验证快捷键路径。
+        report["launcher_reopen_ms"] = relaunch_native(ctx, original)
+        # 已显示窗口的二次激活也没有新的映射事件，仍须主动完成通知。
+        report["launcher_refocus_ms"] = relaunch_native(ctx, original)
+        close_native(original)
+        wait_for(lambda: "Map State: IsUnMapped" in native("xwininfo", "-id", original),
+                 "Close after launcher restore did not hide the window")
+
         # 快捷键恢复同一个隐藏窗口，不额外生成工作区。
         native("xdotool", "key", "--clearmodifiers", "ctrl+super+t")
         wait_for(lambda: "Map State: IsViewable" in native("xwininfo", "-id", original),
@@ -148,6 +197,9 @@ def run(app: ResolvedApp, root: Path, require_tray: bool) -> dict:
         require(windows() == [original], "Restore created another native window")
         report["configured_hotkey_restore"] = "passed"
 
+        # 清理二次启动按原策略新增的标签，让负例仍只检查一个空闲终端的退出。
+        ctx.refresh_targets()
+        ctx.ensure_single_tab()
         # 关闭保活设置后的负例保证没有把所有关窗操作都吞掉。
         settings.write_text(text.replace("keep_session=1", "keep_session=0"))
         close_native(original)

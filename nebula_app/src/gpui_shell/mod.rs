@@ -191,6 +191,9 @@ pub fn run_shell(
                 },
             };
             if handed_over {
+                // 同时启动时会走这里的延迟交接，也必须结束桌面启动通知。
+                #[cfg(target_os = "linux")]
+                crate::platform::startup::complete_desktop_startup();
                 crate::tray::shutdown();
                 return;
             }

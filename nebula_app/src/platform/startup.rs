@@ -22,6 +22,10 @@ pub(crate) fn resident_launch_directory(
 mod console;
 #[cfg(feature = "gpui-shell")]
 pub(crate) mod first_frame;
+#[cfg(target_os = "linux")]
+mod x11;
+#[cfg(target_os = "linux")]
+pub(crate) use x11::complete_desktop_startup;
 #[cfg(any(unix, test))]
 mod login;
 
