@@ -1352,8 +1352,9 @@ fn combined_session(
         .cloned()
         .collect::<Vec<_>>();
     entries.sort_by_key(|entry| entry.runtime_window_id);
-    let active_handle = cx
-        .active_window()
+    // 当前窗口快照可能来自 X11 的同步关窗回调，此时 GPUI 仍可变借用平台状态；
+    // 不再重入 active_window，改用既有激活记录。普通自动保存保留原生活动窗口查询。
+    let active_handle = if current.is_none() { cx.active_window() } else { None }
         .filter(|handle| entries.iter().any(|entry| entry.handle == *handle))
         .or_else(|| {
             entries.iter().max_by_key(|entry| entry.last_activated).map(|entry| entry.handle)

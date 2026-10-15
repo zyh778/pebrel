@@ -110,3 +110,20 @@ fn moving_one_of_two_tabs_preserves_source_and_identity(cx: &mut TestAppContext)
         assert_eq!(combined_session(None, cx).unwrap().tabs.len(), 2);
     });
 }
+
+/// 活动窗口选择复用应用记录的激活顺序；原生关窗崩溃由 Linux 桌面回归覆盖。
+#[gpui::test]
+fn session_snapshot_uses_the_last_activated_regular_window(cx: &mut TestAppContext) {
+    initialize_test(cx);
+    cx.update(|cx| {
+        let (first, workspace) = open_test_window(cx, 1);
+        let _ = open_test_window(cx, 1);
+        mark_active(first, cx);
+        let current = workspace.read(cx).snapshot_session(cx);
+        let session = combined_session(Some((first, current)), cx).unwrap();
+        assert_eq!(session.active_tab, 0);
+        let layout = serde_json::to_value(&session.window_layout).unwrap();
+        assert_eq!(layout[0]["active"], true);
+        assert_eq!(layout[1]["active"], false);
+    });
+}
