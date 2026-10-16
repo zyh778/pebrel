@@ -1,5 +1,6 @@
 //! 资源监控的数据与差分计算；平台采集不依赖窗口、终端网格或持久化设置。
 
+pub(crate) mod gpu;
 mod local;
 mod remote;
 
