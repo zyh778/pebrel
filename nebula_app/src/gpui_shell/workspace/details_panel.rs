@@ -464,7 +464,7 @@ impl NebulaWorkspace {
         let remote =
             open && !monitoring && section.is_none() && self.route_remote_browser(window, cx);
         let panel = if monitoring {
-            self.render_monitor(cx)
+            self.render_monitor(window, cx)
         } else if section.is_some() {
             self.details_panel.document.as_ref().unwrap().1.clone().into_any_element()
         } else {

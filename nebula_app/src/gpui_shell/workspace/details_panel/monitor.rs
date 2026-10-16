@@ -1,11 +1,12 @@
 //! 右侧资源/GPU 监控共享目标与任务生命周期；每次只运行当前入口的采样。
 
 mod gpu;
+mod sections;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests;
 mod view;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
 
 use super::*;
@@ -72,6 +73,8 @@ pub(super) struct MonitorPanel {
     history: VecDeque<Sample>,
     task: Option<gpui::Task<()>>,
     scroll: gpui::ScrollHandle,
+    // 折叠只影响呈现；刷新、重试和入口切换均不清除用户的分组选择。
+    collapsed_sections: BTreeSet<sections::Section>,
 }
 
 impl MonitorPanel {
@@ -111,6 +114,15 @@ impl MonitorPanel {
                 };
                 if self.kind != Some(kind) {
                     return false;
+                }
+                // 只保留当前设备的折叠键，热插拔和切换主机不会积累失效显卡状态。
+                if let Sample::Gpu(devices) = &snapshot {
+                    self.collapsed_sections.retain(|section| match section {
+                        sections::Section::Gpu(uuid) => {
+                            devices.iter().any(|device| &device.uuid == uuid)
+                        },
+                        _ => true,
+                    });
                 }
                 self.error = None;
                 if self.history.len() == HISTORY_LIMIT {

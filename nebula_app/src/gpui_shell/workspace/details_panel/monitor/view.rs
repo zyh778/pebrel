@@ -1,5 +1,6 @@
 //! 右侧资源监控的指标视图与监控共有的主机、状态和滚动区域。
 
+use super::sections::Section;
 use super::*;
 use crate::gpui_shell::prelude::*;
 use crate::i18n::Message;
@@ -9,6 +10,7 @@ impl NebulaWorkspace {
     /// 主机身份固定在滚动区外，切换资源/GPU 入口沿用同一可取消任务。
     pub(in crate::gpui_shell::workspace) fn render_monitor(
         &self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
@@ -69,8 +71,8 @@ impl NebulaWorkspace {
             }
         } else {
             body = body.child(match panel.kind {
-                Some(Kind::Gpu) => self.render_gpu_metrics(cx),
-                _ => self.render_resource_metrics(cx),
+                Some(Kind::Gpu) => self.render_gpu_metrics(window, cx),
+                _ => self.render_resource_metrics(window, cx),
             });
         }
         v_flex()
@@ -92,67 +94,82 @@ impl NebulaWorkspace {
                     .font_weight(FontWeight::MEDIUM)
                     .child(host),
             )
+            .child(self.render_monitor_fold_actions(cx))
             .child(body)
             .into_any_element()
     }
 
-    /// 容量与历史均只读已完成采样，渲染不调用系统接口。
-    fn render_resource_metrics(&self, cx: &App) -> gpui::Div {
+    /// 容量与历史均只读已完成采样；折叠部分不构建曲线或详细行。
+    fn render_resource_metrics(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let language = crate::gpui_shell::config::ui_language(cx);
         let panel = &self.details_panel.monitor;
         let muted = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
         let success = cx.theme().success;
         let track = cx.theme().muted;
-        let font = 15.0;
-        let mut body = v_flex().w_full().gap_3();
         let empty = Snapshot::default();
         let snapshot = panel.snapshot.as_ref().and_then(Sample::resources).unwrap_or(&empty);
-        let cpu = snapshot
-            .cpu_percent
-            .map(|value| format!("{value:.0}%"))
-            .unwrap_or_else(|| "—".to_owned());
-        body = body.child(
-            v_flex()
-                .flex_shrink_0()
-                .gap_1()
-                .child(metric_header(language.text(Message::ResourceMonitorCpu), cpu, muted))
-                .child(sparkline(
-                    "resource-monitor-cpu-history",
-                    panel
-                        .history
-                        .iter()
-                        .filter_map(Sample::resources)
-                        .map(|sample| [sample.cpu_percent.map(f64::from), None])
-                        .collect(),
-                    [primary, success],
-                    Some(100.0),
-                    track,
-                )),
-        );
-        body = body
-            .child(capacity_row(
-                language.text(Message::ResourceMonitorMemory),
-                &snapshot.memory,
-                panel.snapshot.is_some(),
-                false,
-                primary,
+        let available = panel.snapshot.is_some();
+        let cpu =
+            snapshot.cpu_percent.map(|value| format!("{value:.0}%")).unwrap_or_else(|| "—".into());
+        let mut body = v_flex().w_full().gap_2();
+        let mut cpu_section =
+            v_flex().w_full().flex_shrink_0().gap_1().child(self.render_monitor_section_header(
+                Section::Cpu,
+                language.text(Message::ResourceMonitorCpu).into(),
+                Some(cpu),
+                window,
+                cx,
+            ));
+        if !panel.section_collapsed(&Section::Cpu) {
+            cpu_section = cpu_section.child(sparkline(
+                "resource-monitor-cpu-history",
+                panel
+                    .history
+                    .iter()
+                    .filter_map(Sample::resources)
+                    .map(|sample| [sample.cpu_percent.map(f64::from), None])
+                    .collect(),
+                [primary, success],
+                Some(100.0),
                 track,
-                muted,
-            ))
-            .child(capacity_row(
-                language.text(if panel.snapshot.is_some() && snapshot.swap.total == 0 {
+            ));
+        }
+        body = body.child(cpu_section);
+        for (section, label, usage, swap) in [
+            (Section::Memory, Message::ResourceMonitorMemory, &snapshot.memory, false),
+            (
+                Section::Swap,
+                if available && snapshot.swap.total == 0 {
                     Message::ResourceMonitorSwapDisabled
                 } else {
                     Message::ResourceMonitorSwap
-                }),
+                },
                 &snapshot.swap,
-                panel.snapshot.is_some(),
                 true,
-                primary,
-                track,
-                muted,
-            ));
+            ),
+        ] {
+            let collapsed = panel.section_collapsed(&section);
+            let mut group = v_flex().w_full().flex_shrink_0().gap_1().child(
+                self.render_monitor_section_header(
+                    section,
+                    language.text(label).into(),
+                    Some(capacity_percent(usage, available)),
+                    window,
+                    cx,
+                ),
+            );
+            if !collapsed {
+                let id = if swap { "monitor-swap-details" } else { "monitor-memory-details" };
+                group = group.child(
+                    div()
+                        .id(id)
+                        .debug_selector(move || id.to_owned())
+                        .child(capacity_detail(usage, available, swap, primary, track, muted)),
+                );
+            }
+            body = body.child(group);
+        }
         let (upload, download) = snapshot
             .network
             .map(|rate| {
@@ -161,14 +178,17 @@ impl NebulaWorkspace {
                     format!("{}/s", format_bytes(rate.received)),
                 )
             })
-            .unwrap_or_else(|| ("—".to_owned(), "—".to_owned()));
-        body = body.child(
-            v_flex()
-                .flex_shrink_0()
-                .gap_1()
-                .child(
-                    div().text_color(muted).child(language.text(Message::ResourceMonitorNetwork)),
-                )
+            .unwrap_or_else(|| ("—".into(), "—".into()));
+        let mut network =
+            v_flex().w_full().flex_shrink_0().gap_1().child(self.render_monitor_section_header(
+                Section::Network,
+                language.text(Message::ResourceMonitorNetwork).into(),
+                Some(format!("↓ {download}")),
+                window,
+                cx,
+            ));
+        if !panel.section_collapsed(&Section::Network) {
+            network = network
                 .child(metric_header(
                     language.text(Message::ResourceMonitorUpload),
                     upload,
@@ -195,47 +215,55 @@ impl NebulaWorkspace {
                     [success, primary],
                     None,
                     track,
-                )),
-        );
-        let mut disks = v_flex()
-            .flex_shrink_0()
-            .gap_2()
-            .child(div().text_color(muted).child(language.text(Message::ResourceMonitorDisks)));
-        if snapshot.disks.is_empty() {
-            disks = disks.child(div().text_color(muted).child(language.text(
-                if panel.snapshot.is_some() {
-                    Message::ResourceMonitorNoDisks
-                } else {
-                    Message::ResourceMonitorLoading
-                },
-            )));
-        } else {
-            for disk in &snapshot.disks {
-                disks = disks.child(capacity_row(
-                    &disk.mount,
-                    &disk.usage,
-                    true,
-                    false,
-                    primary,
-                    track,
-                    muted,
                 ));
-            }
         }
-        body = body.child(disks).child(
-            div().flex_shrink_0().text_size(px(font * 0.72)).text_color(muted).child(
-                language.text(if panel.snapshot.is_some() {
-                    Message::ResourceMonitorRefreshInterval
-                } else {
-                    Message::ResourceMonitorLoading
-                }),
-            ),
-        );
-        body
+        body = body.child(network);
+        let mut disks =
+            v_flex().w_full().flex_shrink_0().gap_2().child(self.render_monitor_section_header(
+                Section::Disks,
+                language.text(Message::ResourceMonitorDisks).into(),
+                None,
+                window,
+                cx,
+            ));
+        if !panel.section_collapsed(&Section::Disks) {
+            let mut details = v_flex()
+                .id("monitor-disks-details")
+                .debug_selector(|| "monitor-disks-details".to_owned())
+                .gap_2();
+            if snapshot.disks.is_empty() {
+                details =
+                    details.child(div().text_color(muted).child(language.text(if available {
+                        Message::ResourceMonitorNoDisks
+                    } else {
+                        Message::ResourceMonitorLoading
+                    })));
+            } else {
+                for disk in &snapshot.disks {
+                    details = details.child(capacity_row(
+                        &disk.mount,
+                        &disk.usage,
+                        true,
+                        false,
+                        primary,
+                        track,
+                        muted,
+                    ));
+                }
+            }
+            disks = disks.child(details);
+        }
+        body.child(disks).child(div().flex_shrink_0().text_size(px(11.0)).text_color(muted).child(
+            language.text(if available {
+                Message::ResourceMonitorRefreshInterval
+            } else {
+                Message::ResourceMonitorLoading
+            }),
+        ))
     }
 }
 
-/// 标签和数值各占明确的弹性槽位，长挂载路径不会把数值推出窄侧栏。
+/// 标签和数值各占明确槽位，长挂载路径不会把数值推出窄侧栏。
 pub(super) fn metric_header(label: &str, value: String, muted: gpui::Hsla) -> gpui::Div {
     h_flex()
         .w_full()
@@ -245,7 +273,16 @@ pub(super) fn metric_header(label: &str, value: String, muted: gpui::Hsla) -> gp
         .child(div().flex_shrink_0().child(value))
 }
 
-/// 交换未启用与首次缺测分别显示；所有容量条由统一的有界比例驱动。
+/// 缺测或总容量为零时保持破折号，不伪造百分比。
+fn capacity_percent(usage: &Usage, available: bool) -> String {
+    if available && usage.total > 0 {
+        format!("{:.0}%", usage.fraction() * 100.0)
+    } else {
+        "—".into()
+    }
+}
+
+/// 显卡与磁盘条目保留完整容量行，资源分组则将标题交给折叠按钮。
 pub(super) fn capacity_row(
     label: &str,
     usage: &Usage,
@@ -255,24 +292,34 @@ pub(super) fn capacity_row(
     track: gpui::Hsla,
     muted: gpui::Hsla,
 ) -> gpui::Div {
-    let percent = if available && usage.total > 0 {
-        format!("{:.0}%", usage.fraction() * 100.0)
-    } else {
-        "—".to_owned()
-    };
+    v_flex()
+        .w_full()
+        .flex_shrink_0()
+        .gap_1()
+        .child(metric_header(label, capacity_percent(usage, available), muted))
+        .child(capacity_detail(usage, available, swap, color, track, muted))
+}
+
+/// 单独呈现容量条和已用/总量，避免展开后的资源分组重复显示标题。
+fn capacity_detail(
+    usage: &Usage,
+    available: bool,
+    swap: bool,
+    color: gpui::Hsla,
+    track: gpui::Hsla,
+    muted: gpui::Hsla,
+) -> gpui::Div {
     let detail = if available && usage.total > 0 {
         format!("{} / {}", format_bytes(usage.used as f64), format_bytes(usage.total as f64))
     } else if available && swap {
-        // 无交换时使用明确的 0 B，避免伪造百分比或执行额外系统查询。
         format_bytes(0.0)
     } else {
-        "—".to_owned()
+        "—".into()
     };
     v_flex()
         .w_full()
         .flex_shrink_0()
         .gap_1()
-        .child(metric_header(label, percent, muted))
         .child(
             div()
                 .w_full()

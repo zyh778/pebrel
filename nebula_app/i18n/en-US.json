@@ -12,6 +12,8 @@
     "timed_out": "The GPU query timed out. Retrying automatically."
   },
   "resource_monitor": {
+    "expand_all": "Expand all",
+    "collapse_all": "Collapse all",
     "title": "Resources",
     "local_machine": "Local machine",
     "waiting_connection": "Waiting for an SSH connection",

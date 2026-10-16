@@ -1,3 +1,5 @@
+mod folding;
+
 use super::*;
 use crate::gpui_shell::terminal::view::TerminalLaunch;
 use crate::resource_monitor::Usage;
