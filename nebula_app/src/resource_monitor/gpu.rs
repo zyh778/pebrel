@@ -67,7 +67,13 @@ pub(crate) async fn sample_remote(destination: &str) -> Result<Vec<Device>, Erro
     let script = remote_script();
     let text = tokio::time::timeout(
         BUDGET,
-        crate::ssh_session::exec_capture(destination, "sh -s", script.as_bytes(), BUDGET),
+        crate::ssh_session::exec_capture_connected(
+            destination,
+            "sh -s",
+            script.as_bytes(),
+            BUDGET,
+            OUTPUT_LIMIT,
+        ),
     )
     .await
     .map_err(|_| Error::TimedOut)?

@@ -91,3 +91,5 @@ The existing CPU/network/disk collection protocol remains authoritative.
 
 A second vendor is required, driver CSV compatibility becomes inadequate, or
 monitoring needs an independent always-visible surface.
+
+Superseded by [first monitoring sample](2026-10-16-monitor-first-sample.md) for initial sampling and refresh timing.

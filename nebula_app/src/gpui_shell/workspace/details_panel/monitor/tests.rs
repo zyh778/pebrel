@@ -339,3 +339,162 @@ fn multiple_gpu_cards_have_scrollable_metrics(cx: &mut TestAppContext) {
         workspace.read_with(&cx, |view, _| view.details_panel.monitor.scroll.max_offset().y);
     assert!(height > px(0.0), "multiple GPU cards must scroll instead of shrinking to fit");
 }
+
+thread_local! {
+    // 默认仍保持 pending；仅节奏回归启用可控耗时，不访问实际系统或 SSH。
+    static TIMED_PROBE: std::cell::Cell<Option<(Duration, usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// 记录真实采样循环发起查询的次数，延迟由 GPUI 的同一测试时钟驱动。
+pub(super) fn probe_latency() -> Option<Duration> {
+    TIMED_PROBE.with(|probe| {
+        let (latency, starts, baseline) = probe.get()?;
+        probe.set(Some((latency, starts + 1, baseline)));
+        Some(latency)
+    })
+}
+
+/// 模拟只有首个资源帧缺少差分基线，后续帧提供可用速率。
+pub(super) fn probe_snapshot() -> Snapshot {
+    let missing = TIMED_PROBE
+        .with(|probe| probe.get().is_some_and(|(_, starts, baseline)| baseline && starts == 1));
+    if missing {
+        Snapshot::default()
+    } else {
+        Snapshot {
+            cpu_percent: Some(10.0),
+            network: Some(crate::resource_monitor::NetworkRate::default()),
+            ..Default::default()
+        }
+    }
+}
+
+/// 夹具关闭或断言失败时恢复默认适配器，避免影响其他控件测试。
+struct TimedProbe;
+
+impl TimedProbe {
+    /// 启用一个测试专属的查询耗时并重启已有工作区的真实采样任务。
+    fn start(
+        latency: Duration,
+        workspace: &Entity<NebulaWorkspace>,
+        cx: &mut VisualTestContext,
+    ) -> Self {
+        TIMED_PROBE.with(|probe| assert!(probe.replace(Some((latency, 0, false))).is_none()));
+        workspace.update(cx, |view, cx| {
+            view.details_panel.monitor.cancel();
+            view.sync_monitor(cx);
+        });
+        draw(cx);
+        Self
+    }
+
+    /// 查询次数用于断言请求间隔和无重叠，不能只检查定时常量本身。
+    fn starts(&self) -> usize {
+        TIMED_PROBE.with(|probe| probe.get().unwrap().1)
+    }
+}
+
+impl Drop for TimedProbe {
+    /// 每个测试独立恢复等待适配器，保留既有测试不碰主机的合同。
+    fn drop(&mut self) {
+        TIMED_PROBE.with(|probe| probe.set(None));
+    }
+}
+
+/// 200ms 的查询耗时应计入 1 秒周期，不能再额外等待完整周期。
+#[gpui::test]
+fn poll_cadence_includes_query_time(cx: &mut TestAppContext) {
+    let (workspace, mut cx) = open_panel(cx);
+    let probe = TimedProbe::start(Duration::from_millis(200), &workspace, &mut cx);
+    assert_eq!(probe.starts(), 1, "opening monitoring starts its first query immediately");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    draw(&mut cx);
+    assert_eq!(workspace.read_with(&cx, |view, _| view.details_panel.monitor.history.len()), 1);
+    cx.executor().advance_clock(Duration::from_millis(799));
+    draw(&mut cx);
+    assert_eq!(probe.starts(), 1, "normal queries must not overlap or poll early");
+    cx.executor().advance_clock(Duration::from_millis(1));
+    draw(&mut cx);
+    assert_eq!(
+        probe.starts(),
+        2,
+        "the second query starts at 1000ms rather than after a full extra delay"
+    );
+    cx.executor().advance_clock(Duration::from_millis(200));
+    draw(&mut cx);
+    assert_eq!(workspace.read_with(&cx, |view, _| view.details_panel.monitor.history.len()), 2);
+}
+
+/// 慢查询保持串行；超过周期后立即开始下一次，关面板仍能取消正在进行的查询。
+#[gpui::test]
+fn slow_queries_do_not_overlap_or_add_another_poll_delay(cx: &mut TestAppContext) {
+    let (workspace, mut cx) = open_panel(cx);
+    let probe = TimedProbe::start(Duration::from_millis(1500), &workspace, &mut cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    draw(&mut cx);
+    assert_eq!(probe.starts(), 1, "slow requests must not accumulate concurrently");
+    cx.executor().advance_clock(Duration::from_millis(500));
+    draw(&mut cx);
+    assert_eq!(probe.starts(), 2, "a completed slow request must not incur another sleep");
+    assert_eq!(workspace.read_with(&cx, |view, _| view.details_panel.monitor.history.len()), 1);
+    workspace.update(&mut cx, |view, cx| view.toggle_side_panel(view.side_panel.view, cx));
+    draw(&mut cx);
+    cx.executor().advance_clock(Duration::from_secs(3));
+    draw(&mut cx);
+    assert_eq!(probe.starts(), 2, "closed monitoring must not start more requests");
+    assert!(workspace.read_with(&cx, |view, _| view.details_panel.monitor.snapshot.is_none()
+        && view.details_panel.monitor.task.is_none()));
+}
+
+/// 首帧容量立刻显示，CPU/网速无需等完整刷新周期才能得到第一组差分值。
+#[gpui::test]
+fn first_resource_rates_are_primed_without_waiting_a_full_poll(cx: &mut TestAppContext) {
+    let (workspace, mut cx) = open_panel(cx);
+    let probe = TimedProbe::start(Duration::from_millis(20), &workspace, &mut cx);
+    TIMED_PROBE.with(|state| {
+        let (latency, starts, _) = state.get().unwrap();
+        state.set(Some((latency, starts, true)));
+    });
+    cx.executor().advance_clock(Duration::from_millis(20));
+    draw(&mut cx);
+    assert!(workspace.read_with(&cx, |view, _| {
+        view.details_panel
+            .monitor
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .resources()
+            .unwrap()
+            .cpu_percent
+            .is_none()
+    }));
+    cx.executor().advance_clock(Duration::from_millis(229));
+    draw(&mut cx);
+    assert_eq!(probe.starts(), 1);
+    cx.executor().advance_clock(Duration::from_millis(1));
+    draw(&mut cx);
+    assert_eq!(probe.starts(), 2, "bootstrap must not wait a full one-second polling interval");
+    cx.executor().advance_clock(Duration::from_millis(20));
+    draw(&mut cx);
+    assert!(workspace.read_with(&cx, |view, _| {
+        view.details_panel
+            .monitor
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .resources()
+            .unwrap()
+            .cpu_percent
+            .is_some()
+    }));
+    cx.executor().advance_clock(Duration::from_millis(979));
+    draw(&mut cx);
+    assert_eq!(
+        probe.starts(),
+        2,
+        "after priming, normal polling resumes rather than staying at 250ms"
+    );
+    cx.executor().advance_clock(Duration::from_millis(1));
+    draw(&mut cx);
+    assert_eq!(probe.starts(), 3);
+}

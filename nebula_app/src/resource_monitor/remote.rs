@@ -26,7 +26,13 @@ df -lkP -x tmpfs -x devtmpfs -x squashfs 2>/dev/null || true
 pub(crate) async fn sample_remote(destination: &str) -> Result<String, SampleError> {
     tokio::time::timeout(
         BUDGET,
-        crate::ssh_session::exec_capture(destination, "sh -s", SCRIPT.as_bytes(), BUDGET),
+        crate::ssh_session::exec_capture_connected(
+            destination,
+            "sh -s",
+            SCRIPT.as_bytes(),
+            BUDGET,
+            1024 * 1024,
+        ),
     )
     .await
     .map_err(|_| SampleError::Unavailable("resource probe timed out".into()))?

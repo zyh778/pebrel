@@ -28,7 +28,7 @@
     "download": "下载",
     "disks": "磁盘",
     "no_disks": "暂无文件系统数据",
-    "refresh_interval": "约每 2 秒更新"
+    "refresh_interval": "约每 1 秒更新"
   },
   "tray": {
     "show": "显示 Pebrel",

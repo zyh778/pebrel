@@ -28,7 +28,7 @@
     "download": "Download",
     "disks": "Disks",
     "no_disks": "No filesystem data",
-    "refresh_interval": "Updates about every 2 seconds"
+    "refresh_interval": "Updates about every second"
   },
   "tray": {
     "show": "Show Pebrel",

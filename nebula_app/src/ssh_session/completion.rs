@@ -67,13 +67,14 @@ pub(crate) async fn read(
     read_connection(&connection, command, script, budget, limit, cancelled).await
 }
 
-pub(crate) async fn read_connection(
+/// 保留取消回调的具体类型，使线程安全的调用方可把查询 Future 交给后台 runtime。
+pub(crate) async fn read_connection<C: Fn() -> bool + ?Sized>(
     connection: &Connection,
     command: &str,
     script: &[u8],
     budget: Duration,
     limit: usize,
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &C,
 ) -> Result<Vec<u8>, SessionError> {
     let query = async {
         if cancelled() {

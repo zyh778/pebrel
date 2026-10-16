@@ -1031,3 +1031,73 @@ fn completion_real_ssh_git_and_project_scripts_end_to_end() {
         super::super::evict_pooled_session(&route.pool_key(), &acquired.session).await;
     });
 }
+
+/// 已认证的监控直接复用传输；原标识无需可再次解析，超时仅关闭查询通道。
+#[test]
+fn connected_monitor_probe_skips_resolution_and_keeps_the_terminal_connection() {
+    check(async {
+        let fixture = Fixture::new(Mode::CompletionMetadata).await;
+        let destination = format!("monitor <connected {}>", fixture.route.destination.port);
+        let budget = Duration::from_secs(1);
+        assert!(
+            super::super::exec_capture_connected(&destination, "probe", &[], budget, 1024)
+                .await
+                .is_err()
+        );
+        let acquired = fixture.connect().await;
+        {
+            let mut pool = super::super::connection_pool().lock().await;
+            pool.get_mut(&fixture.route.pool_key()).unwrap().destination = destination.clone();
+        }
+        assert!(
+            SshDestination::parse(&destination).is_err(),
+            "this fixture cannot use the address resolution path"
+        );
+        // 真实接口必须能跨 GPUI/SSH 执行器，不能只在当前线程的测试运行时通过。
+        fn assert_send<T: Send>(_: &T) {}
+        let first_query =
+            super::super::exec_capture_connected(&destination, "probe", &[], budget, 1024);
+        assert_send(&first_query);
+        let first = first_query.await.unwrap();
+        assert!(first.starts_with("refs/heads/"));
+        assert!(
+            super::super::exec_capture_connected(&destination, "probe", &[], budget, 4)
+                .await
+                .is_err()
+        );
+        assert!(
+            super::super::exec_capture_connected(
+                &destination,
+                "hang",
+                &[],
+                Duration::from_millis(40),
+                1024
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            !acquired.session.is_closed(),
+            "query failure must not close the interactive transport"
+        );
+        assert_eq!(
+            super::super::exec_capture_connected(&destination, "probe", &[], budget, 1024)
+                .await
+                .unwrap(),
+            first
+        );
+        let duplicate = format!("monitor-duplicate-{}", fixture.route.destination.port);
+        {
+            let mut pool = super::super::connection_pool().lock().await;
+            pool.insert(
+                duplicate.clone(),
+                super::super::PooledSession::new(acquired.session.clone(), destination.clone()),
+            );
+        }
+        let ambiguous =
+            super::super::exec_capture_connected(&destination, "probe", &[], budget, 1024).await;
+        super::super::connection_pool().lock().await.remove(&duplicate);
+        assert!(ambiguous.is_err(), "multiple active routes must not be guessed");
+        fixture.forget(&acquired.session).await;
+    });
+}

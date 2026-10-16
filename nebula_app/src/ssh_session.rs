@@ -1049,6 +1049,26 @@ pub(crate) async fn exec_capture(
     exec::capture(channel, command, script, budget, raw_destination).await
 }
 
+/// 监控只使用当前已认证的唯一会话，跳过地址展开、路由及凭据读取。
+/// 连接缺失或存在多个同名连接时返回错误，不为只读面板另开登录流程。
+pub(crate) async fn exec_capture_connected(
+    raw_destination: &str,
+    command: &str,
+    script: &[u8],
+    budget: Duration,
+    limit: usize,
+) -> Result<String, SessionError> {
+    tokio::time::timeout(budget, async {
+        let connection = completion::capture(raw_destination).await?;
+        let bytes =
+            completion::read_connection(&connection, command, script, budget, limit, &|| false)
+                .await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })
+    .await
+    .map_err(|_| "connected_probe_timeout")?
+}
+
 /// 中转配置含访问令牌，复用既有认证连接，但不把任何远端输出写入日志。
 pub(crate) async fn exec_private(
     raw_destination: &str,

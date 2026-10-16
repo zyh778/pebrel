@@ -12,8 +12,10 @@ use super::*;
 use crate::resource_monitor::gpu as gpu_probe;
 use crate::resource_monitor::{LocalSampler, RemoteSampler, SampleError, Snapshot};
 
-const INTERVAL: Duration = Duration::from_secs(2);
+const INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_LIMIT: usize = 60;
+// CPU/网速必须做差分；只在首帧缺基线时尽快补一帧，随后恢复正常周期。
+const BASELINE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// 两个入口共享任务所有者，切换内容必须同时取消旧采样。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,11 +183,13 @@ impl NebulaWorkspace {
         let executor = cx.background_executor().clone();
         self.details_panel.monitor.task = Some(cx.spawn(async move |this, cx| {
             let mut sampler = None;
+            let mut baseline_pending = true;
             loop {
                 let visible =
                     this.update(cx, |workspace, cx| workspace.monitor_visible(cx)).unwrap_or(false);
                 if !visible {
                     sampler = None;
+                    baseline_pending = true;
                     let _ = this.update(cx, |workspace, _| {
                         if workspace.details_panel.monitor.generation == generation {
                             workspace.details_panel.monitor.clear();
@@ -195,7 +199,20 @@ impl NebulaWorkspace {
                     executor.timer(INTERVAL).await;
                     continue;
                 }
+                // 查询、主线程回填均计入周期；慢请求串行完成后继续，不补发积压采样。
+                let started = executor.now();
                 let (next, result) = next_sample(kind, &target, sampler, &executor).await;
+                let interval = match &result {
+                    Ok(Sample::Resources(snapshot))
+                        if baseline_pending
+                            && (snapshot.cpu_percent.is_none() || snapshot.network.is_none()) =>
+                    {
+                        BASELINE_INTERVAL
+                    },
+                    _ => INTERVAL,
+                };
+                let next_poll = started + interval;
+                baseline_pending = result.is_err();
                 sampler = if result.is_ok() { next } else { None };
                 let accepted = this
                     .update(cx, |workspace, cx| {
@@ -219,7 +236,7 @@ impl NebulaWorkspace {
                 if !accepted {
                     break;
                 }
-                executor.timer(INTERVAL).await;
+                executor.timer(next_poll.saturating_duration_since(executor.now())).await;
             }
         }));
     }
@@ -233,6 +250,15 @@ async fn next_sample(
     _sampler: Option<Sampler>,
     _executor: &gpui::BackgroundExecutor,
 ) -> (Option<Sampler>, Result<Sample, Error>) {
+    #[cfg(feature = "gpui-test-support")]
+    if let Some(latency) = tests::probe_latency() {
+        _executor.timer(latency).await;
+        let sample = match _kind {
+            Kind::Resources => Sample::Resources(tests::probe_snapshot()),
+            Kind::Gpu => Sample::Gpu(Vec::new()),
+        };
+        return (None, Ok(sample));
+    }
     std::future::pending().await
 }
 
