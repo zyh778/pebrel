@@ -7,6 +7,7 @@ use crate::gpui_shell::file_editor::{DocumentDetails, DocumentSection, TextFileV
 use crate::gpui_shell::widgets::toolbar_button;
 use crate::i18n::Message;
 
+mod monitor;
 #[cfg(all(test, feature = "gpui-test-support"))]
 #[path = "details_panel_tests.rs"]
 mod tests;
@@ -26,6 +27,7 @@ pub(super) struct DetailsPanelState {
     tab: Option<u8>,
     previous_tab: Option<u8>,
     transition: u64,
+    monitor: monitor::MonitorPanel,
 }
 
 impl Default for DetailsPanelState {
@@ -39,6 +41,7 @@ impl Default for DetailsPanelState {
             tab: None,
             previous_tab: None,
             transition: 0,
+            monitor: monitor::MonitorPanel::default(),
         }
     }
 }
@@ -51,6 +54,61 @@ fn panel_width(preferred: f32, available: f32) -> f32 {
 }
 
 impl NebulaWorkspace {
+    /// 右侧监控入口复用既有面板开关；选中状态和后台任务同步切换。
+    fn select_monitor(&mut self, kind: monitor::Kind, cx: &mut Context<Self>) {
+        self.details_panel.monitor.select(Some(kind));
+        self.details_panel.section = None;
+        self.file_tree_menu = None;
+        if !self.side_panel.open {
+            self.toggle_side_panel(self.side_panel.view, cx);
+        }
+        cx.notify();
+    }
+
+    /// 文件与版本控制切换同时退出监控，避免快捷键只改变背后的旧面板。
+    pub(super) fn select_side_panel_view(
+        &mut self,
+        view: crate::display::side_panel::PanelView,
+        cx: &mut Context<Self>,
+    ) {
+        self.details_panel.monitor.select(None);
+        if !self.side_panel.open {
+            self.toggle_side_panel(view, cx);
+            return;
+        }
+        if self.side_panel.view == view {
+            cx.notify();
+            return;
+        }
+        self.file_tree_menu = None;
+        self.side_panel.toggle(view);
+        let (cwd, wsl) = self.side_panel_follow(cx);
+        self.side_panel.sync_at(cwd, wsl);
+        cx.notify();
+    }
+
+    /// 文件快捷键在文档和监控面板中均可切换到文件入口。
+    pub(super) fn toggle_file_tree(&mut self, cx: &mut Context<Self>) {
+        if self.active_document_section(cx).is_some() || self.details_panel.monitor.kind.is_some() {
+            self.details_panel.section = None;
+            self.select_side_panel_view(crate::display::side_panel::PanelView::Files, cx);
+            return;
+        }
+        self.details_panel.section = None;
+        self.toggle_side_panel(crate::display::side_panel::PanelView::Files, cx);
+    }
+
+    /// 版本控制快捷键遵循相同的右栏选择规则。
+    pub(super) fn toggle_git_tree(&mut self, cx: &mut Context<Self>) {
+        if self.active_document_section(cx).is_some() || self.details_panel.monitor.kind.is_some() {
+            self.details_panel.section = None;
+            self.select_side_panel_view(crate::display::side_panel::PanelView::Git, cx);
+            return;
+        }
+        self.details_panel.section = None;
+        self.toggle_side_panel(crate::display::side_panel::PanelView::Git, cx);
+    }
+
     pub(super) fn toggle_side_panel(
         &mut self,
         view: crate::display::side_panel::PanelView,
@@ -108,6 +166,9 @@ impl NebulaWorkspace {
     }
 
     pub(super) fn active_document_section(&self, cx: &App) -> Option<DocumentSection> {
+        if self.details_panel.monitor.kind.is_some() {
+            return None;
+        }
         let document = self.active_details_document(cx)?;
         self.details_panel.section.filter(|section| {
             *section != DocumentSection::Outline || document.read(cx).has_outline()
@@ -177,12 +238,39 @@ impl NebulaWorkspace {
         if !self.side_panel.open {
             self.toggle_side_panel(self.side_panel.view, cx);
         }
+        self.details_panel.monitor.select(None);
         self.details_panel.section = Some(section);
         self.file_tree_menu = None;
         cx.notify();
     }
 
+    /// 鼠标和键盘共用同一次标签选择，重复激活当前入口会关闭右栏。
+    fn activate_details_tab(&mut self, index: u8, cx: &mut Context<Self>) {
+        if self.side_panel.open && self.details_tab(cx) == index {
+            self.toggle_side_panel(self.side_panel.view, cx);
+            return;
+        }
+        match index {
+            0 => self.select_document_section(DocumentSection::Info, cx),
+            1 => self.select_document_section(DocumentSection::Outline, cx),
+            4 => self.select_monitor(monitor::Kind::Resources, cx),
+            5 => self.select_monitor(monitor::Kind::Gpu, cx),
+            _ => {
+                self.details_panel.section = None;
+                self.select_side_panel_view(
+                    if index == 2 { PanelView::Files } else { PanelView::Git },
+                    cx,
+                );
+            },
+        }
+    }
+
     fn details_tab(&self, cx: &App) -> u8 {
+        match self.details_panel.monitor.kind {
+            Some(monitor::Kind::Resources) => return 4,
+            Some(monitor::Kind::Gpu) => return 5,
+            None => {},
+        }
         match self.active_document_section(cx) {
             Some(DocumentSection::Info) => 0,
             Some(DocumentSection::Outline) => 1,
@@ -223,6 +311,13 @@ impl NebulaWorkspace {
             IconName::FolderClosed,
         ));
         tabs.push((3, "side-panel-git", vcs_name, IconName::Github));
+        tabs.push((
+            4,
+            "side-panel-resources",
+            language.text(Message::ResourceMonitorTitle),
+            IconName::ChartPie,
+        ));
+        tabs.push((5, "side-panel-gpu", language.text(Message::GpuMonitorTitle), IconName::Cpu));
         let label_limit = (width
             - 16.0
             - (tabs.len() + 1) as f32 * HEADER_CONTROL_SIZE
@@ -232,13 +327,12 @@ impl NebulaWorkspace {
         let previous = self.details_panel.previous_tab;
         let serial = self.details_panel.transition;
         let background = cx.theme().secondary;
+        // 文档入口较多时标签横向滚动，关闭按钮始终留在右侧可点击区域。
         let mut header = h_flex()
-            .id("workspace-details-header")
-            .debug_selector(|| "workspace-details-header".to_owned())
-            .h(px(48.0))
-            .w_full()
-            .flex_shrink_0()
-            .px(px(8.0))
+            .id("workspace-details-tabs")
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
             .gap(px(2.0));
         for (index, id, label, icon) in tabs {
             let measured = window.text_system().shape_line(
@@ -290,37 +384,28 @@ impl NebulaWorkspace {
                         )
                         .child(label),
                 )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if view.side_panel.open && view.details_tab(cx) == index {
-                        view.toggle_side_panel(view.side_panel.view, cx);
-                        return;
-                    }
-                    match index {
-                        0 => view.select_document_section(DocumentSection::Info, cx),
-                        1 => view.select_document_section(DocumentSection::Outline, cx),
-                        _ => {
-                            view.details_panel.section = None;
-                            view.select_side_panel_view(
-                                if index == 2 { PanelView::Files } else { PanelView::Git },
-                                cx,
-                            );
-                        },
+                .on_click(cx.listener(move |view, _, _, cx| view.activate_details_tab(index, cx)))
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.modifiers == gpui::Modifiers::default()
+                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    {
+                        view.activate_details_tab(index, cx);
+                        cx.stop_propagation();
                     }
                 }))
-                .with_animation(
-                    (id, serial),
-                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                    move |button, t| {
-                        let progress = from + (to - from) * t;
-                        button
-                            .w(px(HEADER_CONTROL_SIZE + extra * progress))
-                            .bg(background.opacity(progress))
-                    },
-                );
+                // 动画只拥有标签尺寸，按钮身份保持稳定，切换后键盘焦点才不会丢失。
+                .when(selected == index, |button| button.bg(background));
             header = header.child(button);
         }
-        header
-            .child(div().flex_1())
+        h_flex()
+            .id("workspace-details-header")
+            .debug_selector(|| "workspace-details-header".to_owned())
+            .h(px(48.0))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(8.0))
+            .gap(px(2.0))
+            .child(header)
             .child(
                 Button::new("workspace-details-close")
                     .debug_selector(|| "workspace-details-close".to_owned())
@@ -329,6 +414,14 @@ impl NebulaWorkspace {
                     .flex_shrink_0()
                     .icon(Icon::new(IconName::PanelRightClose).size(px(16.0)))
                     .tooltip(language.text(Message::EditorDetailsClose))
+                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.modifiers == gpui::Modifiers::default()
+                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            view.toggle_side_panel(view.side_panel.view, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.toggle_side_panel(view.side_panel.view, cx)
                     })),
@@ -367,8 +460,12 @@ impl NebulaWorkspace {
             panel_width(self.details_panel.width, f32::from(window.viewport_size().width))
         };
         let section = self.active_document_section(cx);
-        let remote = open && section.is_none() && self.route_remote_browser(window, cx);
-        let panel = if section.is_some() {
+        let monitoring = self.details_panel.monitor.kind.is_some();
+        let remote =
+            open && !monitoring && section.is_none() && self.route_remote_browser(window, cx);
+        let panel = if monitoring {
+            self.render_monitor(cx)
+        } else if section.is_some() {
             self.details_panel.document.as_ref().unwrap().1.clone().into_any_element()
         } else {
             match self.side_panel.view {

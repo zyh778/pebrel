@@ -2,14 +2,11 @@ use super::*;
 use crate::gpui_shell::widgets::toolbar_button;
 use crate::i18n::Message;
 
-mod resources;
-
-/// 左栏分区的临时状态由侧栏拥有，不扩散监控实现到主工作区。
+/// 左栏标签分区的临时折叠状态。
 #[derive(Default)]
 pub(super) struct SidebarSections {
-    /// 只折叠 TABS 分区，不改变整个左栏或资源监控区的开关。
+    /// 只折叠 TABS 分区，不改变整个左栏的开关。
     pub(super) tabs_collapsed: bool,
-    resources: resources::ResourcePanel,
 }
 
 /// 折叠箭头的固定布局槽。图标是 SVG，不应借任一字体的 advance 决定留白。
@@ -774,8 +771,7 @@ impl NebulaWorkspace {
                             ),
                     ),
             )
-            .child(self.render_tabs_section(items, cx))
-            .child(self.render_resource_monitor(window, cx));
+            .child(self.render_tabs_section(items, cx));
         self.spinner_visible.set(items_running.get());
         if items_running.get() {
             self.arm_activity_spinner_frame(window, cx);

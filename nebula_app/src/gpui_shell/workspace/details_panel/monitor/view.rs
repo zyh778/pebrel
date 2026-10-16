@@ -1,4 +1,4 @@
-//! 资源监控的紧凑侧栏视图；所有数字来自已完成的采样帧。
+//! 右侧资源监控的指标视图与监控共有的主机、状态和滚动区域。
 
 use super::*;
 use crate::gpui_shell::prelude::*;
@@ -6,178 +6,108 @@ use crate::i18n::Message;
 use crate::resource_monitor::{Usage, format_bytes};
 
 impl NebulaWorkspace {
-    /// 监控区位于标签列表下方，可折叠且内容独立滚动，不挤出窗口边界。
-    pub(in crate::gpui_shell::workspace) fn render_resource_monitor(
+    /// 主机身份固定在滚动区外，切换资源/GPU 入口沿用同一可取消任务。
+    pub(in crate::gpui_shell::workspace) fn render_monitor(
         &self,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
-        let panel = &self.sidebar_sections.resources;
-        let muted = cx.theme().muted_foreground;
-        let foreground = cx.theme().foreground;
-        let border = cx.theme().border;
-        let primary = cx.theme().primary;
-        let success = cx.theme().success;
-        let track = cx.theme().muted;
-        let font = cx
-            .try_global::<crate::gpui_shell::config::Settings>()
-            .map(|settings| settings.ui_font_size_px)
-            .unwrap_or(15.0);
+        let panel = &self.details_panel.monitor;
         let host = match panel.target.as_ref() {
             Some(Target::Remote { destination, .. }) => destination.clone(),
             _ => language.text(Message::ResourceMonitorLocalMachine).to_owned(),
         };
-        let waiting = matches!(panel.target, Some(Target::Remote { ready: false, .. }));
-        let focus = window
-            .use_keyed_state("resource-monitor-focus", cx, |_, cx| cx.focus_handle())
-            .read(cx)
-            .clone()
-            .tab_index(0);
-        let pointer_focus = focus.clone();
-        let hover = cx.theme().list_hover;
-        let active = cx.theme().list_active;
-        let ring = cx.theme().ring;
-        // 与标签分区同样使用整行命中区，但单独持有可导航焦点与键盘激活路径。
-        let title = h_flex()
-            .id("resource-monitor-header")
-            .debug_selector(|| "resource-monitor-header".to_owned())
-            .track_focus(&focus)
-            .role(gpui::Role::Button)
-            .aria_label(language.text(Message::ResourceMonitorTitle))
-            .w_full()
-            .h(px(32.0))
-            .flex_shrink_0()
-            .px_2()
-            .gap_2()
-            .items_center()
-            .rounded_md()
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .text_size(px(font * 0.82))
-            .text_color(muted)
-            .cursor_pointer()
-            .hover(move |row| row.bg(hover))
-            .active(move |row| row.bg(active))
-            .when(focus.is_focused(window), |row| row.border_color(ring))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                window.focus(&pointer_focus, cx);
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_resource_monitor(cx);
-                cx.stop_propagation();
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.modifiers == gpui::Modifiers::default()
-                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                {
-                    this.toggle_resource_monitor(cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(
-                Icon::new(if panel.expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .xsmall(),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .child(language.text(Message::ResourceMonitorTitle)),
-            );
-        let mut frame = v_flex()
-            .id("resource-monitor")
-            .debug_selector(|| "resource-monitor".to_owned())
-            .w_full()
-            .max_h(relative(0.72))
-            .flex_shrink_0()
-            .min_h(px(32.0))
-            .border_t_1()
-            .border_color(border)
-            .child(title);
-        if !panel.expanded {
-            return frame.into_any_element();
-        }
-        // 主机身份固定在滚动区外，查看磁盘底部时仍能辨认数据归属。
-        frame = frame.child(
-            div()
-                .id("resource-monitor-host")
-                .debug_selector(|| "resource-monitor-host".to_owned())
-                .w_full()
-                .px_1()
-                .mb_2()
-                .flex_shrink_0()
-                .truncate()
-                .text_size(px(font * 0.8))
-                .text_color(foreground)
-                .font_weight(FontWeight::MEDIUM)
-                .child(host),
-        );
+        let muted = cx.theme().muted_foreground;
         let mut body = v_flex()
-            .id("resource-monitor-body")
-            .debug_selector(|| "resource-monitor-body".to_owned())
+            .id("monitor-body")
+            .debug_selector(|| "monitor-body".to_owned())
             .w_full()
-            .min_h(px(0.0))
-            .px_1()
-            .pb_2()
-            .gap_2()
-            .text_size(px(font * 0.8))
-            .text_color(foreground)
+            .flex_1()
+            .min_h_0()
+            .pb_3()
+            .gap_3()
             .overflow_y_scroll()
             .track_scroll(&panel.scroll);
-        if waiting {
-            return frame
-                .child(
-                    body.child(
-                        div()
-                            .text_color(muted)
-                            .child(language.text(Message::ResourceMonitorWaitingConnection)),
-                    ),
-                )
-                .into_any_element();
-        }
-        if let Some(error) = panel.error.as_ref() {
-            let label = if *error == SampleError::Unsupported {
-                Message::ResourceMonitorUnsupported
-            } else {
-                Message::ResourceMonitorUnavailable
-            };
-            body = body
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.modifiers == gpui::Modifiers::default()
-                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                    {
-                        this.sidebar_sections.resources.cancel();
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(
-                    div()
-                        .id("resource-monitor-error")
-                        .text_color(muted)
-                        .child(language.text(label)),
-                )
-                .child(
-                    Button::new("resource-monitor-retry")
+        let status = if matches!(panel.target, Some(Target::Remote { ready: false, .. })) {
+            Some(Message::ResourceMonitorWaitingConnection)
+        } else if let Some(error) = &panel.error {
+            Some(match error {
+                Error::Resources(SampleError::Unsupported) => Message::ResourceMonitorUnsupported,
+                Error::Resources(_) => Message::ResourceMonitorUnavailable,
+                Error::Gpu(gpu_probe::Error::MissingTool) => Message::GpuMonitorMissingTool,
+                Error::Gpu(gpu_probe::Error::TimedOut) => Message::GpuMonitorTimedOut,
+                Error::Gpu(_) => Message::GpuMonitorUnavailable,
+            })
+        } else if panel.snapshot.is_none() {
+            Some(Message::ResourceMonitorLoading)
+        } else {
+            None
+        };
+        if let Some(status) = status {
+            body = body.child(div().text_color(muted).child(language.text(status)));
+            if panel.error.is_some() {
+                body = body.child(
+                    Button::new("monitor-retry")
+                        .debug_selector(|| "monitor-retry".to_owned())
                         .ghost()
                         .small()
                         .label(language.text(Message::ResourceMonitorRetry))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.modifiers == gpui::Modifiers::default()
+                                && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                            {
+                                this.details_panel.monitor.cancel();
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar_sections.resources.cancel();
+                            this.details_panel.monitor.cancel();
                             cx.notify();
                         })),
                 );
-            return frame.child(body).into_any_element();
+            }
+        } else {
+            body = body.child(match panel.kind {
+                Some(Kind::Gpu) => self.render_gpu_metrics(cx),
+                _ => self.render_resource_metrics(cx),
+            });
         }
+        v_flex()
+            .id("resource-monitor")
+            .debug_selector(|| "resource-monitor".to_owned())
+            .size_full()
+            .min_h_0()
+            .px_3()
+            .gap_3()
+            .text_size(px(13.0))
+            .text_color(cx.theme().foreground)
+            .child(
+                div()
+                    .id("resource-monitor-host")
+                    .debug_selector(|| "resource-monitor-host".to_owned())
+                    .w_full()
+                    .flex_shrink_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(host),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    /// 容量与历史均只读已完成采样，渲染不调用系统接口。
+    fn render_resource_metrics(&self, cx: &App) -> gpui::Div {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let panel = &self.details_panel.monitor;
+        let muted = cx.theme().muted_foreground;
+        let primary = cx.theme().primary;
+        let success = cx.theme().success;
+        let track = cx.theme().muted;
+        let font = 15.0;
+        let mut body = v_flex().w_full().gap_3();
         let empty = Snapshot::default();
-        let snapshot = panel.snapshot.as_ref().unwrap_or(&empty);
+        let snapshot = panel.snapshot.as_ref().and_then(Sample::resources).unwrap_or(&empty);
         let cpu = snapshot
             .cpu_percent
             .map(|value| format!("{value:.0}%"))
@@ -192,6 +122,7 @@ impl NebulaWorkspace {
                     panel
                         .history
                         .iter()
+                        .filter_map(Sample::resources)
                         .map(|sample| [sample.cpu_percent.map(f64::from), None])
                         .collect(),
                     [primary, success],
@@ -253,6 +184,7 @@ impl NebulaWorkspace {
                     panel
                         .history
                         .iter()
+                        .filter_map(Sample::resources)
                         .map(|sample| {
                             [
                                 sample.network.map(|rate| rate.transmitted),
@@ -299,13 +231,12 @@ impl NebulaWorkspace {
                 }),
             ),
         );
-        frame = frame.child(body);
-        frame.into_any_element()
+        body
     }
 }
 
 /// 标签和数值各占明确的弹性槽位，长挂载路径不会把数值推出窄侧栏。
-fn metric_header(label: &str, value: String, muted: gpui::Hsla) -> gpui::Div {
+pub(super) fn metric_header(label: &str, value: String, muted: gpui::Hsla) -> gpui::Div {
     h_flex()
         .w_full()
         .items_center()
@@ -315,7 +246,7 @@ fn metric_header(label: &str, value: String, muted: gpui::Hsla) -> gpui::Div {
 }
 
 /// 交换未启用与首次缺测分别显示；所有容量条由统一的有界比例驱动。
-fn capacity_row(
+pub(super) fn capacity_row(
     label: &str,
     usage: &Usage,
     available: bool,
@@ -355,7 +286,7 @@ fn capacity_row(
 }
 
 /// 历史仅保留 60 帧；缺测断开折线，网络自动缩放而 CPU 固定为百分比。
-fn sparkline(
+pub(super) fn sparkline(
     id: &'static str,
     values: Vec<[Option<f64>; 2]>,
     colors: [gpui::Hsla; 2],

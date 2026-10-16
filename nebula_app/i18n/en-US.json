@@ -1,4 +1,16 @@
 {
+  "gpu_monitor": {
+    "title": "GPU",
+    "device": "GPU {index}",
+    "utilization": "GPU utilization",
+    "memory": "GPU memory",
+    "temperature": "GPU temperature",
+    "power": "GPU power",
+    "no_devices": "No NVIDIA GPUs detected on this host.",
+    "missing_tool": "nvidia-smi was not found on this host. NVIDIA GPU monitoring requires the NVIDIA driver query tool.",
+    "unavailable": "GPU information is unavailable. Check the NVIDIA driver and access permissions. Retrying automatically.",
+    "timed_out": "The GPU query timed out. Retrying automatically."
+  },
   "resource_monitor": {
     "title": "Resources",
     "local_machine": "Local machine",

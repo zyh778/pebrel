@@ -1,4 +1,16 @@
 {
+  "gpu_monitor": {
+    "title": "GPU",
+    "device": "GPU {index}",
+    "utilization": "GPU 利用率",
+    "memory": "显存占用",
+    "temperature": "显卡温度",
+    "power": "功耗",
+    "no_devices": "此主机未检测到 NVIDIA 显卡。",
+    "missing_tool": "此主机未找到 nvidia-smi，NVIDIA 显卡监控需要驱动提供的查询工具。",
+    "unavailable": "暂时无法读取显卡信息，请检查 NVIDIA 驱动及访问权限。正在自动重试。",
+    "timed_out": "显卡查询超时，正在自动重试。"
+  },
   "resource_monitor": {
     "title": "资源监控",
     "local_machine": "本机",

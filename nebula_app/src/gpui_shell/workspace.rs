@@ -1802,26 +1802,6 @@ impl NebulaWorkspace {
         self.side_panel.sync_at(cwd, wsl) || cleared || remote_changed
     }
 
-    fn toggle_file_tree(&mut self, cx: &mut Context<Self>) {
-        if self.active_document_section(cx).is_some() {
-            self.details_panel.section = None;
-            self.select_side_panel_view(crate::display::side_panel::PanelView::Files, cx);
-            return;
-        }
-        self.details_panel.section = None;
-        self.toggle_side_panel(crate::display::side_panel::PanelView::Files, cx);
-    }
-
-    fn toggle_git_tree(&mut self, cx: &mut Context<Self>) {
-        if self.active_document_section(cx).is_some() {
-            self.details_panel.section = None;
-            self.select_side_panel_view(crate::display::side_panel::PanelView::Git, cx);
-            return;
-        }
-        self.details_panel.section = None;
-        self.toggle_side_panel(crate::display::side_panel::PanelView::Git, cx);
-    }
-
     fn reset_palette_query(
         &self,
         placeholder: &'static str,
@@ -2211,26 +2191,6 @@ impl NebulaWorkspace {
             },
             _ => self.focus_active(window, cx),
         }
-        cx.notify();
-    }
-
-    fn select_side_panel_view(
-        &mut self,
-        view: crate::display::side_panel::PanelView,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.side_panel.open {
-            self.toggle_side_panel(view, cx);
-            return;
-        }
-        if self.side_panel.view == view {
-            cx.notify();
-            return;
-        }
-        self.file_tree_menu = None;
-        self.side_panel.toggle(view);
-        let (cwd, wsl) = self.side_panel_follow(cx);
-        self.side_panel.sync_at(cwd, wsl);
         cx.notify();
     }
 

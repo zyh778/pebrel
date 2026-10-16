@@ -89,3 +89,5 @@ None.
 The product needs per-interface selection, GPU/process views, or resource
 monitoring independent of the left-sidebar layout. Those are separate workflows,
 not implicit additions to the base monitoring panel.
+
+Superseded by [right-panel monitor ownership](../details_panel/2026-10-16-monitor-tabs.md) for placement and UI task ownership.

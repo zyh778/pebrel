@@ -60,7 +60,7 @@ impl Render for NebulaWorkspace {
         let settings_active = self.settings_open;
         let top_tabs = self.tabs_position == nebula_settings::TabsPositionName::Top;
         let reader_focus = self.reader_focus_active(cx);
-        self.sync_resource_monitor(cx);
+        self.sync_monitor(cx);
         // dock 预览：被拖 tab 悬于终端区时高亮目标半区（松手即挂到那侧）。
         let dock_preview = self
             .tab_drag
