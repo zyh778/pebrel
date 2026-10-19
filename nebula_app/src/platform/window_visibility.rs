@@ -8,6 +8,34 @@ pub(crate) fn is_wayland(window: &Window) -> bool {
         .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
 }
 
+/// 仅提取窗口标识，不在 UI 线程等待 X11 服务器。
+pub(crate) fn x11_window_id(window: &Window) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Xcb(handle) = handle.as_raw()
+    {
+        return Some(handle.window.get());
+    }
+    let _ = window;
+    None
+}
+
+/// 后台线程用独立连接读取映射状态，不窃取 GPUI 的事件或复用其连接指针。
+pub(crate) fn x11_is_viewable(xid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use x11rb::protocol::xproto::{ConnectionExt as _, MapState};
+        let Ok((connection, _)) = x11rb::connect(None) else { return false };
+        let Ok(request) = connection.get_window_attributes(xid) else { return false };
+        return request.reply().is_ok_and(|attributes| attributes.map_state == MapState::VIEWABLE);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = xid;
+        false
+    }
+}
+
 pub(crate) fn set_visible(window: &Window, visible: bool) -> bool {
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return false };
     match handle.as_raw() {

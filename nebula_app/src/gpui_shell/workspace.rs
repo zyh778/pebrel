@@ -766,6 +766,8 @@ pub struct NebulaWorkspace {
     window_close_pending: bool,
     /// `keep_session` 关窗后 HWND 已隐藏、PTY 仍在；托盘 / mux ATTACH 用来捞回。
     window_hidden: bool,
+    /// 原生恢复确认任务由工作区持有，隐藏、失焦或销毁时取消。
+    native_visibility_task: Option<gpui::Task<()>>,
     /// 开窗时记下，mux `tab.new` 需要从 pump 拿到 `&mut Window`。
     window_handle: gpui::AnyWindowHandle,
     /// 进程内稳定窗口 id，供 Runtime API、MRU 路由和跨窗迁移精确寻址。
@@ -849,18 +851,7 @@ impl NebulaWorkspace {
         });
         let spinner_window_active = window.is_window_active();
         let spinner_activation_sub =
-            cx.observe_window_activation(window, |workspace, window, cx| {
-                let active = window.is_window_active();
-                if !active {
-                    workspace.cancel_details_panel_resize(cx);
-                    workspace.cancel_left_sidebar_resize(cx);
-                }
-                if workspace.spinner_window_active != active {
-                    workspace.spinner_window_active = active;
-                    workspace.spinner_last = std::time::Instant::now();
-                    cx.notify();
-                }
-            });
+            cx.observe_window_activation(window, Self::native_window_activation);
         let command_palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索命令…"));
         let command_manager_input =
@@ -990,6 +981,7 @@ impl NebulaWorkspace {
             window_close_confirm_open: false,
             window_close_pending: false,
             window_hidden: false,
+            native_visibility_task: None,
             window_handle: window.window_handle(),
             runtime_window_id,
             window_role,

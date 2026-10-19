@@ -500,3 +500,93 @@ fn first_resource_rates_are_primed_without_waiting_a_full_poll(cx: &mut TestAppC
     draw(&mut cx);
     assert_eq!(probe.starts(), 3);
 }
+
+/// 通过真实原生激活通知恢复隐藏窗口，不能依赖应用自己的托盘/启动器回调。
+fn assert_native_activation_resumes_monitor(kind: Kind, cx: &mut TestAppContext) {
+    let (workspace, mut cx) = open_panel(cx);
+    workspace.update(&mut cx, |view, cx| view.select_monitor(kind, cx));
+    draw(&mut cx);
+    let probe = TimedProbe::start(Duration::from_millis(20), &workspace, &mut cx);
+    cx.executor().advance_clock(Duration::from_millis(20));
+    draw(&mut cx);
+    assert!(workspace.read_with(&cx, |view, _| view.details_panel.monitor.snapshot.is_some()));
+    cx.deactivate_window();
+    workspace.update(&mut cx, |view, cx| {
+        view.window_hidden = true;
+        view.sync_monitor(cx);
+        assert!(view.details_panel.monitor.snapshot.is_none());
+        assert!(view.details_panel.monitor.task.is_none());
+    });
+    draw(&mut cx);
+    let starts = probe.starts();
+    cx.executor().advance_clock(Duration::from_secs(3));
+    draw(&mut cx);
+    assert_eq!(
+        probe.starts(),
+        starts,
+        "a resident hidden window must not resume sampling before activation"
+    );
+    assert!(workspace.read_with(&cx, |view, _| view.window_hidden));
+    // 系统直接恢复/聚焦窗口，不触发 reveal_session，也不点击托盘。
+    cx.update(|window, _| window.activate_window());
+    draw(&mut cx);
+    assert!(
+        !workspace.read_with(&cx, |view, _| view.window_hidden),
+        "native activation must clear the stale hidden flag"
+    );
+    cx.executor().advance_clock(Duration::from_millis(20));
+    draw(&mut cx);
+    workspace.read_with(&cx, |view, cx| {
+        assert!(view.monitor_visible(cx));
+        assert!(view.details_panel.monitor.task.is_some());
+        let snapshot = view
+            .details_panel
+            .monitor
+            .snapshot
+            .as_ref()
+            .expect("native restore must leave Sampling and display a completed frame");
+        assert_eq!(matches!(snapshot, Sample::Gpu(_)), kind == Kind::Gpu);
+        assert!(view.details_panel.monitor.error.is_none());
+    });
+    assert!(probe.starts() > starts, "native restore must restart the actual sampling loop");
+}
+
+/// 资源监控在原生恢复后应重新获得首帧，不能永久显示“正在采样”。
+#[gpui::test]
+fn native_activation_restores_resources_after_resident_hide(cx: &mut TestAppContext) {
+    assert_native_activation_resumes_monitor(Kind::Resources, cx);
+}
+
+/// GPU 共用同一可见性状态，系统恢复后也须重新采样。
+#[gpui::test]
+fn native_activation_restores_gpu_after_resident_hide(cx: &mut TestAppContext) {
+    assert_native_activation_resumes_monitor(Kind::Gpu, cx);
+}
+
+/// 隐藏操作后可能收到重复激活通知，状态没有变化时不能把它误认为系统恢复。
+#[gpui::test]
+fn duplicate_activation_does_not_clear_explicit_residency(cx: &mut TestAppContext) {
+    let (workspace, mut cx) = open_panel(cx);
+    cx.update(|window, cx| {
+        assert!(window.is_window_active());
+        workspace.update(cx, |view, cx| {
+            assert!(view.spinner_window_active);
+            view.window_hidden = true;
+            view.native_visibility_task = Some(cx.spawn(async |_, _| std::future::pending().await));
+            view.native_window_activation(window, cx);
+            assert!(
+                view.native_visibility_task.is_some(),
+                "duplicate notification must not cancel a pending visibility check"
+            );
+            assert!(
+                view.window_hidden,
+                "an unchanged active status is not evidence of native restoration"
+            );
+        });
+    });
+    cx.deactivate_window();
+    assert!(
+        workspace.read_with(&cx, |view, _| view.native_visibility_task.is_none()),
+        "deactivation must cancel the owned visibility check"
+    );
+}

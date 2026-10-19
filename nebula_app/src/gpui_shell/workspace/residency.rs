@@ -51,6 +51,46 @@ pub(super) fn residency_close_action(
 }
 
 impl NebulaWorkspace {
+    /// 系统可直接恢复驻留窗口；先核对原生可见性，再同步隐藏标记与采样。
+    pub(super) fn native_window_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = window.is_window_active();
+        if active && self.window_hidden {
+            self.confirm_native_restore(window, cx);
+        }
+        if !active {
+            self.native_visibility_task = None;
+            self.cancel_details_panel_resize(cx);
+            self.cancel_left_sidebar_resize(cx);
+        }
+        if self.spinner_window_active != active {
+            self.spinner_window_active = active;
+            self.spinner_last = std::time::Instant::now();
+            cx.notify();
+        }
+    }
+
+    /// X11 隐藏后也可能发送 FocusIn；后台确认窗口确实已映射，避免误判恢复。
+    fn confirm_native_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(xid) = crate::platform::window_visibility::x11_window_id(window) {
+            let executor = cx.background_executor().clone();
+            self.native_visibility_task = Some(cx.spawn_in(window, async move |this, cx| {
+                let visible = executor
+                    .spawn(async move { crate::platform::window_visibility::x11_is_viewable(xid) })
+                    .await;
+                let _ = this.update_in(cx, |workspace, window, cx| {
+                    if visible && window.is_window_active() && workspace.window_hidden {
+                        workspace.window_hidden = false;
+                        cx.notify();
+                    }
+                });
+            }));
+        } else if !self.spinner_window_active {
+            // 无 X11 映射查询的后端只接受新的激活变化，重复通知不作为恢复证据。
+            self.window_hidden = false;
+            cx.notify();
+        }
+    }
+
     pub(super) fn start_shell_event_pump(
         rx: std::sync::mpsc::Receiver<GpuiShellEvent>,
         cx: &mut Context<Self>,
@@ -1070,6 +1110,8 @@ impl NebulaWorkspace {
             );
             return true;
         }
+        // 显式隐藏会废弃正在进行的映射确认，旧结果不得重新恢复后台采样。
+        self.native_visibility_task = None;
         self.window_hidden = crate::gpui_shell::hide_native_window(window);
         self.window_hidden
     }
