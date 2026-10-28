@@ -43,6 +43,38 @@ fn open_with_mode(
     (file.unwrap(), window.clone())
 }
 
+/// 远程 Markdown 应与本地文档一样默认进入阅读视图，并提供源码切换。
+#[gpui::test]
+fn remote_markdown_opens_in_reader_mode(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        super::super::math_view::register(cx);
+        init(cx);
+    });
+    cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            TextFileView::new_with_source(
+                DocumentSource::Remote(RemoteLocation {
+                    destination: "markdown-preview-test.invalid".into(),
+                    path: "/remote/中文目录/README.md".into(),
+                }),
+                window,
+                cx,
+            )
+        });
+        // 构造阶段即可判定视图模式，不需要连接测试主机。
+        assert!(view.read(cx).markdown, "远程 Markdown 必须启用文档渲染");
+        assert!(view.read(cx).preview, "远程 Markdown 必须默认显示预览");
+        view.update(cx, |view, cx| {
+            view.toggle_preview(window, cx);
+            assert!(!view.preview, "必须可以切换到源码");
+            view.toggle_preview(window, cx);
+            assert!(view.preview, "必须可以返回渲染视图");
+        });
+        Root::new(view, window, cx)
+    });
+}
+
 #[gpui::test]
 fn default_reader_blocks_edits_but_keeps_selection_and_code_copy(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
@@ -375,4 +407,82 @@ fn markdown_preview_and_outline_keep_visible_scrollbar_hosts(cx: &mut TestAppCon
 
     assert_eq!(cx.debug_bounds("markdown-preview-scrollbar").unwrap().size.width, px(16.0));
     assert_eq!(cx.debug_bounds("markdown-outline-scrollbar").unwrap().size.width, px(16.0));
+}
+
+/// 用真实布局和快捷键检查远程正文渲染，并验证源码修改返回阅读器后仍保留。
+#[gpui::test]
+fn remote_markdown_renders_and_switches_source_without_losing_text(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        super::super::math_view::register(cx);
+        init(cx);
+    });
+    let text = "# 云端文档\n\n**正文** 和 `代码`。\n\n```rust\nlet value = 1;\n```\n";
+    let location =
+        RemoteLocation { destination: "preview.invalid".into(), path: "/remote/README.md".into() };
+    let document =
+        crate::ssh_sftp::document::RemoteDocument::preview_fixture(location.clone(), text);
+    let mut file = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut view =
+                TextFileView::new_with_source(DocumentSource::Remote(location), window, cx);
+            // 注入真实 SFTP 快照，避免把外部网络线程接入 GPUI 的确定性调度器。
+            view.document = Some(LoadedDocument::Remote(document));
+            view.input.update(cx, |input, cx| input.set_value(text, window, cx));
+            view.history.reset(text);
+            view.apply_outline(view.source.prepare_outline(text), cx);
+            view.focus.focus(window, cx);
+            view
+        });
+        file = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let file = file.unwrap();
+    cx.simulate_resize(gpui::size(px(1100.0), px(1000.0)));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("markdown-preview-block-0").is_some());
+    assert!(cx.debug_bounds("pebrel-code-text").is_some());
+    cx.simulate_keystrokes("ctrl-/");
+    cx.run_until_parked();
+    assert!(!file.read_with(cx, |view, _| view.preview));
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("# 已编辑\n\n云端修改\n");
+    cx.run_until_parked();
+    // 立即切换必须安全；随后推进已有的 250ms 防抖刷新，验证新内容渲染完成。
+    cx.simulate_keystrokes("ctrl-/");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    file.read_with(cx, |view, cx| {
+        assert!(view.preview);
+        assert_eq!(view.draft(cx), "# 已编辑\n\n云端修改\n");
+        assert_eq!(view.outline.headings[0].label, "已编辑");
+    });
+}
+
+/// 远程图片即使与本机文件同名，也不能经过本地 GIF 预处理。
+#[test]
+fn remote_markdown_outline_does_not_rewrite_local_images() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("private.gif");
+    image::codecs::gif::GifEncoder::new(std::fs::File::create(&path).unwrap())
+        .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([1, 2, 3, 255]),
+        )))
+        .unwrap();
+    let source = DocumentSource::Remote(RemoteLocation {
+        destination: "preview.invalid".into(),
+        path: directory.path().join("README.md").to_string_lossy().into_owned(),
+    });
+    for image in ["private.gif".to_owned(), path.to_string_lossy().into_owned()] {
+        let text = format!("![private]({image})");
+        let outline = source.prepare_outline(&text);
+        assert_eq!(outline.block_source(0), text);
+    }
 }

@@ -31,6 +31,14 @@ impl DocumentSource {
         matches!(self, Self::Remote(_))
     }
 
+    /// 远程内容只解析结构；本地动画图片预处理不能访问远程路径对应的本机文件。
+    pub(super) fn prepare_outline(&self, text: &str) -> super::Outline {
+        match self {
+            Self::Local(path) => super::Outline::prepare(text, path.parent()),
+            Self::Remote(_) => super::Outline::parse(text),
+        }
+    }
+
     pub(super) async fn load(self, operation: DocumentOperation) -> io::Result<LoadedDocument> {
         match self {
             Self::Local(path) => Document::load(&path).map(LoadedDocument::Local),

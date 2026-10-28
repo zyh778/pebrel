@@ -166,7 +166,9 @@ impl Focusable for TextFileView {
 
 impl TextFileView {
     pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_with_source(DocumentSource::Local(path), window, cx)
+        let mut view = Self::new_with_source(DocumentSource::Local(path), window, cx);
+        view.reload(window, cx);
+        view
     }
 
     pub(crate) fn new_remote(
@@ -174,7 +176,9 @@ impl TextFileView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_source(DocumentSource::Remote(location), window, cx)
+        let mut view = Self::new_with_source(DocumentSource::Remote(location), window, cx);
+        view.reload(window, cx);
+        view
     }
 
     pub(crate) fn source_label(&self) -> String {
@@ -189,6 +193,7 @@ impl TextFileView {
         matches!(&self.source, DocumentSource::Remote(remote) if remote == location)
     }
 
+    /// 创建共享阅读状态；公开入口再启动 I/O，测试可直接验证相同的界面状态。
     fn new_with_source(
         source: DocumentSource,
         window: &mut Window,
@@ -196,9 +201,8 @@ impl TextFileView {
     ) -> Self {
         let path = source.path().to_owned();
         let language = super::code_tab::language_for_path(&path.to_string_lossy());
-        // Remote Markdown is edited as source. It must not resolve remote image
-        // paths through the local document preview's filesystem loader.
-        let markdown = matches!(language, "markdown") && !source.is_remote();
+        // 本地与远程 Markdown 共用阅读器；图片读取由文档来源单独隔离。
+        let markdown = matches!(language, "markdown");
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .code_editor(language)
@@ -230,8 +234,12 @@ impl TextFileView {
             DocumentSource::Remote(location) => format!("{name} · {}", location.destination),
         };
         let preview_extensions = preview::extensions(path.parent().map(PathBuf::from));
-        let mut this = Self {
-            preview_images: image_cache::DocumentImageCache::new(cx.entity_id(), cx),
+        Self {
+            preview_images: image_cache::DocumentImageCache::new(
+                cx.entity_id(),
+                source.is_remote(),
+                cx,
+            ),
             preview_extensions,
             preview_code_languages: Default::default(),
             path,
@@ -278,17 +286,21 @@ impl TextFileView {
             content_revision: 0,
             preview_task: None,
             _input_subscription: subscription,
-        };
-        this.reload(window, cx);
-        this
+        }
     }
 
     pub(super) fn draft(&self, cx: &App) -> SharedString {
         self.input.read(cx).value()
     }
 
+    /// 预览异步刷新期间，旧段落范围可能超过刚缩短的正文，先检查边界再切片。
     fn source_slice(&self, range: std::ops::Range<usize>, cx: &App) -> Option<String> {
-        self.input.read(cx).text().try_slice(range).ok().map(|slice| slice.to_string())
+        let input = self.input.read(cx);
+        let text = input.text();
+        if range.start > range.end || range.end > text.len() {
+            return None;
+        }
+        text.try_slice(range).ok().map(|slice| slice.to_string())
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -396,7 +408,6 @@ impl TextFileView {
         self.content_revision = self.content_revision.wrapping_add(1);
         self.revision += 1;
         self.preview_task = None;
-        let path = self.path.clone();
         let source = self.source.clone();
         let operation = DocumentOperation::default();
         if let Some(previous) = self.operation.replace(operation.clone()) {
@@ -406,8 +417,8 @@ impl TextFileView {
         let resources = super::scientific_render::assets(cx);
         let task = cx.background_executor().spawn(async move {
             let _permit = resources.document_permit().await;
-            source.load(operation).await.map(|doc| {
-                let outline = markdown.then(|| Outline::prepare(&doc.text, path.parent()));
+            source.clone().load(operation).await.map(|doc| {
+                let outline = markdown.then(|| source.prepare_outline(&doc.text));
                 (doc, outline)
             })
         });
@@ -427,6 +438,12 @@ impl TextFileView {
                             view.input.update(cx, |input, cx| {
                                 input.set_value(document.text.clone(), window, cx)
                             });
+                            // 图片复用已认证的文档连接，不能随 SSH 别名变化切换主机。
+                            if let LoadedDocument::Remote(remote) = &document {
+                                view.preview_images.update(cx, |images, cx| {
+                                    images.set_remote_source(remote.image_source(), window, cx);
+                                });
+                            }
                             view.document = Some(document);
                             view.dirty = false;
                             view.notice = None;
@@ -550,15 +567,15 @@ impl TextFileView {
         let resources = super::scientific_render::assets(cx);
         self.preview_task = Some(cx.spawn(async move |this, cx| {
             executor.timer(Duration::from_millis(250)).await;
-            let Ok((source, path)) =
-                this.update(cx, |view, cx| (view.input.read(cx).value(), view.path.clone()))
+            let Ok((text, source)) =
+                this.update(cx, |view, cx| (view.input.read(cx).value(), view.source.clone()))
             else {
                 return;
             };
             let outline = executor
                 .spawn(async move {
                     let _permit = resources.document_permit().await;
-                    Outline::prepare(&source, path.parent())
+                    source.prepare_outline(&text)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {

@@ -67,7 +67,59 @@ pub(crate) struct RemoteDocument {
     session: Arc<SftpSession>,
 }
 
+/// 图片只持有文档已经认证的 SFTP 连接，不复制正文，也不重新解析主机别名。
+#[derive(Clone)]
+pub(crate) struct RemoteImageSource {
+    session: Arc<SftpSession>,
+}
+
+impl RemoteImageSource {
+    /// 限制图片读取大小；目录、缺失文件和过大的图片交给预览显示加载失败。
+    pub(crate) async fn read(&self, path: String) -> io::Result<Vec<u8>> {
+        const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+        let metadata = self.session.metadata(path.clone()).await.map_err(io::Error::other)?;
+        if !metadata.is_regular() || metadata.len() > MAX_IMAGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Remote image is not a bounded regular file",
+            ));
+        }
+        let file = self.session.open(path).await.map_err(io::Error::other)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Remote image exceeds the size limit",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// 界面任务释放时关闭接收端，从而取消网络读取；超时也由此任务统一处理。
+    pub(crate) async fn load(self, path: String) -> io::Result<Vec<u8>> {
+        let (mut send, receive) = tokio::sync::oneshot::channel();
+        crate::ssh_session::runtime()?.spawn(async move {
+            tokio::select! {
+                _ = send.closed() => {},
+                result = tokio::time::timeout(Duration::from_secs(15), self.read(path)) => {
+                    let result = result.unwrap_or_else(|_| Err(io::Error::new(
+                        io::ErrorKind::TimedOut, "Remote image read timed out",
+                    )));
+                    let _ = send.send(result);
+                },
+            }
+        });
+        receive.await.map_err(|_| io::Error::other("Remote image operation ended"))?
+    }
+}
+
 impl RemoteDocument {
+    /// 图片读取绑定正文来源，但拥有独立的加载与取消生命周期。
+    pub(crate) fn image_source(&self) -> RemoteImageSource {
+        RemoteImageSource { session: self.session.clone() }
+    }
+
     pub(crate) fn size(&self) -> u64 {
         self.metadata.len()
     }

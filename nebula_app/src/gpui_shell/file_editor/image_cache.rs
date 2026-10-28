@@ -27,11 +27,27 @@ pub(super) struct DocumentImageCache {
     byte_limit: usize,
     active: bool,
     generation: u64,
+    remote: bool,
+    remote_source: Option<crate::ssh_sftp::document::RemoteImageSource>,
 }
 
 impl DocumentImageCache {
-    pub(super) fn new(view: EntityId, cx: &mut App) -> Entity<Self> {
-        Self::with_limits(view, IMAGE_BYTES, IMAGE_ENTRIES, cx)
+    /// 来源在创建时确定，远程图片在连接未就绪时也不能退回本地读取。
+    pub(super) fn new(view: EntityId, remote: bool, cx: &mut App) -> Entity<Self> {
+        let cache = Self::with_limits(view, IMAGE_BYTES, IMAGE_ENTRIES, cx);
+        cache.update(cx, |cache, _| cache.remote = remote);
+        cache
+    }
+
+    /// 重新加载正文时替换连接并废弃旧图片任务，防止旧结果覆盖当前内容。
+    pub(super) fn set_remote_source(
+        &mut self,
+        source: crate::ssh_sftp::document::RemoteImageSource,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.clear(Some(window), cx);
+        self.remote_source = Some(source);
     }
 
     fn with_limits(view: EntityId, bytes: usize, entries: usize, cx: &mut App) -> Entity<Self> {
@@ -44,6 +60,8 @@ impl DocumentImageCache {
             byte_limit: bytes,
             active: true,
             generation: 0,
+            remote: false,
+            remote_source: None,
         });
         cx.observe_release(&cache, |cache, cx| {
             cache.clear(None, cx);
@@ -99,6 +117,15 @@ impl DocumentImageCache {
     }
 }
 
+/// 远程图片仅使用位图解码；通用 SVG 解码器可读取外部本机资源，不能在此回退。
+fn remote_image_format(bytes: &[u8]) -> Result<gpui::ImageFormat, ImageCacheError> {
+    let format = image::guess_format(bytes)?;
+    gpui::ImageFormat::from_mime_type(format.to_mime_type()).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::Unsupported, "Unsupported remote image format")
+            .into()
+    })
+}
+
 impl ImageCache for DocumentImageCache {
     fn load(
         &mut self,
@@ -119,8 +146,34 @@ impl ImageCache for DocumentImageCache {
 
         // Call the loader directly: fetch_asset/use_asset would also retain its
         // completed result globally, defeating this owner's eviction policy.
-        let future = AssetLogger::<ImageAssetLoader>::load(resource.clone(), cx);
-        let background = cx.background_executor().spawn(future);
+        // 远程文件路径只走该文档的 SFTP 连接；HTTP 图片保留现有加载器。
+        let remote_path = match resource {
+            Resource::Path(path) if self.remote => {
+                let path = path.to_string_lossy().into_owned();
+                Some(if cfg!(windows) { path.replace('\\', "/") } else { path })
+            },
+            _ => None,
+        };
+        let background = if let Some(path) = remote_path {
+            let source = self.remote_source.clone();
+            let renderer = cx.svg_renderer();
+            cx.background_executor().spawn(async move {
+                let source = source.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "Remote document is not loaded",
+                    )
+                })?;
+                let bytes = source.load(path).await?;
+                // 与本地图一致，只显示动画首帧；不生成包含远程内容的临时文件。
+                let bytes = super::super::http::flatten_animated_to_png(&bytes).unwrap_or(bytes);
+                let format = remote_image_format(&bytes)?;
+                gpui::Image::from_bytes(format, bytes).to_image_data(renderer).map_err(Into::into)
+            })
+        } else {
+            let future = AssetLogger::<ImageAssetLoader>::load(resource.clone(), cx);
+            cx.background_executor().spawn(future)
+        };
         let owner = self.owner.clone();
         let source = resource.clone();
         let generation = self.generation;
@@ -162,6 +215,41 @@ impl ImageCache for DocumentImageCache {
 mod tests {
     use super::*;
     use gpui::{ImageSource, TestAppContext};
+
+    /// SVG 中的外部引用不得交给会读取本机文件的通用解码器。
+    #[test]
+    fn remote_markdown_images_reject_svg_and_keep_raster_support() {
+        let svg =
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="/tmp/local.png"/></svg>"#;
+        assert!(remote_image_format(svg).is_err());
+        assert!(remote_image_format(b"not an image").is_err());
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(2, 2).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        assert_eq!(remote_image_format(bytes.get_ref()).unwrap(), gpui::ImageFormat::Png);
+    }
+
+    /// 远程连接未就绪时，即使图片路径在本机存在也必须返回失败。
+    #[gpui::test]
+    fn remote_markdown_images_never_fall_back_to_local_files(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let document = directory.path().join("image.md");
+        std::fs::write(&document, "").unwrap();
+        let (file, mut cx) = super::super::tests::open(document, cx);
+        let cache = cx.update(|_, cx| DocumentImageCache::new(file.entity_id(), true, cx));
+        let path = directory.path().join("private.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255])).save(&path).unwrap();
+        let resource = Resource::Path(Arc::from(path));
+        cx.update(|window, cx| {
+            cache.update(cx, |cache, cx| assert!(cache.load(&resource, window, cx).is_none()));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            cache.update(cx, |cache, cx| {
+                assert!(cache.load(&resource, window, cx).unwrap().is_err());
+                assert!(cache.loading.is_empty());
+            });
+        });
+    }
 
     #[gpui::test]
     fn suspension_drops_decodes_cancels_jobs_and_reloads_only_on_resume(cx: &mut TestAppContext) {

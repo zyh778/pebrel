@@ -158,3 +158,54 @@ fn retargeted_symlinks_cannot_redirect_an_existing_document_save() {
         assert_eq!(store.files["/other"].data, b"original");
     });
 }
+
+/// 图片沿用正文已认证的 SFTP 会话，支持中文路径，且缺失资源不会退回本机。
+#[test]
+fn remote_markdown_images_use_the_document_session() {
+    run(async {
+        let (store, session) = peer::connect(b"# remote document").await;
+        let document = open(session).await;
+        let path = "/images/中文 图片.png";
+        store.lock().unwrap().files.insert(path.into(), peer::Node::new(b"remote-image"));
+        let images = document.image_source();
+        assert_eq!(images.read(path.into()).await.unwrap(), b"remote-image");
+        assert!(images.read("/missing.png".into()).await.is_err());
+        assert_eq!(document.snapshot.text, "# remote document");
+    });
+}
+
+/// 图片目录和过大数据必须拒绝，不能绕过文档预览的资源边界。
+#[test]
+fn remote_markdown_images_reject_directories_and_oversize_files() {
+    run(async {
+        let (store, session) = peer::connect(b"# remote document").await;
+        let document = open(session).await;
+        let mut directory = peer::Node::new(b"");
+        directory.permissions = 0o040755;
+        store.lock().unwrap().files.insert("/directory".into(), directory);
+        store
+            .lock()
+            .unwrap()
+            .files
+            .insert("/huge.png".into(), peer::Node::new(&vec![0; 16 * 1024 * 1024 + 1]));
+        for path in ["/directory", "/huge.png"] {
+            let error = document.image_source().read(path.into()).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    });
+}
+
+impl RemoteDocument {
+    /// 经真实 SFTP 编解码生成只用于界面测试的快照；连接在读取后关闭，不执行保存。
+    pub(crate) fn preview_fixture(location: RemoteLocation, text: &str) -> Self {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(
+            async {
+                let (store, session) = peer::connect(text.as_bytes()).await;
+                store.lock().unwrap().aliases.insert(location.path.clone(), "/config".into());
+                RemoteDocument::load_from_session(location, session, &DocumentOperation::default())
+                    .await
+                    .unwrap()
+            },
+        )
+    }
+}
