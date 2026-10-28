@@ -200,6 +200,9 @@ pub struct TabSession {
     /// User-selected tab light-strip color. `None` follows the current theme.
     #[serde(default)]
     pub color: Option<Rgb>,
+    /// 固定状态随终端会话保存；列表顺序保留固定先后，旧文件默认未固定。
+    #[serde(default)]
+    pub pinned: bool,
     /// v4: how the first pane starts. `None` (older file) means `Default`.
     #[serde(default)]
     pub launch: Option<LaunchSession>,
@@ -214,7 +217,7 @@ pub struct TabSession {
 impl TabSession {
     /// A v3-shaped tab: one pane at `cwd`, default shell.
     pub fn single(cwd: String, custom_name: Option<String>, color: Option<Rgb>) -> Self {
-        Self { cwd, custom_name, color, launch: None, layout: None, active_pane: 0 }
+        Self { cwd, custom_name, color, pinned: false, launch: None, layout: None, active_pane: 0 }
     }
 }
 
@@ -658,5 +661,20 @@ mod tests {
         let restored = load_from(&path).expect("load_from must parse");
         assert_eq!(restored, session);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 新字段随会话往返保存，未携带该字段的旧快照按未固定读取。
+    #[test]
+    fn pinned_tabs_round_trip_and_old_sessions_default_to_unpinned() {
+        let mut tab = TabSession::single("/work".into(), Some("Pinned".into()), None);
+        tab.pinned = true;
+        let session = Session::new(0, vec![tab]);
+        let json = serde_json::to_string(&session).unwrap();
+        assert_eq!(parse(&json), Some(session));
+
+        let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+        legacy["tabs"][0].as_object_mut().unwrap().remove("pinned");
+        let restored = parse(&serde_json::to_string(&legacy).unwrap()).unwrap();
+        assert!(!restored.tabs[0].pinned);
     }
 }

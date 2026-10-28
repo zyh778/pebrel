@@ -364,6 +364,12 @@ impl NebulaWorkspace {
                         ),
                     ));
                 }
+                if self.is_tab_pinned(*tab_index) || *to_index < self.pinned_tab_count() {
+                    return Err(ApiError::new(
+                        "tab_pinned",
+                        "pinned tabs keep their pinning order",
+                    ));
+                }
                 self.move_tab(*tab_index, *to_index, window, cx);
                 self.runtime_result(
                     json!({
@@ -431,6 +437,13 @@ impl NebulaWorkspace {
                         format!("pane {pane_id} does not exist"),
                     ));
                 };
+                // 不可将未执行的关闭报告为成功，最后一个固定 pane 与标签同受保护。
+                if self.pane_close_removes_pinned_tab(tab_ix) {
+                    return Err(ApiError::new(
+                        "tab_pinned",
+                        "unpin the terminal tab before closing it",
+                    ));
+                }
                 if let Some(process) = self.busy_process_in_tab(tab_ix, Some(*pane_id), cx) {
                     return Err(runtime_close_confirmation(
                         process,

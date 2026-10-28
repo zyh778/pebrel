@@ -223,7 +223,7 @@ impl NebulaWorkspace {
             .tab_drag
             .as_ref()
             .filter(|d| d.active && d.axis == TabDragAxis::Vertical)
-            .map(|d| (d.source, Self::drag_slot(d, self.tabs.len()), d.offset));
+            .map(|d| (d.source, self.drag_slot(d, self.tabs.len()), d.offset));
         let items_running = std::cell::Cell::new(false);
 
         // 折叠只裁剪槽位，不改窗口算法：旧壳 `tabs_avail` 与 `tabs_open`
@@ -249,6 +249,7 @@ impl NebulaWorkspace {
                     renaming,
                     pane_count,
                     local_administrator,
+                    pinned,
                 } = self.tab_presentation(ix, cx, dark);
                 let hover_group: SharedString = format!("sidebar-tab-hover-{ix}").into();
                 let has_program_glyph = program_glyph.is_some();
@@ -393,6 +394,9 @@ impl NebulaWorkspace {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        if pinned {
+                            return;
+                        }
                         this.tab_drag = Some(TabDrag {
                             source: ix,
                             cross_window: this.cross_window_drag_payload(ix, cx),
@@ -430,6 +434,13 @@ impl NebulaWorkspace {
                             .rounded_full()
                             .bg(color),
                     )
+                })
+                // 固定标记常驻显示，不随 hover 或终端活动状态隐藏。
+                .when(pinned, |row| {
+                    row.child(Icon::default()
+                        .path(crate::gpui_shell::assets::nav::PIN)
+                        .size(px(TAB_LABEL_ICON_SIZE))
+                        .text_color(if active { active_fg } else { muted }))
                 })
                 // 权限属于整个会话，先于程序身份呈现，且不被 AI 图标替换。
                 .when(local_administrator, |row| {
@@ -568,6 +579,8 @@ impl NebulaWorkspace {
                                 .when(tab_close_visible, |slot| {
                                         slot.child(
                                             Button::new(("close-tab", ix))
+                                                .debug_selector(move || format!("close-tab-{ix}"))
+                                                .disabled(pinned)
                                                 .icon(IconName::Close)
                                                 .ghost()
                                                 .xsmall()
@@ -999,6 +1012,7 @@ impl NebulaWorkspace {
                 .gap_2()
                 // 两侧工具靠 flex 天然让位，这点内缩只是别让长标题贴到按钮上。
                 .px_4()
+                // 权限属于整个会话，先于程序身份呈现，且不被 AI 图标替换。
                 .when(local_administrator, |row| {
                     row.child(tab_presentation::administrator_badge(
                         "collapsed-title-admin".into(),

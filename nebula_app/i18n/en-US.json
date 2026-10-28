@@ -1168,6 +1168,8 @@
   "files.path_open": "Open directory",
   "files.path_failed": "Could not open this directory: {error}",
   "tab_menu": {
+    "pin": "Pin tab",
+    "unpin": "Unpin tab",
     "fork_ai_session": "Fork AI session",
     "move_to_new_window": "Move to new window",
     "export_as_workspace": "Export as workspace…",

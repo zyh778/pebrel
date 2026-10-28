@@ -9,6 +9,9 @@ impl NebulaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pane_close_removes_pinned_tab(tab_ix) {
+            return;
+        }
         let Some(process) = self.busy_process_in_tab(tab_ix, Some(pane_id), cx) else {
             self.close_pane(tab_ix, pane_id, window, cx);
             return;
@@ -30,7 +33,10 @@ impl NebulaWorkspace {
             )
             .on_ok(move |_, window, cx| {
                 let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.close_pane(tab_ix, pane_id, window, cx);
+                    // 固定/取消固定可能移动标签；pane 身份在确认期间保持稳定。
+                    if let Some(tab_ix) = workspace.tab_of_pane(pane_id) {
+                        workspace.close_pane(tab_ix, pane_id, window, cx);
+                    }
                 });
                 true
             })
@@ -43,6 +49,9 @@ impl NebulaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_tab_pinned(tab_ix) {
+            return;
+        }
         let Some(process) = self.busy_process_in_tab(tab_ix, None, cx) else {
             self.close_tab(tab_ix, window, cx);
             return;
@@ -51,8 +60,10 @@ impl NebulaWorkspace {
         let body: SharedString =
             language.format(Message::WorkspaceCloseRunningProcess, &[("process", &process)]).into();
         let workspace = cx.entity().downgrade();
+        let tab_id = self.tab_meta[tab_ix].runtime_id.clone();
         window.open_dialog(cx, move |dialog, window, _cx| {
             let workspace = workspace.clone();
+            let tab_id = tab_id.clone();
             confirm_dialog(
                 dialog,
                 window,
@@ -64,7 +75,12 @@ impl NebulaWorkspace {
             )
             .on_ok(move |_, window, cx| {
                 let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.close_tab(tab_ix, window, cx);
+                    // 确认框保留原标签身份，不能关闭排序后占据旧下标的其它标签。
+                    if let Some(ix) =
+                        workspace.tab_meta.iter().position(|meta| meta.runtime_id == tab_id)
+                    {
+                        workspace.close_tab(ix, window, cx);
+                    }
                 });
                 true
             })

@@ -372,7 +372,7 @@ impl NebulaWorkspace {
         };
         let position = nebula_settings::RuntimeSettings::load().new_tab_position;
         let at = new_tab_insert_index(position, self.active, self.tabs.len());
-        self.insert_tab_at(
+        let at = self.insert_tab_at(
             at,
             tab,
             TabMeta {
@@ -382,6 +382,7 @@ impl NebulaWorkspace {
                 shell_tag,
                 launch: Some(launch_session),
                 has_bell: false,
+                pinned: false,
             },
         );
         self.active = at;

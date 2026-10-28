@@ -170,6 +170,7 @@ impl NebulaWorkspace {
             renaming: None,
             pane_count: 0,
             local_administrator: false,
+            pinned: false,
         }
     }
 

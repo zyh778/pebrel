@@ -14,6 +14,8 @@ pub(super) struct TabMeta {
     pub(super) custom_name: Option<String>,
     /// 色标（右键菜单的标签颜色）；`None` = 不画色条。
     pub(super) color: Option<Rgb>,
+    /// 固定标记与标签一起移动；固定先后由集合顺序表达，不另存时间戳。
+    pub(super) pinned: bool,
     /// 本 Tab 创建时实际采用的 shell 短标。默认 shell 是“新建时参数”，
     /// 不是全局实时主题；设置改变后既有 PTY 不会换进程，这个标签也不能
     /// 跟着全局值漂移。非终端 Tab 为 `None`。
@@ -43,6 +45,7 @@ pub(super) struct TabPresentation {
     /// 标记、行尾挂一枚数量胶囊；见 [`pane_header::split_badge`]。
     pub(super) pane_count: usize,
     pub(super) local_administrator: bool,
+    pub(super) pinned: bool,
 }
 
 impl NebulaWorkspace {
@@ -148,6 +151,7 @@ impl NebulaWorkspace {
             renaming,
             pane_count,
             local_administrator,
+            pinned: meta.pinned,
         }
     }
 }

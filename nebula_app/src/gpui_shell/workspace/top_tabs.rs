@@ -171,7 +171,7 @@ impl NebulaWorkspace {
             .tab_drag
             .as_ref()
             .filter(|drag| drag.active && drag.axis == TabDragAxis::Horizontal)
-            .map(|drag| (drag.source, Self::drag_slot(drag, self.tabs.len()), drag.offset));
+            .map(|drag| (drag.source, self.drag_slot(drag, self.tabs.len()), drag.offset));
         let items_running = std::cell::Cell::new(false);
         let items = (0..self.top_tab_count())
             .map(|ix| {
@@ -194,6 +194,7 @@ impl NebulaWorkspace {
                     renaming,
                     pane_count,
                     local_administrator,
+                    pinned,
                 } = self.top_tab_presentation(ix, cx, dark);
                 let hover_group: SharedString = format!("top-tab-hover-{ix}").into();
                 let cross_window_drag = self.cross_window_drag_payload(ix, cx);
@@ -314,7 +315,7 @@ impl NebulaWorkspace {
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            if settings_navigation {
+                            if settings_navigation || pinned {
                                 return;
                             }
                             this.tab_drag = Some(TabDrag {
@@ -386,6 +387,12 @@ impl NebulaWorkspace {
                                         .text_color(if active { active_fg } else { muted }),
                                 ),
                         )
+                    })
+                    .when(pinned, |row| {
+                        row.child(Icon::default()
+                            .path(crate::gpui_shell::assets::nav::PIN)
+                            .size(px(TAB_LABEL_ICON_SIZE))
+                            .text_color(if active { active_fg } else { muted }))
                     })
                     .when_some(logo_image.clone(), |row, image| {
                         row.child(
@@ -502,6 +509,8 @@ impl NebulaWorkspace {
                                     .when(tab_close_visible || settings_navigation, |slot| {
                                             slot.child(
                                                 Button::new(("top-close-tab", ix))
+                                                    .debug_selector(move || format!("top-close-tab-{ix}"))
+                                                    .disabled(pinned)
                                                     .icon(IconName::Close)
                                                     .ghost()
                                                     .xsmall()

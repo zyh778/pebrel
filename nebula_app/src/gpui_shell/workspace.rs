@@ -88,6 +88,7 @@ mod ssh_dialog;
 mod tab_drag;
 mod tab_duplication;
 mod tab_menu;
+mod tab_order;
 mod tab_presentation;
 use tab_presentation::TabMeta;
 use tab_presentation::TabPresentation;
@@ -783,45 +784,6 @@ pub struct NebulaWorkspace {
 }
 
 impl NebulaWorkspace {
-    /// 所有新建标签共用同一个插入口，避免本地/SSH/设置各自解释配置。
-    fn insert_new_tab(&mut self, tab: WorkspaceTab) {
-        let position = nebula_settings::RuntimeSettings::load().new_tab_position;
-        let at = new_tab_insert_index(position, self.active, self.tabs.len());
-        self.insert_tab_at(at, tab, TabMeta::default());
-        self.active = at;
-        self.reveal_active_tab();
-    }
-
-    /// `tabs` + `tab_meta` 的唯一插入口（见 [`TabMeta`] 的同下标合同）。
-    fn insert_tab_at(&mut self, at: usize, tab: WorkspaceTab, meta: TabMeta) {
-        let at = at.min(self.tabs.len());
-        self.tabs.insert(at, tab);
-        self.tab_meta.insert(at, meta);
-        self.clamp_tabs_scroll();
-    }
-
-    /// `tabs` + `tab_meta` 的唯一移除口；返回被摘的 tab 供调用方回收会话。
-    fn remove_tab_at(&mut self, ix: usize) -> Option<(WorkspaceTab, TabMeta)> {
-        if ix >= self.tabs.len() {
-            return None;
-        }
-        if self.pane_rename.as_ref().is_some_and(|edit| self.tab_of_pane(edit.pane_id) == Some(ix))
-        {
-            self.pane_rename = None;
-        }
-        let tab = self.tabs.remove(ix);
-        // 长度不齐时（理论上不会）宁可给默认元数据，也不要 panic。
-        let meta =
-            if ix < self.tab_meta.len() { self.tab_meta.remove(ix) } else { TabMeta::default() };
-        self.clamp_tabs_scroll();
-        Some((tab, meta))
-    }
-
-    /// 当前标签的元数据（下标越界时给一份默认值，读取点因此不必各自判空）。
-    fn meta(&self, ix: usize) -> TabMeta {
-        self.tab_meta.get(ix).cloned().unwrap_or_default()
-    }
-
     pub fn new(
         window: &mut Window,
         ai_events: Option<std::sync::mpsc::Receiver<crate::ai_hook::AiHookEvent>>,
@@ -1224,7 +1186,7 @@ impl NebulaWorkspace {
         };
         let position = nebula_settings::RuntimeSettings::load().new_tab_position;
         let at = new_tab_insert_index(position, self.active, self.tabs.len());
-        self.insert_tab_at(
+        let at = self.insert_tab_at(
             at,
             tab,
             TabMeta { shell_tag, launch: Some(launch_session), ..TabMeta::default() },
@@ -1284,7 +1246,7 @@ impl NebulaWorkspace {
         };
         let position = nebula_settings::RuntimeSettings::load().new_tab_position;
         let at = new_tab_insert_index(position, self.active, self.tabs.len());
-        self.insert_tab_at(
+        let at = self.insert_tab_at(
             at,
             tab,
             TabMeta {
@@ -1461,6 +1423,10 @@ impl NebulaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 最后一个 pane 退出或被关闭时仍须保留固定标签及其终端内容。
+        if self.pane_close_removes_pinned_tab(tab_ix) {
+            return;
+        }
         if let Some(edit) = self.pane_rename.as_ref()
             && self.tab_of_pane(edit.pane_id) == Some(tab_ix)
             && let Some(WorkspaceTab::Terminal { panes, .. }) = self.tabs.get(tab_ix)
@@ -1623,13 +1589,16 @@ impl NebulaWorkspace {
     /// 整 tab 关闭（侧栏 ×）逐 pane 回收会话；最后一个 tab 按驻留设置关窗。
     /// 实体引用清零后 `TerminalView::drop` 再兜底。
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.guard_file_tab_close(ix, window, cx) {
+        if self.is_tab_pinned(ix) || self.guard_file_tab_close(ix, window, cx) {
             return;
         }
         self.finish_close_tab(ix, window, cx);
     }
 
     fn finish_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_tab_pinned(ix) {
+            return;
+        }
         // Focus mode is scoped to the current document view. Closing any tab
         // must first restore workspace chrome so an old entity cannot leave the
         // next active tab in an immersive layout.

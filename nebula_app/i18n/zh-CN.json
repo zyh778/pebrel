@@ -1168,6 +1168,8 @@
   "files.path_open": "打开目录",
   "files.path_failed": "无法打开这个目录：{error}",
   "tab_menu": {
+    "pin": "固定标签",
+    "unpin": "取消固定",
     "fork_ai_session": "分叉 AI 会话",
     "move_to_new_window": "移到新窗口",
     "export_as_workspace": "导出为工作区…",

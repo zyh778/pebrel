@@ -112,9 +112,15 @@ impl NebulaWorkspace {
     }
 
     /// 源下标加单轴位移换算出的整槽数；越过半格即换位。
-    pub(super) fn drag_slot(drag: &TabDrag, len: usize) -> usize {
+    pub(super) fn drag_slot(&self, drag: &TabDrag, len: usize) -> usize {
+        if self.is_tab_pinned(drag.source) {
+            return drag.source;
+        }
         let slots = (drag.offset / drag.pitch.max(1.0)).round() as isize;
-        (drag.source as isize + slots).clamp(0, len.saturating_sub(1) as isize) as usize
+        (drag.source as isize + slots).clamp(
+            self.pinned_tab_count().min(len.saturating_sub(1)) as isize,
+            len.saturating_sub(1) as isize,
+        ) as usize
     }
 
     pub(super) fn update_tab_drag(
@@ -161,6 +167,7 @@ impl NebulaWorkspace {
 
     fn update_tab_drag_position(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         let len = self.tabs.len();
+        let first_unpinned = self.pinned_tab_count();
         // dock 必须在可变借用 drag 前计算；只有两个 Terminal tab 之间允许。
         let source = self.tab_drag.as_ref().map(|drag| drag.source);
         let dock =
@@ -176,7 +183,7 @@ impl NebulaWorkspace {
                 TabDragAxis::Vertical => dy,
                 TabDragAxis::Horizontal => dx,
             };
-            let before = -(drag.source as f32) * drag.pitch;
+            let before = (first_unpinned as f32 - drag.source as f32) * drag.pitch;
             let after = (len.saturating_sub(1) as f32 - drag.source as f32) * drag.pitch;
             drag.offset = delta.clamp(before, after.max(before));
             drag.dock = dock;
@@ -191,7 +198,7 @@ impl NebulaWorkspace {
             if let Some(nav) = drag.dock {
                 self.dock_tab_into_active(drag.source, nav, window, cx);
             } else {
-                let target = Self::drag_slot(&drag, self.tabs.len());
+                let target = self.drag_slot(&drag, self.tabs.len());
                 self.move_tab(drag.source, target, window, cx);
             }
         }
@@ -199,7 +206,8 @@ impl NebulaWorkspace {
     }
 
     fn dock_allowed(&self, source: usize) -> bool {
-        source != self.active
+        !self.is_tab_pinned(source)
+            && source != self.active
             && self.tabs.get(source).is_some_and(WorkspaceTab::is_terminal)
             && self.tabs.get(self.active).is_some_and(WorkspaceTab::is_terminal)
     }
@@ -324,34 +332,6 @@ impl NebulaWorkspace {
         // 两个原本独立的 tab 合并后，旧广播范围已经失真；显式关闭，避免
         // 用户下一次击键意外扩散到刚并入的 pane。
         *broadcast = false;
-        self.focus_active(window, cx);
-        cx.notify();
-    }
-
-    pub(super) fn move_tab(
-        &mut self,
-        from: usize,
-        to: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
-            return;
-        }
-        let Some((tab, meta)) = self.remove_tab_at(from) else { return };
-        self.insert_tab_at(to, tab, meta);
-        self.active = if self.active == from {
-            to
-        } else {
-            let mut ix = self.active;
-            if ix > from {
-                ix -= 1;
-            }
-            if ix >= to {
-                ix += 1;
-            }
-            ix
-        };
         self.focus_active(window, cx);
         cx.notify();
     }

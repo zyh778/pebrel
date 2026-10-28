@@ -181,6 +181,7 @@ impl NebulaWorkspace {
             cwd: String::new(),
             custom_name: meta.custom_name,
             color: meta.color,
+            pinned: false,
             launch: meta.launch,
             active_pane: tree.leaves().iter().position(|id| id == focused).unwrap_or(0),
             layout: Some(layout),
@@ -189,7 +190,8 @@ impl NebulaWorkspace {
             self.leave_settings(window, cx);
         }
         let position = nebula_settings::RuntimeSettings::load().new_tab_position;
-        let at = new_tab_insert_index(position, self.active, self.tabs.len());
+        let at = new_tab_insert_index(position, self.active, self.tabs.len())
+            .max(self.pinned_tab_count());
         if self.restore_tab_at(&duplicate, false, at, window, cx) {
             self.active = at;
             self.reveal_active_tab();

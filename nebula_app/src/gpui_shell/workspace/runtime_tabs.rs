@@ -98,6 +98,9 @@ impl NebulaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, ApiError> {
+        if self.is_tab_pinned(index) {
+            return Err(ApiError::new("tab_pinned", "unpin the terminal tab before closing it"));
+        }
         let tab = self
             .tabs
             .get(index)

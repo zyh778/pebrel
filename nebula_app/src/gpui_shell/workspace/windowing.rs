@@ -1501,6 +1501,9 @@ impl NebulaWorkspace {
         ix: usize,
         cx: &Context<Self>,
     ) -> Option<CrossWindowTabDrag> {
+        if self.is_tab_pinned(ix) {
+            return None;
+        }
         let WorkspaceTab::Terminal { focused, .. } = self.tabs.get(ix)? else { return None };
         Some(CrossWindowTabDrag {
             source: cx.entity().downgrade(),
@@ -1579,6 +1582,9 @@ impl NebulaWorkspace {
 
     fn detach_terminal_tab(&mut self, pane_id: u64) -> Option<DetachedTerminalTab> {
         let ix = self.tab_of_pane(pane_id)?;
+        if self.is_tab_pinned(ix) {
+            return None;
+        }
         let (tab, meta) = self.remove_tab_at(ix)?;
         let WorkspaceTab::Terminal { panes, .. } = &tab else {
             self.insert_tab_at(ix, tab, meta);
@@ -1648,8 +1654,7 @@ impl NebulaWorkspace {
             *broadcast = false;
         } else {
             let at = self.tabs.len();
-            self.insert_tab_at(at, tab, meta);
-            self.active = at;
+            self.active = self.insert_tab_at(at, tab, meta);
         }
         self.cross_window_dock = None;
         self.reveal_active_tab();

@@ -107,6 +107,8 @@ impl NebulaWorkspace {
         let ai_fork = tab_ai_fork_enabled(self, ix, cx);
         let color = self.meta(ix).color;
         let tab_count = self.tabs.len();
+        let pinned = self.is_tab_pinned(ix);
+        let first_unpinned = self.pinned_tab_count();
         let retry =
             self.tabs[ix].focused_view().filter(|view| view.read(cx).can_retry_recovery()).cloned();
         let choose_session = self.tabs[ix]
@@ -141,13 +143,17 @@ impl NebulaWorkspace {
                 workspace,
                 ix,
                 terminal,
+                pinned,
+                first_unpinned,
                 ai_fork,
                 color,
                 tab_count,
                 language,
             )
         });
-        menu.focus_handle(cx).focus(window, cx);
+        // 激活另一标签会延迟恢复终端焦点；菜单须在它之后取得键盘焦点。
+        let focus = menu.focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
         let subscription = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.tab_menu = None;
             cx.notify();
@@ -181,6 +187,8 @@ impl NebulaWorkspace {
         workspace: gpui::WeakEntity<Self>,
         ix: usize,
         terminal: bool,
+        pinned: bool,
+        first_unpinned: usize,
         ai_fork: bool,
         color: Option<Rgb>,
         tab_count: usize,
@@ -203,6 +211,22 @@ impl NebulaWorkspace {
                 .separator();
         }
         if terminal {
+            let pin = workspace.clone();
+            menu = menu
+                .item(
+                    PopupMenuItem::new(language.text(if pinned {
+                        Message::TabMenuUnpin
+                    } else {
+                        Message::TabMenuPin
+                    }))
+                    .icon(Icon::default().path(crate::gpui_shell::assets::nav::PIN))
+                    .on_click(move |_, window, cx| {
+                        let _ = pin.update(cx, |workspace, cx| {
+                            workspace.set_tab_pinned(ix, !pinned, window, cx);
+                        });
+                    }),
+                )
+                .separator();
             let duplicate = workspace.clone();
             let move_to_window = workspace.clone();
             let export = workspace.clone();
@@ -221,6 +245,7 @@ impl NebulaWorkspace {
                 .item(
                     PopupMenuItem::new(language.text(Message::TabMenuMoveToNewWindow))
                         .icon(IconName::ExternalLink)
+                        .disabled(pinned)
                         .on_click(move |_, _, cx| {
                             if let Some(workspace) = move_to_window.upgrade() {
                                 workspace.update(cx, |workspace, cx| {
@@ -289,7 +314,7 @@ impl NebulaWorkspace {
                 PopupMenuItem::new(language.text(Message::TabMenuMoveLeft))
                     .icon(IconName::ArrowLeft)
                     .action(Box::new(MoveTabLeft))
-                    .disabled(ix == 0)
+                    .disabled(pinned || ix <= first_unpinned)
                     .on_click(move |_, window, cx| {
                         if let Some(workspace) = move_left.upgrade() {
                             workspace.update(cx, |workspace, cx| {
@@ -303,7 +328,7 @@ impl NebulaWorkspace {
                 PopupMenuItem::new(language.text(Message::TabMenuMoveRight))
                     .icon(IconName::ArrowRight)
                     .action(Box::new(MoveTabRight))
-                    .disabled(ix + 1 >= tab_count)
+                    .disabled(pinned || ix + 1 >= tab_count)
                     .on_click(move |_, window, cx| {
                         if let Some(workspace) = move_right.upgrade() {
                             workspace.update(cx, |workspace, cx| {
@@ -330,6 +355,7 @@ impl NebulaWorkspace {
                 PopupMenuItem::new(language.text(Message::CommonClose))
                     .icon(IconName::Close)
                     .action(Box::new(CloseActiveTerminal))
+                    .disabled(pinned)
                     .on_click(move |_, window, cx| {
                         if let Some(workspace) = close.upgrade() {
                             workspace.update(cx, |workspace, cx| {
