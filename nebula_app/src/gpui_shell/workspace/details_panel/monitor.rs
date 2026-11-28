@@ -144,6 +144,7 @@ impl MonitorPanel {
 enum Sampler {
     Local(LocalSampler),
     Remote(RemoteSampler),
+    RemoteGpu(gpu_probe::RemoteSampler),
 }
 
 impl NebulaWorkspace {
@@ -284,15 +285,22 @@ async fn next_sample(
 ) -> (Option<Sampler>, Result<Sample, Error>) {
     if kind == Kind::Gpu {
         let target = target.clone();
-        let result = super::super::remote_files::remote_call(move || async move {
-            match target {
-                Target::Local => gpu_probe::sample_local().await,
-                Target::Remote { destination, .. } => gpu_probe::sample_remote(&destination).await,
-            }
+        return super::super::remote_files::remote_call(move || async move {
+            let (sampler, result) = match target {
+                Target::Local => (None, gpu_probe::sample_local().await),
+                Target::Remote { destination, .. } => {
+                    let mut remote = match sampler {
+                        Some(Sampler::RemoteGpu(remote)) => remote,
+                        _ => gpu_probe::RemoteSampler::default(),
+                    };
+                    let result = remote.read(&destination).await;
+                    (Some(Sampler::RemoteGpu(remote)), result)
+                },
+            };
+            (sampler, result.map(Sample::Gpu).map_err(Error::Gpu))
         })
         .await
-        .unwrap_or(Err(gpu_probe::Error::Unavailable));
-        return (None, result.map(Sample::Gpu).map_err(Error::Gpu));
+        .unwrap_or((None, Err(Error::Gpu(gpu_probe::Error::Unavailable))));
     }
     match target {
         Target::Local => {
@@ -314,10 +322,7 @@ async fn next_sample(
                     Some(Sampler::Remote(remote)) => remote,
                     _ => RemoteSampler::default(),
                 };
-                let result = match crate::resource_monitor::sample_remote(&destination).await {
-                    Ok(text) => remote.sample(&text, std::time::Instant::now()),
-                    Err(error) => Err(error),
-                };
+                let result = remote.read(&destination).await;
                 (
                     Some(Sampler::Remote(remote)),
                     result.map(Sample::Resources).map_err(Error::Resources),

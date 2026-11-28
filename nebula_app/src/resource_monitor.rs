@@ -3,12 +3,14 @@
 pub(crate) mod gpu;
 mod local;
 mod remote;
+mod remote_probe;
+mod windows;
 
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 pub(crate) use local::LocalSampler;
-pub(crate) use remote::{RemoteSampler, sample_remote};
+pub(crate) use remote::RemoteSampler;
 
 /// 所有容量统一使用字节，零总量表示该资源未启用或不可用。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -56,6 +58,8 @@ pub(crate) struct Snapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SampleError {
     Unsupported,
+    PermissionDenied,
+    TimedOut,
     Unavailable(String),
 }
 
@@ -63,7 +67,13 @@ impl std::fmt::Display for SampleError {
     /// 错误只携带诊断原因，不回显远端完整输出。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unsupported => f.write_str("resource monitoring requires Linux /proc"),
+            Self::Unsupported => {
+                f.write_str("resource monitoring requires Linux /proc or Windows PowerShell/CIM")
+            },
+            Self::PermissionDenied => {
+                f.write_str("permission denied while querying remote resource counters")
+            },
+            Self::TimedOut => f.write_str("resource probe timed out"),
             Self::Unavailable(message) => f.write_str(message),
         }
     }

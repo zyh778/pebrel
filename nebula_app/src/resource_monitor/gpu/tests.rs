@@ -33,6 +33,67 @@ fn zero_unknown_and_empty_are_distinct() {
     assert!(parse("").unwrap().is_empty());
 }
 
+/// 权限、驱动、无设备、缺少工具与超时使用明确状态，不能全部归为临时不可读。
+#[test]
+fn query_failures_preserve_their_actionable_reason() {
+    for code in [4, 9, 12, 13, 15] {
+        assert_eq!(parse(&format!("PEBREL_GPU_ERROR_{code}\r\n")), Err(query_error(code)));
+    }
+    assert_eq!(parse("PEBREL_GPU_ERROR_4"), Err(Error::PermissionDenied));
+    assert_eq!(parse("PEBREL_GPU_ERROR_9"), Err(Error::DriverUnavailable));
+    assert_eq!(parse("PEBREL_GPU_TIMEOUT"), Err(Error::TimedOut));
+    assert_eq!(parse("PEBREL_GPU_QUERY_FAILED"), Err(Error::Unavailable));
+    assert_eq!(parse("PEBREL_GPU_ERROR_invalid"), Err(Error::InvalidOutput));
+}
+
+/// Windows 的 SSH PATH 缺少工具时，PowerShell 与 CMD 中转都能从驱动目录找到它。
+#[cfg(windows)]
+#[test]
+fn native_windows_gpu_query_does_not_require_the_tool_in_path() {
+    crate::ssh_session::runtime().unwrap().block_on(async {
+        let script =
+            format!("function global:Get-Command {{ return $null }}\n{}", windows_script());
+        for through_cmd in [false, true] {
+            let shell = if through_cmd {
+                std::path::PathBuf::from(std::env::var_os("ComSpec").unwrap())
+            } else {
+                std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                    .join("System32/WindowsPowerShell/v1.0/powershell.exe")
+            };
+            let mut command = tokio::process::Command::new(shell);
+            if through_cmd {
+                let script = super::super::remote_probe::windows_command(&script);
+                assert!(script.len() < 8100);
+                command.args(["/D", "/S", "/C", &script]);
+            } else {
+                command.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-EncodedCommand",
+                    &crate::ssh_session::encode_powershell_script(&script),
+                ]);
+            }
+            command
+                .env_remove("PSModulePath")
+                .creation_flags(crate::platform::process::CREATE_NO_WINDOW);
+            let result = sample_command(command, BUDGET).await;
+            match result {
+                Ok(devices) => println!(
+                    "native Windows GPU query (cmd={through_cmd}): {} devices",
+                    devices.len()
+                ),
+                Err(Error::MissingTool | Error::DriverUnavailable | Error::PermissionDenied) => {
+                    println!("native Windows GPU query: hardware or driver access unavailable");
+                },
+                Err(error) => {
+                    panic!("Windows GPU query did not produce a recognized result: {error:?}")
+                },
+            }
+        }
+    });
+}
+
 /// 坏帧不能成为合法图表，包括 NaN、越界、溢出、重复身份和驱动错误文本。
 #[test]
 fn rejects_invalid_fields_and_unbounded_output() {
@@ -76,7 +137,7 @@ fn remote_script_distinguishes_no_tool_no_device_and_driver_failure() {
         for (output, status, expected) in [
             (CARD, 0, parse(CARD)),
             ("No devices were found", 6, Ok(vec![])),
-            ("driver failure", 9, Err(Error::Unavailable)),
+            ("driver failure", 9, Err(Error::DriverUnavailable)),
         ] {
             std::fs::write(&tool, format!("#!/bin/sh\nprintf '%s\\n' '{output}'\nexit {status}\n"))
                 .unwrap();

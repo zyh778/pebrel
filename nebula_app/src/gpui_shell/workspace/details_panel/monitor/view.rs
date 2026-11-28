@@ -35,8 +35,18 @@ impl NebulaWorkspace {
         } else if let Some(error) = &panel.error {
             Some(match error {
                 Error::Resources(SampleError::Unsupported) => Message::ResourceMonitorUnsupported,
+                Error::Resources(SampleError::PermissionDenied) => {
+                    Message::ResourceMonitorPermissionDenied
+                },
+                Error::Resources(SampleError::TimedOut) => Message::ResourceMonitorTimedOut,
                 Error::Resources(_) => Message::ResourceMonitorUnavailable,
                 Error::Gpu(gpu_probe::Error::MissingTool) => Message::GpuMonitorMissingTool,
+                Error::Gpu(gpu_probe::Error::PermissionDenied) => {
+                    Message::GpuMonitorPermissionDenied
+                },
+                Error::Gpu(gpu_probe::Error::DriverUnavailable) => {
+                    Message::GpuMonitorDriverUnavailable
+                },
                 Error::Gpu(gpu_probe::Error::TimedOut) => Message::GpuMonitorTimedOut,
                 Error::Gpu(_) => Message::GpuMonitorUnavailable,
             })

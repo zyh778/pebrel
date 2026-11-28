@@ -31,6 +31,8 @@ pub(crate) struct Device {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     MissingTool,
+    PermissionDenied,
+    DriverUnavailable,
     Unavailable,
     TimedOut,
     InvalidOutput,
@@ -62,23 +64,43 @@ pub(crate) async fn sample_local() -> Result<Vec<Device>, Error> {
     sample_command(command, BUDGET).await
 }
 
-/// 独立 SSH exec 复用已有认证会话，总预算包含获取连接与收集输出。
-pub(crate) async fn sample_remote(destination: &str) -> Result<Vec<Device>, Error> {
-    let script = remote_script();
-    let text = tokio::time::timeout(
-        BUDGET,
-        crate::ssh_session::exec_capture_connected(
-            destination,
-            "sh -s",
-            script.as_bytes(),
-            BUDGET,
-            OUTPUT_LIMIT,
-        ),
-    )
-    .await
-    .map_err(|_| Error::TimedOut)?
-    .map_err(|_| Error::Unavailable)?;
-    parse(&text)
+/// 远端采集器随面板任务存活，缓存已成功的执行方式，不缓存 GPU 数值。
+#[derive(Default)]
+pub(crate) struct RemoteSampler {
+    probe: super::remote_probe::Probe,
+}
+
+impl RemoteSampler {
+    /// Windows 与 POSIX 都复用已认证连接和三秒总预算，取消只关闭本次查询通道。
+    pub async fn read(&mut self, destination: &str) -> Result<Vec<Device>, Error> {
+        let unix = remote_script();
+        let windows = windows_script();
+        let text = self
+            .probe
+            .read(
+                destination,
+                super::remote_probe::Query {
+                    unix: &unix,
+                    windows: &windows,
+                    fallback_marker: "PEBREL_GPU_NO_TOOL",
+                    budget: BUDGET,
+                    windows_budget: BUDGET,
+                    windows_initial_budget: BUDGET,
+                    limit: OUTPUT_LIMIT,
+                },
+            )
+            .await
+            .map_err(|error| match error {
+                super::remote_probe::Error::TimedOut => Error::TimedOut,
+                super::remote_probe::Error::Unavailable(_) => Error::Unavailable,
+            })?;
+        parse(&text)
+    }
+}
+
+/// 只插入编译期查询参数；系统路径由远端 Windows 本机 API 查找。
+fn windows_script() -> String {
+    format!("$pebrelArguments = @('{QUERY}', '{FORMAT}')\n{}", include_str!("gpu/windows.ps1"))
 }
 
 /// 探测脚本仅含固定查询参数，主机名、路径和终端内容不会插入命令。
@@ -95,7 +117,7 @@ status=$?
 case "$status" in
     0) printf '%s\n' "$output" ;;
     6) printf 'PEBREL_GPU_NO_DEVICES\n' ;;
-    *) exit "$status" ;;
+    *) printf 'PEBREL_GPU_ERROR_%s\n' "$status" ;;
 esac
 "#
     )
@@ -116,6 +138,8 @@ async fn sample_command(
             .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     Error::MissingTool
+                } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    Error::PermissionDenied
                 } else {
                     Error::Unavailable
                 }
@@ -139,7 +163,7 @@ async fn sample_command(
             return Ok(Vec::new());
         }
         if !status.success() {
-            return Err(Error::Unavailable);
+            return Err(status.code().map(query_error).unwrap_or(Error::Unavailable));
         }
         parse(std::str::from_utf8(&output).map_err(|_| Error::InvalidOutput)?)
     })
@@ -172,6 +196,15 @@ fn memory(value: &str) -> Result<Option<u64>, Error> {
         .ok_or(Error::InvalidOutput)
 }
 
+/// NVIDIA 文档中的退出码同时用于本机和远端采集，避免两套错误含义。
+fn query_error(code: i32) -> Error {
+    match code {
+        4 => Error::PermissionDenied,
+        9 | 12 | 13 => Error::DriverUnavailable,
+        _ => Error::Unavailable,
+    }
+}
+
 /// 有界 CSV 只接收完整设备记录；重复 UUID/索引和多余协议文本均不能混入图表。
 fn parse(text: &str) -> Result<Vec<Device>, Error> {
     if text.len() > OUTPUT_LIMIT {
@@ -180,7 +213,12 @@ fn parse(text: &str) -> Result<Vec<Device>, Error> {
     match text.trim() {
         "PEBREL_GPU_NO_TOOL" => return Err(Error::MissingTool),
         "PEBREL_GPU_NO_DEVICES" | "" => return Ok(Vec::new()),
+        "PEBREL_GPU_TIMEOUT" => return Err(Error::TimedOut),
+        "PEBREL_GPU_QUERY_FAILED" => return Err(Error::Unavailable),
         _ => {},
+    }
+    if let Some(code) = text.trim().strip_prefix("PEBREL_GPU_ERROR_") {
+        return Err(query_error(code.parse().map_err(|_| Error::InvalidOutput)?));
     }
     let mut devices = Vec::new();
     let mut uuids = BTreeSet::new();

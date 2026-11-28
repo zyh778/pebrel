@@ -71,6 +71,12 @@ enum Mode {
     CompletionMetadata,
     Integration,
     RejectIntegration,
+    WindowsShell,
+    WindowsMonitor,
+    WindowsMonitorSlow,
+    WindowsMonitorFlaky,
+    WindowsMonitorCancelled,
+    LinuxMonitor,
 }
 
 struct Loopback {
@@ -80,6 +86,7 @@ struct Loopback {
     window_changes: mpsc::UnboundedSender<WindowSize>,
     channels: Vec<Channel<server::Msg>>,
     scripts: std::collections::HashMap<ChannelId, Vec<u8>>,
+    monitor_queries: usize,
 }
 
 impl server::Handler for Loopback {
@@ -95,6 +102,77 @@ impl server::Handler for Loopback {
         command: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.mode == Mode::LinuxMonitor {
+            // data 通道也记录 stdin；为 exec 单独加标签，计数不能把脚本输入当第二次查询。
+            self.data.send([b"MONITOR_EXEC:".as_slice(), command].concat()).unwrap();
+            if command != b"sh -s" {
+                return session.channel_failure(channel);
+            }
+            session.channel_success(channel)?;
+            session.data(channel, "PEBREL_RESOURCE_V1\n[cpu]\ncpu 100 0 100 800\n[memory]\nMemTotal: 1024 kB\nMemAvailable: 512 kB\n[network]\n\n[disks]\n")?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            return Ok(());
+        }
+        if matches!(
+            self.mode,
+            Mode::WindowsMonitor
+                | Mode::WindowsMonitorSlow
+                | Mode::WindowsMonitorFlaky
+                | Mode::WindowsMonitorCancelled
+        ) {
+            self.data.send(command.to_vec()).unwrap();
+            // Windows OpenSSH 没有 POSIX sh；只接受固定的编码 PowerShell 采集命令。
+            if !command.starts_with(b"powershell.exe ") {
+                return session.channel_failure(channel);
+            }
+            self.monitor_queries += 1;
+            if self.mode == Mode::WindowsMonitorSlow {
+                tokio::time::sleep(Duration::from_millis(if self.monitor_queries == 1 {
+                    4000
+                } else {
+                    3100
+                }))
+                .await;
+            }
+            if self.mode == Mode::WindowsMonitorFlaky && self.monitor_queries == 2 {
+                return session.channel_failure(channel);
+            }
+            if self.mode == Mode::WindowsMonitorCancelled && self.monitor_queries == 1 {
+                session.channel_success(channel)?;
+                return Ok(());
+            }
+            use base64::Engine as _;
+            let encoded = std::str::from_utf8(command).unwrap().split_whitespace().last().unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+            let words: Vec<_> =
+                bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+            let script = String::from_utf16(&words).unwrap();
+            let output = if script.contains("--query-gpu") {
+                "0, GPU-windows-fixture, 36, 1024, 8192, 48, 42, 150, Windows NVIDIA GPU\r\n"
+            } else {
+                "PEBREL_RESOURCE_WINDOWS_V1\r\n{\"cpu_percent\":25.0,\"memory\":{\"used\":4096,\"total\":8192},\"swap\":{\"used\":0,\"total\":0},\"network\":[],\"disks\":[{\"mount\":\"C:\\\\\",\"used\":1024,\"total\":4096}]}\r\n"
+            };
+            session.channel_success(channel)?;
+            session.data(channel, output)?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            return Ok(());
+        }
+        if command.starts_with(b"powershell.exe ") || command.starts_with(b"& '") {
+            if self.mode != Mode::WindowsShell {
+                return session.channel_failure(channel);
+            }
+            session.channel_success(channel)?;
+            if command.windows(b"-NonInteractive".len()).any(|part| part == b"-NonInteractive") {
+                session.data(channel, "{\"shell\":\"C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe\"}\n")?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+            } else {
+                self.data.send(command.to_vec()).unwrap();
+            }
+            return Ok(());
+        }
         if self.mode == Mode::CompletionMetadata {
             if command == b"python3 -I -S -" {
                 self.scripts.insert(channel, Vec::new());
@@ -546,6 +624,7 @@ impl Fixture {
                     window_changes: window_changes_tx.clone(),
                     channels: Vec::new(),
                     scripts: Default::default(),
+                    monitor_queries: 0,
                 };
                 first = false;
                 let config = config.clone();
@@ -696,6 +775,27 @@ fn shell_confirmation_preserves_early_output_and_remote_directory() {
         ));
         let command = fixture.data.recv().await.unwrap();
         assert_eq!(command, b"cd '/srv/Team'\\''s App '\r");
+        drop(channel);
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+/// Windows 服务端须通过集成启动命令上报目录，而非发送 POSIX 风格的 cd。
+#[test]
+fn windows_ssh_shell_bootstrap_installs_cwd_reporting() {
+    check(async {
+        let mut fixture = Fixture::new(Mode::WindowsShell).await;
+        let acquired = fixture.connect().await;
+        let (channel, _) =
+            open_shell(&acquired, size(), Some("/C:/Users/Team's App"), &Events::default())
+                .await
+                .unwrap();
+        let command = fixture.data.recv().await.unwrap();
+        assert!(
+            command.starts_with(b"& '"),
+            "Windows SSH must install cwd reporting before opening the shell: {command:?}"
+        );
+        assert!(command.windows(b"-EncodedCommand".len()).any(|part| part == b"-EncodedCommand"));
         drop(channel);
         fixture.forget(&acquired.session).await;
     });
@@ -1098,6 +1198,130 @@ fn connected_monitor_probe_skips_resolution_and_keeps_the_terminal_connection() 
             super::super::exec_capture_connected(&destination, "probe", &[], budget, 1024).await;
         super::super::connection_pool().lock().await.remove(&duplicate);
         assert!(ambiguous.is_err(), "multiple active routes must not be guessed");
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+/// Windows SSH 没有 sh 时，资源采集仍须复用已认证连接，并缓存已验证的采集方式。
+#[test]
+fn windows_ssh_resource_monitor_reads_without_posix_shell() {
+    check(async {
+        let mut fixture = Fixture::new(Mode::WindowsMonitor).await;
+        let acquired = fixture.connect().await;
+        let destination = fixture.route.destination.original.clone();
+        let mut sampler = crate::resource_monitor::RemoteSampler::default();
+        let snapshot = sampler
+            .read(&destination)
+            .await
+            .expect("Windows SSH resource monitoring must not require sh or /proc");
+        assert_eq!(snapshot.cpu_percent, Some(25.0));
+        assert_eq!(snapshot.memory.used, 4096);
+        sampler.read(&destination).await.unwrap();
+        let commands: Vec<_> = std::iter::from_fn(|| fixture.data.try_recv().ok()).collect();
+        assert_eq!(commands.len(), 3, "the second sample must not retry the missing sh");
+        assert_eq!(commands[0], b"sh -s");
+        assert!(!acquired.session.is_closed());
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+/// Windows SSH 的 GPU 查询须使用 Windows 可执行程序，不依赖 sh 的 PATH 和语法。
+#[test]
+fn windows_ssh_gpu_monitor_reads_without_posix_shell() {
+    check(async {
+        let mut fixture = Fixture::new(Mode::WindowsMonitor).await;
+        let acquired = fixture.connect().await;
+        let destination = fixture.route.destination.original.clone();
+        let mut sampler = crate::resource_monitor::gpu::RemoteSampler::default();
+        let devices = sampler
+            .read(&destination)
+            .await
+            .expect("Windows SSH GPU monitoring must not require sh");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].utilization, Some(36.0));
+        sampler.read(&destination).await.unwrap();
+        let commands: Vec<_> = std::iter::from_fn(|| fixture.data.try_recv().ok()).collect();
+        assert_eq!(commands.len(), 3, "the second GPU sample must use the known Windows query");
+        assert_eq!(commands[0], b"sh -s");
+        assert!(!acquired.session.is_closed());
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+/// Windows CIM 冷启动及常规采样可以超过旧三秒限时，仍受各自的明确预算约束。
+#[test]
+fn windows_ssh_monitor_has_distinct_cold_and_warm_budgets() {
+    check(async {
+        let fixture = Fixture::new(Mode::WindowsMonitorSlow).await;
+        let acquired = fixture.connect().await;
+        let mut sampler = crate::resource_monitor::RemoteSampler::default();
+        for _ in 0..2 {
+            assert!(sampler.read(&fixture.route.destination.original).await.is_ok());
+        }
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+/// 查询失败后重新识别环境，不能让失效缓存把后续采样永久困在错误命令上。
+#[test]
+fn windows_ssh_monitor_retries_detection_after_a_failed_query() {
+    check(async {
+        let mut fixture = Fixture::new(Mode::WindowsMonitorFlaky).await;
+        let acquired = fixture.connect().await;
+        let mut sampler = crate::resource_monitor::RemoteSampler::default();
+        let destination = &fixture.route.destination.original;
+        assert!(sampler.read(destination).await.is_ok());
+        assert!(sampler.read(destination).await.is_err());
+        assert!(sampler.read(destination).await.is_ok());
+        let commands: Vec<_> = std::iter::from_fn(|| fixture.data.try_recv().ok()).collect();
+        assert_eq!(commands.len(), 5);
+        assert_eq!(commands[3], b"sh -s");
+        assert!(!acquired.session.is_closed());
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+/// 关闭面板可取消 Windows 冷查询，之后仍能在原认证传输上继续采样。
+#[test]
+fn windows_ssh_monitor_cancellation_keeps_the_authenticated_transport() {
+    check(async {
+        let mut fixture = Fixture::new(Mode::WindowsMonitorCancelled).await;
+        let acquired = fixture.connect().await;
+        let mut sampler = crate::resource_monitor::RemoteSampler::default();
+        let destination = fixture.route.destination.original.clone();
+        {
+            let query = sampler.read(&destination);
+            tokio::pin!(query);
+            loop {
+                tokio::select! {
+                    result = &mut query => panic!("query must remain pending before cancellation: {result:?}"),
+                    command = fixture.data.recv() => {
+                        if command.unwrap().starts_with(b"powershell.exe ") { break; }
+                    },
+                }
+            }
+        }
+        assert!(sampler.read(&destination).await.is_ok());
+        assert!(!acquired.session.is_closed());
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+/// Linux 正常响应不新增 Windows 探测或额外查询，保持原有低成本采样路径。
+#[test]
+fn linux_ssh_monitor_keeps_one_exec_per_sample() {
+    check(async {
+        let mut fixture = Fixture::new(Mode::LinuxMonitor).await;
+        let acquired = fixture.connect().await;
+        let mut sampler = crate::resource_monitor::RemoteSampler::default();
+        for _ in 0..2 {
+            let snapshot = sampler.read(&fixture.route.destination.original).await.unwrap();
+            assert_eq!(snapshot.memory.total, 1024 * 1024);
+        }
+        let commands: Vec<_> = std::iter::from_fn(|| fixture.data.try_recv().ok())
+            .filter_map(|data| data.strip_prefix(b"MONITOR_EXEC:").map(|command| command.to_vec()))
+            .collect();
+        assert_eq!(commands, vec![b"sh -s".to_vec(), b"sh -s".to_vec()]);
         fixture.forget(&acquired.session).await;
     });
 }
