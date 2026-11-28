@@ -702,6 +702,17 @@ impl NebulaWorkspace {
                 language,
             )
         });
+        self.show_file_context_menu(menu, position, window, cx);
+    }
+
+    /// 本地和远端菜单共用根级弹出层及焦点、关闭生命周期。
+    pub(super) fn show_file_context_menu(
+        &mut self,
+        menu: Entity<PopupMenu>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         menu.focus_handle(cx).focus(window, cx);
         let subscription = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.file_tree_menu = None;

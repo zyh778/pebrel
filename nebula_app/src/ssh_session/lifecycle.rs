@@ -340,7 +340,14 @@ async fn open_shell_channel(
     remote_cwd: Option<&str>,
 ) -> Result<(ShellChannel, String), SessionError> {
     let hook_token = super::remote_hook_token()?;
-    let bootstrap = super::integration::prepare(session, &hook_token).await;
+    // 远端系统与客户端无关；Windows 目录集成也不能被 AI hook 开关禁用。
+    let windows_bootstrap = super::integration::windows::prepare(session, remote_cwd).await;
+    let windows_shell = windows_bootstrap.is_some();
+    let bootstrap = if windows_shell {
+        windows_bootstrap
+    } else {
+        super::integration::prepare(session, &hook_token).await
+    };
     let mut channel = ShellChannel {
         channel: Some(session.channel_open_session().await?),
         pending: VecDeque::new(),
@@ -361,7 +368,10 @@ async fn open_shell_channel(
     if let Some(command) = bootstrap {
         match super::integration::start(&mut channel, &command).await {
             Ok(()) => {
-                if let Some(command) = super::initial_remote_cd_command(remote_cwd) {
+                // Windows 在编码启动脚本中使用 LiteralPath 设置目录，不再注入 POSIX cd。
+                if !windows_shell
+                    && let Some(command) = super::initial_remote_cd_command(remote_cwd)
+                {
                     channel.data_bytes(command).await?;
                 }
                 return Ok((channel, hook_token));
@@ -389,7 +399,7 @@ async fn open_shell_channel(
     let _ = channel.set_env(false, "NEBULA_PANE_REMOTE", "1").await;
     channel.request_shell(true).await?;
     wait_request_success(&mut channel, "shell").await?;
-    if let Some(command) = super::initial_remote_cd_command(remote_cwd) {
+    if !windows_shell && let Some(command) = super::initial_remote_cd_command(remote_cwd) {
         channel.data_bytes(command).await?;
     }
     Ok((channel, hook_token))

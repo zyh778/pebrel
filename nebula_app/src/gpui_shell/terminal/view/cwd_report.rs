@@ -12,7 +12,9 @@ pub(super) fn apply(current: &mut String, event: &Event) -> bool {
     };
     let Some(path) = reported else { return false };
     if path.chars().any(char::is_control)
-        || !(path.starts_with('/') || std::path::Path::new(path).is_absolute())
+        // 远端 Windows 目录同样可由 Linux/macOS 客户端接收。
+        || !(std::path::Path::new(path).is_absolute()
+            || crate::ssh_sftp::absolute_remote_path(path).is_some())
         || current.as_str() == path
     {
         return false;
@@ -45,6 +47,17 @@ mod tests {
         assert_eq!(current, path);
         assert!(!apply(&mut current, &Event::Title("editor title".to_owned())));
         assert_eq!(current, path);
+    }
+
+    /// 远端盘符目录不能使用宿主 `Path::is_absolute` 来决定是否接收。
+    #[test]
+    fn windows_remote_reports_are_accepted_on_every_client_platform() {
+        let mut cwd = "/previous".to_owned();
+        assert!(apply(&mut cwd, &Event::CwdReport(r"D:\work\项目 空格".into())));
+        assert_eq!(cwd, r"D:\work\项目 空格");
+        assert!(apply(&mut cwd, &Event::Title(r"NEBULA|C:\Users\Public|main|".into())));
+        assert_eq!(cwd, r"C:\Users\Public");
+        assert!(!apply(&mut cwd, &Event::CwdReport("C:relative".into())));
     }
 
     #[test]

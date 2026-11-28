@@ -90,3 +90,10 @@ pub(super) async fn capture(
         Err(_) => Err(format!("远端命令超过 {} 秒未返回", budget.as_secs()).into()),
     }
 }
+
+/// SSH 启动与只读采集共用 PowerShell 的 UTF-16LE 参数编码，避免跨 shell 引号差异。
+pub(crate) fn encode_powershell_script(script: &str) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}

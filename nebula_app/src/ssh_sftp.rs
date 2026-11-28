@@ -618,7 +618,8 @@ pub fn normalize_remote_path(base: &str, path: &str) -> String {
     let normalized_path = path.replace('\\', "/");
     let mut components = Vec::new();
 
-    if !normalized_path.starts_with('/') {
+    // Windows OpenSSH 的盘符绝对路径不能拼到当前目录后面。
+    if !normalized_path.starts_with('/') && !has_windows_drive_root(&normalized_path) {
         components.extend(base.replace('\\', "/").split('/').map(str::to_owned));
     }
     components.extend(normalized_path.split('/').map(str::to_owned));
@@ -634,7 +635,47 @@ pub fn normalize_remote_path(base: &str, path: &str) -> String {
         }
     }
 
-    if resolved.is_empty() { "/".to_owned() } else { format!("/{}", resolved.join("/")) }
+    if resolved.is_empty() {
+        return "/".to_owned();
+    }
+    let mut normalized = format!("/{}", resolved.join("/"));
+    // 保留盘符根的斜杠，否则传回 shell 会变成盘符相对路径 `C:`。
+    if normalized.len() == 3
+        && normalized.as_bytes()[1].is_ascii_alphabetic()
+        && normalized.as_bytes()[2] == b':'
+    {
+        normalized.push('/');
+    }
+    normalized
+}
+
+/// 将 SSH 上报的绝对目录转换成 SFTP 路径；盘符判断不依赖客户端操作系统。
+pub(crate) fn absolute_remote_path(path: &str) -> Option<String> {
+    if path.chars().any(char::is_control) {
+        return None;
+    }
+    // POSIX cwd 保持原有的一次复制；这里只转换盘符，不在每次标题/重绘时拆分路径。
+    if path.starts_with('/') {
+        Some(path.to_owned())
+    } else if has_windows_drive_root(path) {
+        Some(format!("/{}", path.replace('\\', "/")))
+    } else {
+        None
+    }
+}
+
+/// SFTP 的盘符前导斜杠仅用于协议；复制或启动 shell 时还原为可直接使用的路径。
+pub(crate) fn remote_shell_path(path: &str) -> &str {
+    path.strip_prefix('/').filter(|path| has_windows_drive_root(path)).unwrap_or(path)
+}
+
+/// 仅接受带根分隔符的盘符路径，拒绝依赖远端当前盘符目录的 `C:relative`。
+fn has_windows_drive_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
 }
 
 pub fn validate_name(name: &str) -> Result<&str, &'static str> {
@@ -1507,6 +1548,21 @@ mod tests {
         assert_eq!(normalize_remote_path("/home/dev", "../logs"), "/home/logs");
         assert_eq!(normalize_remote_path("/", "../../etc"), "/etc");
         assert_eq!(normalize_remote_path("/home/dev", r"child\file"), "/home/dev/child/file");
+    }
+
+    /// SSH 路径由远端语义决定，盘符、空格和引号不能受宿主平台影响。
+    #[test]
+    fn windows_remote_paths_are_absolute_without_using_host_filesystem() {
+        for path in [r"C:\Users\test's 项目", "C:/Users/test's 项目", "/C:/Users/test's 项目"]
+        {
+            assert_eq!(super::absolute_remote_path(path).as_deref(), Some("/C:/Users/test's 项目"));
+            assert_eq!(normalize_remote_path("/D:/work", path), "/C:/Users/test's 项目");
+        }
+        for path in ["C:relative", "C:", "relative", "C:/bad\npath", "/bad\u{1b}path"] {
+            assert!(super::absolute_remote_path(path).is_none(), "accepted {path:?}");
+        }
+        assert_eq!(super::absolute_remote_path("C:/").as_deref(), Some("/C:/"));
+        assert_eq!(super::absolute_remote_path("/srv/project").as_deref(), Some("/srv/project"));
     }
 
     #[test]

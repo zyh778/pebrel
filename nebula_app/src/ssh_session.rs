@@ -29,6 +29,7 @@ mod agent;
 pub(crate) mod completion;
 mod config;
 mod exec;
+pub(crate) use exec::encode_powershell_script;
 mod forward;
 mod integration;
 mod lifecycle;

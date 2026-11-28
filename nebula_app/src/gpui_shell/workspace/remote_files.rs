@@ -20,6 +20,7 @@
 //! 就会出现"点进 c 目录，界面却显示 b 目录的内容"。世代号对不上的响应直接
 //! 丢弃——它描述的是一个已经不存在的意图。
 
+mod context_menu;
 mod drag;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod follow_tests;
@@ -812,6 +813,7 @@ impl NebulaWorkspace {
         let symbol_family: SharedString = crate::font_install::REQUIRED_FONT_FAMILY.into();
         let label = row.name.clone();
         let activate = row.clone();
+        let menu_entry = row.clone();
         let source = (!row.is_parent).then(|| self.current_remote_transfer_target()).flatten();
         let native_drag = source.map(|source| drag::RemoteFileDrag { source, entry: row.clone() });
         let weak = cx.entity().downgrade();
@@ -826,6 +828,10 @@ impl NebulaWorkspace {
             .child(
                 h_flex()
                     .id(SharedString::from(format!("remote-row-{}", row.path)))
+                    .debug_selector({
+                        let path = row.path.clone();
+                        move || format!("remote-row-{path}")
+                    })
                     .h(px(ROW_WASH_H))
                     .flex_1()
                     .min_w_0()
@@ -909,6 +915,21 @@ impl NebulaWorkspace {
                                 );
                             },
                         ))
+                    })
+                    .when(!row.is_parent, |item| {
+                        // 根级菜单不受抽屉列表裁剪；右键不触发目录导航。
+                        item.on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_remote_context_menu(
+                                    menu_entry.clone(),
+                                    event.position,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
                     })
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         this.remote_activate(

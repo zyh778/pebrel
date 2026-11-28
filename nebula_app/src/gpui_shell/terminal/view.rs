@@ -1000,13 +1000,10 @@ impl TerminalView {
         self.exec_context.as_ref()?.wsl_distribution().flatten()
     }
 
-    /// Absolute remote cwd reported by OSC 7/title integration. Unlike
-    /// [`Self::local_cwd`], this deliberately does not consult the host
-    /// filesystem; a POSIX path belongs to the SSH endpoint.
+    /// SSH pane 的目录只按远端路径语法验证，不能查询客户端的本地文件系统。
     pub fn remote_cwd(&self) -> Option<String> {
         self.ssh_destination.as_ref()?;
-        let path = self.cwd.as_str();
-        (path.starts_with('/') && !path.chars().any(char::is_control)).then(|| path.to_owned())
+        crate::ssh_sftp::absolute_remote_path(&self.cwd)
     }
 
     /// 这个 pane 的远端身份，仅当会话**已经就绪**时才给。

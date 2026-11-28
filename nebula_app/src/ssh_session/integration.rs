@@ -1,4 +1,6 @@
 //! SSH transport adapter for the shared hook installation policy.
+pub(super) mod windows;
+
 use std::time::Duration;
 
 use serde_json::json;

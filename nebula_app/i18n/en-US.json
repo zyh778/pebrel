@@ -8,6 +8,8 @@
     "power": "GPU power",
     "no_devices": "No NVIDIA GPUs detected on this host.",
     "missing_tool": "nvidia-smi was not found on this host. NVIDIA GPU monitoring requires the NVIDIA driver query tool.",
+    "permission_denied": "This account cannot query the NVIDIA GPU. Check device access permissions on this host.",
+    "driver_unavailable": "The NVIDIA driver or NVML component is unavailable. Check the driver installation and run nvidia-smi on this host.",
     "unavailable": "GPU information is unavailable. Check the NVIDIA driver and access permissions. Retrying automatically.",
     "timed_out": "The GPU query timed out. Retrying automatically."
   },
@@ -19,7 +21,9 @@
     "waiting_connection": "Waiting for an SSH connection",
     "loading": "Sampling…",
     "unavailable": "Resource information is unavailable. Retrying automatically.",
-    "unsupported": "Remote monitoring requires Linux with /proc support.",
+    "unsupported": "Remote monitoring requires Linux with /proc, or Windows with PowerShell and CIM support.",
+    "permission_denied": "The SSH account cannot read Windows system counters. Check its CIM/WMI query permissions and session restrictions.",
+    "timed_out": "The resource query timed out. Retrying automatically.",
     "retry": "Retry now",
     "cpu": "CPU",
     "memory": "Memory",
@@ -1231,7 +1235,10 @@
     "reading": "Reading the remote directory…",
     "empty": "This directory is empty.",
     "error_retry": "{error} (click Reload in the top-right to retry)",
-    "busy_other": "Another host is transferring: {destination}"
+    "busy_other": "Another host is transferring: {destination}",
+    "path_copied": "Path copied",
+    "paste_into_folder": "Paste into this folder",
+    "delete_body": "Permanently delete {path} on {host}? Folders and all their contents will be removed. This cannot be undone and does not use a Recycle Bin."
   },
   "backup_flow": {
     "password_notice": "Pebrel keeps this password in memory only for the current run and never writes it to disk. You will be asked again for the first backup after restarting. If you forget it, existing backups cannot be unlocked.",

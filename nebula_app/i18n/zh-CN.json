@@ -8,6 +8,8 @@
     "power": "功耗",
     "no_devices": "此主机未检测到 NVIDIA 显卡。",
     "missing_tool": "此主机未找到 nvidia-smi，NVIDIA 显卡监控需要驱动提供的查询工具。",
+    "permission_denied": "当前账户无权查询此主机的 NVIDIA GPU，请检查设备访问权限。",
+    "driver_unavailable": "NVIDIA 驱动或 NVML 组件不可用，请在此主机检查驱动安装，并确认 nvidia-smi 可以正常运行。",
     "unavailable": "暂时无法读取显卡信息，请检查 NVIDIA 驱动及访问权限。正在自动重试。",
     "timed_out": "显卡查询超时，正在自动重试。"
   },
@@ -19,7 +21,9 @@
     "waiting_connection": "等待 SSH 会话就绪",
     "loading": "正在采样…",
     "unavailable": "暂时无法读取资源信息，正在自动重试。",
-    "unsupported": "远端监控需要支持 /proc 的 Linux 系统。",
+    "unsupported": "远端监控需要支持 /proc 的 Linux，或支持 PowerShell 和 CIM 的 Windows 系统。",
+    "permission_denied": "SSH 账户无权读取 Windows 系统计数器，请检查其 CIM/WMI 查询权限和会话限制。",
+    "timed_out": "资源查询超时，正在自动重试。",
     "retry": "立即重试",
     "cpu": "CPU",
     "memory": "内存",
@@ -1231,7 +1235,10 @@
     "reading": "正在读取远端目录…",
     "empty": "此目录为空。",
     "error_retry": "{error}（点右上角重新读取）",
-    "busy_other": "另一主机正在传输：{destination}"
+    "busy_other": "另一主机正在传输：{destination}",
+    "path_copied": "路径已复制",
+    "paste_into_folder": "粘贴到此文件夹",
+    "delete_body": "确定永久删除 {host} 上的 {path}？文件夹及其全部内容也会被删除。此操作无法撤销，不会移入回收站。"
   },
   "backup_flow": {
     "password_notice": "Pebrel 不把这个密码写到磁盘，只在本次运行期间留在内存里，下次启动后第一次备份时再问。忘了它，已有的备份就解不开了。",

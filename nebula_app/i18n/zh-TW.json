@@ -1012,6 +1012,9 @@
     "reading": "正在讀取遠端目錄…",
     "empty": "此目錄為空。",
     "error_retry": "{error}（點選右上角重新讀取）",
-    "busy_other": "另一主機正在傳輸：{destination}"
+    "busy_other": "另一主機正在傳輸：{destination}",
+    "path_copied": "路徑已複製",
+    "paste_into_folder": "貼至此資料夾",
+    "delete_body": "確定永久刪除 {host} 上的 {path}？資料夾及其全部內容也會被刪除。此操作無法復原，不會移至資源回收筒。"
   }
 }

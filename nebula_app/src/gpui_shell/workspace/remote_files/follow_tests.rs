@@ -104,7 +104,10 @@ impl russh_sftp::server::Handler for Peer {
         if !self.listed.insert(handle) {
             return Err(StatusCode::Eof);
         }
-        Ok(Name { id, files: vec![File::dummy("listing.txt")] })
+        // dummy 默认携带目录属性；菜单测试必须使用真实的普通文件类型。
+        let mut file = File::dummy("listing.txt");
+        file.attrs.permissions = Some(0o100644);
+        Ok(Name { id, files: vec![file] })
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
@@ -442,4 +445,147 @@ fn failed_follow_keeps_the_old_listing_and_refresh_retries_the_failed_target(
     });
     listed(&mut fixture, "/denied");
     assert_eq!(fixture.stores[0].lock().unwrap().requested, ["/denied"]);
+}
+
+/// Windows SSH 的盘符和反斜杠目录上报必须驱动当前 pane 的 SFTP 列表。
+#[gpui::test]
+fn windows_remote_cwd_reports_follow_drive_paths(cx: &mut TestAppContext) {
+    let mut fixture = open(cx);
+    listed(&mut fixture, "/srv/Alpha 中");
+    report(&mut fixture, 0, Event::CwdReport(r"C:\Users\Administrator\项目 空格".into()));
+    listed(&mut fixture, "/C:/Users/Administrator/项目 空格");
+    // 复制给远端 shell 的路径应去掉 SFTP 专用的盘符前导斜杠。
+    let bounds = fixture
+        .window
+        .debug_bounds("remote-row-/C:/Users/Administrator/项目 空格/listing.txt")
+        .unwrap();
+    fixture.window.simulate_mouse_down(
+        bounds.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    fixture.window.simulate_mouse_up(
+        bounds.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    fixture.window.simulate_keystrokes("down down enter");
+    fixture.window.run_until_parked();
+    assert_eq!(
+        fixture.window.read_from_clipboard().unwrap().text().unwrap(),
+        "C:/Users/Administrator/项目 空格/listing.txt"
+    );
+    report(&mut fixture, 0, Event::Title(r"NEBULA|D:\work\next|main|".into()));
+    listed(&mut fixture, "/D:/work/next");
+}
+
+/// 右键真实远端行的留白也应弹出菜单，并将目标切换到被点击的条目。
+#[gpui::test]
+fn right_click_remote_file_opens_context_menu(cx: &mut TestAppContext) {
+    let mut fixture = open(cx);
+    listed(&mut fixture, "/srv/Alpha 中");
+    let bounds = fixture.window.debug_bounds("remote-row-/srv/Alpha 中/listing.txt").unwrap();
+    let position = gpui::point(bounds.right() - gpui::px(8.0), bounds.center().y);
+    fixture.window.simulate_mouse_down(
+        position,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    fixture.window.simulate_mouse_up(
+        position,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    fixture.window.run_until_parked();
+    fixture.workspace.read_with(&fixture.window, |workspace, _| {
+        assert!(workspace.file_tree_menu.is_some(), "SSH file row must expose its context menu");
+        assert_eq!(workspace.remote_browser.selected.as_deref(), Some("/srv/Alpha 中/listing.txt"));
+    });
+    // 首次向下聚焦打开项，再向下选中复制路径，验证真实键盘与剪贴板链路。
+    fixture.window.simulate_keystrokes("down down enter");
+    fixture.window.run_until_parked();
+    assert_eq!(
+        fixture.window.read_from_clipboard().unwrap().text().unwrap(),
+        "/srv/Alpha 中/listing.txt"
+    );
+    fixture.workspace.read_with(&fixture.window, |workspace, _| {
+        assert!(workspace.file_tree_menu.is_none());
+    });
+    fixture.window.simulate_mouse_down(
+        position,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    fixture.window.simulate_mouse_up(
+        position,
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    fixture.window.simulate_keystrokes("escape");
+    fixture.window.run_until_parked();
+    fixture.workspace.read_with(&fixture.window, |workspace, _| {
+        assert!(workspace.file_tree_menu.is_none(), "Escape must dismiss the remote menu");
+    });
+}
+
+/// 文件夹也提供菜单；右键不进入，键盘确认打开后才导航。
+#[gpui::test]
+fn remote_folder_context_menu_opens_without_changing_directory_on_right_click(
+    cx: &mut TestAppContext,
+) {
+    let mut fixture = open(cx);
+    listed(&mut fixture, "/srv/Alpha 中");
+    fixture.workspace.update(&mut fixture.window, |workspace, cx| {
+        let mut folder = workspace.remote_browser.entries[0].clone();
+        folder.name = "folder".into();
+        folder.path = "/srv/Alpha 中/folder".into();
+        folder.kind = crate::ssh_sftp::SftpEntryKind::Directory;
+        workspace.remote_browser.entries.push(folder);
+        cx.notify();
+    });
+    fixture.window.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let bounds = fixture.window.debug_bounds("remote-row-/srv/Alpha 中/folder").unwrap();
+    fixture.window.simulate_mouse_down(
+        bounds.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    fixture.window.simulate_mouse_up(
+        bounds.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    fixture.window.run_until_parked();
+    fixture.workspace.read_with(&fixture.window, |workspace, _| {
+        assert_eq!(workspace.remote_browser.path, "/srv/Alpha 中");
+        assert!(workspace.file_tree_menu.is_some());
+    });
+    fixture.window.simulate_keystrokes("down enter");
+    listed(&mut fixture, "/srv/Alpha 中/folder");
+}
+
+/// 打开菜单后切到同主机的另一 pane，旧菜单不能复制或操作新 pane 的条目。
+#[gpui::test]
+fn stale_remote_menu_cannot_apply_to_another_pane(cx: &mut TestAppContext) {
+    let mut fixture = open(cx);
+    listed(&mut fixture, "/srv/Alpha 中");
+    let bounds = fixture.window.debug_bounds("remote-row-/srv/Alpha 中/listing.txt").unwrap();
+    fixture.window.write_to_clipboard(gpui::ClipboardItem::new_string("unchanged".into()));
+    fixture.window.simulate_mouse_down(
+        bounds.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    fixture.window.simulate_mouse_up(
+        bounds.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::default(),
+    );
+    focus(&mut fixture, 1);
+    listed(&mut fixture, "/srv/Beta");
+    fixture.window.simulate_keystrokes("down down enter");
+    fixture.window.run_until_parked();
+    assert_eq!(fixture.window.read_from_clipboard().unwrap().text().unwrap(), "unchanged");
 }
