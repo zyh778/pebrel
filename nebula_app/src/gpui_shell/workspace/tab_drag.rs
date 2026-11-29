@@ -117,6 +117,12 @@ impl NebulaWorkspace {
             return drag.source;
         }
         let slots = (drag.offset / drag.pitch.max(1.0)).round() as isize;
+        if drag.axis == TabDragAxis::Vertical {
+            let source_row = self.sidebar_tab_row_index(drag.source).unwrap_or(drag.source);
+            let last_row = self.sidebar_tab_rows().len().saturating_sub(1);
+            let target_row = (source_row as isize + slots).clamp(0, last_row as isize) as usize;
+            return self.sidebar_tab_at_row(target_row).unwrap_or(drag.source);
+        }
         (drag.source as isize + slots).clamp(
             self.pinned_tab_count().min(len.saturating_sub(1)) as isize,
             len.saturating_sub(1) as isize,
@@ -172,22 +178,39 @@ impl NebulaWorkspace {
         let source = self.tab_drag.as_ref().map(|drag| drag.source);
         let dock =
             source.filter(|&source| self.dock_allowed(source)).and_then(|_| self.dock_nav_at(x, y));
-        let drag = self.tab_drag.as_mut().expect("checked above");
-        let dx = x - drag.press_x;
-        let dy = y - drag.press_y;
-        if !drag.active && (dy.abs() >= TAB_DRAG_THRESHOLD || dx.abs() >= TAB_DRAG_THRESHOLD) {
-            drag.active = true;
-        }
-        if drag.active {
-            let delta = match drag.axis {
+        let (press_x, press_y, axis, source, pitch, was_active) = {
+            let drag = self.tab_drag.as_ref().expect("checked above");
+            (drag.press_x, drag.press_y, drag.axis, drag.source, drag.pitch, drag.active)
+        };
+        let dx = x - press_x;
+        let dy = y - press_y;
+        let active = was_active || dy.abs() >= TAB_DRAG_THRESHOLD || dx.abs() >= TAB_DRAG_THRESHOLD;
+        if active {
+            let delta = match axis {
                 TabDragAxis::Vertical => dy,
                 TabDragAxis::Horizontal => dx,
             };
-            let before = (first_unpinned as f32 - drag.source as f32) * drag.pitch;
-            let after = (len.saturating_sub(1) as f32 - drag.source as f32) * drag.pitch;
+            let (source_position, row_count) = if axis == TabDragAxis::Vertical {
+                (
+                    self.sidebar_tab_row_index(source).unwrap_or(source),
+                    self.sidebar_tab_rows().len(),
+                )
+            } else {
+                (source, len)
+            };
+            let before = if axis == TabDragAxis::Vertical {
+                -(source_position as f32) * pitch
+            } else {
+                (first_unpinned as f32 - source_position as f32) * pitch
+            };
+            let after = (row_count.saturating_sub(1) as f32 - source_position as f32) * pitch;
+            let drag = self.tab_drag.as_mut().expect("checked above");
+            drag.active = active;
             drag.offset = delta.clamp(before, after.max(before));
             drag.dock = dock;
             cx.notify();
+        } else if let Some(drag) = self.tab_drag.as_mut() {
+            drag.active = false;
         }
     }
 

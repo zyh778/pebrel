@@ -130,7 +130,8 @@ impl NebulaWorkspace {
     }
 
     fn tabs_window(&self) -> TabsWindow {
-        let want = self.tabs.len();
+        // 主机组标题也占一行，滚动窗口必须按实际绘制行数计算，不能只数 Tab。
+        let want = self.sidebar_tab_rows().len();
         let show = visible_count(
             want,
             self.tabs_viewport_h,
@@ -156,8 +157,17 @@ impl NebulaWorkspace {
     }
 
     pub(super) fn reveal_active_tab(&mut self) {
+        // 用快捷键/快速跳转进入被折叠组时，先展开该组，保证激活项仍然可见。
+        if self.active < self.tabs.len() {
+            let host = self.tab_host_group(self.active);
+            if self.sidebar_sections.host_collapsed.get(&host).copied().unwrap_or(false) {
+                self.sidebar_sections.host_collapsed.insert(host, false);
+                self.tab_menu = None;
+            }
+        }
         let window = self.tabs_window();
-        let next = reveal_index(self.active, window.scroll, window.show);
+        let active_row = self.sidebar_tab_row_index(self.active).unwrap_or(0);
+        let next = reveal_index(active_row, window.scroll, window.show);
         self.tabs_scroll = clamp_scroll(next, window.max);
         self.top_tabs_scroll.scroll_to_item(if self.settings_open {
             self.tabs.len()

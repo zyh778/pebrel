@@ -1218,7 +1218,9 @@
     },
     "close_tab": {
       "title": "Close this tab?"
-    }
+    },
+    "local_host": "This computer",
+    "new_terminal_for_host": "New terminal on this host"
   },
   "remote": {
     "locating": "Locating the remote directory…",

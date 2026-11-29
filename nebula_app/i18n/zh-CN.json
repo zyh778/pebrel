@@ -1218,7 +1218,9 @@
     },
     "close_tab": {
       "title": "关闭此标签页？"
-    }
+    },
+    "local_host": "本机",
+    "new_terminal_for_host": "在此主机新建终端"
   },
   "remote": {
     "locating": "正在定位远端目录…",

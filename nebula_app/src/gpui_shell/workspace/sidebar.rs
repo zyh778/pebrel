@@ -7,6 +7,47 @@ use crate::i18n::Message;
 pub(super) struct SidebarSections {
     /// 只折叠 TABS 分区，不改变整个左栏的开关。
     pub(super) tabs_collapsed: bool,
+    /// 每台主机的标签组独立折叠；键使用已冻结的会话身份，不随当前焦点漂移。
+    pub(super) host_collapsed: HashMap<TabHostGroup, bool>,
+}
+
+/// 侧栏标签的主机身份。所有本地终端和应用内文档归入本机组，SSH 按目的地分组。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum TabHostGroup {
+    Local,
+    Ssh(String),
+}
+
+impl TabHostGroup {
+    /// 生成组标题；SSH 目的地本身也是连接启动时用户确认过的主机身份。
+    fn label(&self, language: crate::i18n::UiLanguage) -> SharedString {
+        match self {
+            Self::Local => language.text(crate::i18n::Message::WorkspaceLocalHost).into(),
+            Self::Ssh(destination) => destination.clone().into(),
+        }
+    }
+}
+
+/// 按首次出现顺序聚合主机身份，供侧栏布局和纯单测共用。
+fn group_host_indices(
+    hosts: impl IntoIterator<Item = TabHostGroup>,
+) -> Vec<(TabHostGroup, Vec<usize>)> {
+    let mut groups: Vec<(TabHostGroup, Vec<usize>)> = Vec::new();
+    for (ix, host) in hosts.into_iter().enumerate() {
+        if let Some((_, tabs)) = groups.iter_mut().find(|(candidate, _)| *candidate == host) {
+            tabs.push(ix);
+        } else {
+            groups.push((host, vec![ix]));
+        }
+    }
+    groups
+}
+
+/// 标签栏实际绘制的行，包含主机组标题和组内标签。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SidebarTabRow {
+    Group { host: TabHostGroup, count: usize },
+    Tab(usize),
 }
 
 /// 折叠箭头的固定布局槽。图标是 SVG，不应借任一字体的 advance 决定留白。
@@ -23,8 +64,17 @@ pub(super) fn sidebar_new_tab_control(
     header_group: SharedString,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    sidebar_new_tab_control_with_id("sidebar-new-tab".into(), header_group, on_click)
+}
+
+/// 主机组各自拥有独立的加号元素身份，避免 GPUI 把多个组的按钮状态合并。
+fn sidebar_new_tab_control_with_id(
+    id: SharedString,
+    header_group: SharedString,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
     h_flex()
-        .id("sidebar-new-tab")
+        .id(id)
         .size(px(SIDEBAR_PLUS_SIZE))
         .flex_shrink_0()
         .items_center()
@@ -62,6 +112,185 @@ pub(super) fn resting_activity(
 }
 
 impl NebulaWorkspace {
+    /// 从 Tab 元数据读取稳定主机身份；恢复旧快照时缺少 launch 的标签诚实归入本机。
+    pub(super) fn tab_host_group(&self, ix: usize) -> TabHostGroup {
+        match self.meta(ix).launch {
+            Some(crate::session::LaunchSession::Ssh { host }) => TabHostGroup::Ssh(host),
+            _ => TabHostGroup::Local,
+        }
+    }
+
+    /// 将标签按主机分组，组顺序按首次出现顺序，组内保留用户现有顺序。
+    pub(super) fn tab_groups(&self) -> Vec<(TabHostGroup, Vec<usize>)> {
+        group_host_indices((0..self.tabs.len()).map(|ix| self.tab_host_group(ix)))
+    }
+
+    /// 把主机标题与组内标签展平成滚动列表；顶层 TABS 折叠仍由既有状态控制。
+    pub(super) fn sidebar_tab_rows(&self) -> Vec<SidebarTabRow> {
+        let mut rows = Vec::new();
+        for (host, tabs) in self.tab_groups() {
+            let collapsed =
+                self.sidebar_sections.host_collapsed.get(&host).copied().unwrap_or(false);
+            rows.push(SidebarTabRow::Group { host, count: tabs.len() });
+            if !collapsed {
+                rows.extend(tabs.into_iter().map(SidebarTabRow::Tab));
+            }
+        }
+        rows
+    }
+
+    /// 当前标签在分组滚动列表中的位置，用于激活、拖拽和滚动窗口保持一致。
+    pub(super) fn sidebar_tab_row_index(&self, tab_ix: usize) -> Option<usize> {
+        self.sidebar_tab_rows()
+            .iter()
+            .position(|row| matches!(row, SidebarTabRow::Tab(ix) if *ix == tab_ix))
+    }
+
+    /// 将拖拽落点映射到最近的真实标签行；组标题本身不成为排序目标。
+    pub(super) fn sidebar_tab_at_row(&self, row_ix: usize) -> Option<usize> {
+        self.sidebar_tab_rows()
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, row)| match row {
+                SidebarTabRow::Tab(tab_ix) => Some((ix.abs_diff(row_ix), *tab_ix)),
+                SidebarTabRow::Group { .. } => None,
+            })
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, tab_ix)| tab_ix)
+    }
+
+    /// 切换单个主机组，并让菜单/滚动布局在下一帧重新取量。
+    fn toggle_tab_group(&mut self, host: TabHostGroup, cx: &mut Context<Self>) {
+        let collapsed = self.sidebar_sections.host_collapsed.entry(host).or_default();
+        *collapsed = !*collapsed;
+        self.tab_menu = None;
+        self.clamp_tabs_scroll();
+        cx.notify();
+    }
+
+    /// 组内加号始终创建当前主机的终端，不继承另一个主机的聚焦 Tab。
+    fn add_terminal_for_group(
+        &mut self,
+        host: TabHostGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match host {
+            TabHostGroup::Ssh(destination) => {
+                let cwd = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(ix, _)| {
+                        self.tab_host_group(*ix) == TabHostGroup::Ssh(destination.clone())
+                    })
+                    .find_map(|(_, tab)| tab.focused_view())
+                    .and_then(|view| view.read(cx).remote_cwd());
+                self.add_ssh_terminal_at(destination, cwd, window, cx);
+            },
+            TabHostGroup::Local => {
+                let cwd = Self::startup_directory().or_else(|| {
+                    self.tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(ix, _)| self.tab_host_group(*ix) == TabHostGroup::Local)
+                        .find_map(|(_, tab)| tab.focused_view())
+                        .and_then(|view| view.read(cx).local_cwd())
+                });
+                let launch = shell_launch::configured_local_launch(cx);
+                self.add_terminal_with(launch, cwd, None, window, cx);
+            },
+        }
+    }
+
+    /// 组标题的加号使用独立元素 id，避免多个主机组共享同一个 GPUI 元素状态。
+    fn render_tab_group_header(
+        &self,
+        row_ix: usize,
+        host: TabHostGroup,
+        count: usize,
+        row_w: f32,
+        row_height: f32,
+        label_px: f32,
+        chrome_family: SharedString,
+        muted: gpui::Hsla,
+        faint: gpui::Hsla,
+        hover_bg: gpui::Hsla,
+        muted_fill: gpui::Hsla,
+        foreground: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let collapsed = self.sidebar_sections.host_collapsed.get(&host).copied().unwrap_or(false);
+        let hover_group: SharedString = format!("sidebar-tab-group-hover-{row_ix}").into();
+        let toggle_host = host.clone();
+        let add_host = host.clone();
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let host_label = host.label(language);
+        let count: SharedString = count.to_string().into();
+        h_flex()
+            .id(("sidebar-tab-group", row_ix))
+            .debug_selector(move || format!("sidebar-tab-group-{row_ix}"))
+            .group(hover_group.clone())
+            .w(px(row_w))
+            .h(px(row_height))
+            .px_2()
+            .items_center()
+            .cursor_pointer()
+            .text_color(muted)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_tab_group(toggle_host.clone(), cx);
+            }))
+            .child(
+                Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
+                    .xsmall()
+                    .text_color(muted),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .font_family(chrome_family.clone())
+                    .text_size(px(label_px * SIDEBAR_TAG_SCALE))
+                    .child(host_label),
+            )
+            .child(
+                h_flex()
+                    .h(px((label_px * 1.12 * SIDEBAR_TAG_SCALE * 1.18).max(11.0)))
+                    .min_w(px(label_px * 0.62 + 8.0))
+                    .px_2()
+                    .justify_center()
+                    .items_center()
+                    .rounded_full()
+                    .bg(muted_fill)
+                    .text_size(px(label_px * SIDEBAR_TAG_SCALE))
+                    .text_color(faint)
+                    .child(count),
+            )
+            .child(
+                sidebar_new_tab_control_with_id(
+                    format!("sidebar-tab-group-new-{row_ix}").into(),
+                    hover_group,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.add_terminal_for_group(add_host.clone(), window, cx);
+                    }),
+                )
+                .debug_selector(move || format!("sidebar-tab-group-new-{row_ix}"))
+                .rounded_md()
+                .text_color(muted)
+                .hover(|button| button.bg(hover_bg).text_color(foreground))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(
+                        language.text(crate::i18n::Message::WorkspaceNewTerminalForHost),
+                    )
+                    .build(window, cx)
+                })
+                .child(Icon::new(IconName::Plus).with_size(px(SIDEBAR_HEADER_ICON))),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn shell_status_label(
         tag: SharedString,
         family: SharedString,
@@ -197,7 +426,8 @@ impl NebulaWorkspace {
     fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let row_height = tab_scroll::tab_row_height(self.density);
         let row_pitch = self.tab_row_pitch();
-        let theme = cx.theme();
+        // 复制主题快照，允许下面的组标题回调独立借用 `cx` 创建交互监听。
+        let theme = cx.theme().clone();
         let muted = theme.muted_foreground;
         // 数量 chip 数字：旧壳独用 ink_faint（比 ink_dim 再暗一档），chip 背
         // 景 surface 洗色不变——数字不该和标题抢层级。
@@ -219,11 +449,17 @@ impl NebulaWorkspace {
         let label_px = settings.map(|settings| settings.ui_font_size_px).unwrap_or(15.0);
 
         // 受约束拖拽的渲染参数：激活后被拖行骑指针位移，落点槽位由位移换算。
-        let drag = self
-            .tab_drag
-            .as_ref()
-            .filter(|d| d.active && d.axis == TabDragAxis::Vertical)
-            .map(|d| (d.source, self.drag_slot(d, self.tabs.len()), d.offset));
+        let drag =
+            self.tab_drag.as_ref().filter(|d| d.active && d.axis == TabDragAxis::Vertical).map(
+                |d| {
+                    (
+                        self.sidebar_tab_row_index(d.source).unwrap_or(d.source),
+                        self.sidebar_tab_row_index(self.drag_slot(d, self.tabs.len()))
+                            .unwrap_or(d.source),
+                        d.offset,
+                    )
+                },
+            );
         let items_running = std::cell::Cell::new(false);
 
         // 折叠只裁剪槽位，不改窗口算法：旧壳 `tabs_avail` 与 `tabs_open`
@@ -232,9 +468,30 @@ impl NebulaWorkspace {
         // 行的确定宽度：侧栏宽 − 侧栏 p_2 两边 − 列表右侧滚动条留白。
         // 与下面 `label_avail` 同一份减法口径，两者不能各算一套。
         let row_w = (self.sidebar_width - 16.0 - tab_scroll::TAB_SCROLL_GUTTER).max(1.0);
-        let items = (0..self.tabs.len())
-            .filter(|&ix| tab_scroll::index_visible(ix, tabs_scroll, tabs_show))
-            .map(|ix| {
+        let items = self
+            .sidebar_tab_rows()
+            .into_iter()
+            .enumerate()
+            .filter(|(row_ix, _)| tab_scroll::index_visible(*row_ix, tabs_scroll, tabs_show))
+            .map(|(row_ix, row)| {
+                if let SidebarTabRow::Group { host, count } = row {
+                    return self.render_tab_group_header(
+                        row_ix,
+                        host,
+                        count,
+                        row_w,
+                        row_height,
+                        label_px,
+                        chrome_family.clone(),
+                        muted,
+                        faint,
+                        hover_bg,
+                        theme.muted,
+                        theme.foreground,
+                        cx,
+                    );
+                }
+                let SidebarTabRow::Tab(ix) = row else { unreachable!() };
                 let active = ix == self.active;
                 let TabPresentation {
                     title,
@@ -340,11 +597,11 @@ impl NebulaWorkspace {
                 // 源与落点之间的行向反方向让一个槽位，其余不动。存储顺序在
                 // 拖拽期间不变，释放时一次性提交。
                 let (dragged, shift) = match drag {
-                    Some((src, _, _)) if ix == src => (true, 0.0),
-                    Some((src, tgt, _)) if src < tgt && ix > src && ix <= tgt => {
+                    Some((src, _, _)) if row_ix == src => (true, 0.0),
+                    Some((src, tgt, _)) if src < tgt && row_ix > src && row_ix <= tgt => {
                         (false, -row_pitch)
                     },
-                    Some((src, tgt, _)) if src > tgt && ix >= tgt && ix < src => {
+                    Some((src, tgt, _)) if src > tgt && row_ix >= tgt && row_ix < src => {
                         (false, row_pitch)
                     },
                     _ => (false, 0.0),
@@ -1059,6 +1316,25 @@ impl NebulaWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_groups_keep_first_seen_order_and_collect_noncontiguous_tabs() {
+        let groups = group_host_indices([
+            TabHostGroup::Local,
+            TabHostGroup::Ssh("alpha".into()),
+            TabHostGroup::Local,
+            TabHostGroup::Ssh("beta".into()),
+            TabHostGroup::Ssh("alpha".into()),
+        ]);
+        assert_eq!(
+            groups,
+            vec![
+                (TabHostGroup::Local, vec![0, 2]),
+                (TabHostGroup::Ssh("alpha".into()), vec![1, 4]),
+                (TabHostGroup::Ssh("beta".into()), vec![3]),
+            ]
+        );
+    }
 
     #[cfg(feature = "gpui-test-support")]
     mod layout {

@@ -299,6 +299,48 @@ fn real_tab_menu_pin_and_unpin_work_in_both_layouts(cx: &mut TestAppContext) {
     assert_eq!(workspace.read_with(&cx, |workspace, _| workspace.tabs.len()), 3);
 }
 
+/// 不同主机各自成组，组标题点击只折叠对应主机。
+#[gpui::test]
+fn sidebar_groups_tabs_by_host_and_adds_terminal_for_the_clicked_group(cx: &mut TestAppContext) {
+    let (_directory, workspace, mut cx) = open_workspace(cx);
+    workspace.update(&mut cx, |workspace, _| {
+        workspace.tabs_position = nebula_settings::TabsPositionName::Sidebar;
+        workspace.tab_meta[0].launch = Some(crate::session::LaunchSession::Default);
+        workspace.tab_meta[1].launch =
+            Some(crate::session::LaunchSession::Ssh { host: "alpha@example.test".into() });
+        workspace.tab_meta[2].launch =
+            Some(crate::session::LaunchSession::Ssh { host: "alpha@example.test".into() });
+        workspace.tab_meta[3].launch =
+            Some(crate::session::LaunchSession::Ssh { host: "beta@example.test".into() });
+    });
+    draw(&mut cx);
+
+    let alpha_group = cx.debug_bounds("sidebar-tab-group-0").expect("local host group");
+    assert!(alpha_group.size.height > px(0.0));
+    assert!(cx.debug_bounds("sidebar-tab-group-5").is_some());
+    // 组标题点击只折叠该主机，另一个主机的组与标签仍然可见。
+    let beta_group = cx.debug_bounds("sidebar-tab-group-5").expect("beta host group");
+    cx.simulate_click(beta_group.center(), Modifiers::default());
+    draw(&mut cx);
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(workspace.sidebar_sections.host_collapsed.values().any(|collapsed| *collapsed));
+        let rows = workspace.sidebar_tab_rows();
+        assert!(
+            rows.iter().any(|row| { matches!(row, super::super::sidebar::SidebarTabRow::Tab(1)) })
+        );
+        assert!(
+            !rows.iter().any(|row| {
+                matches!(row, super::super::sidebar::SidebarTabRow::Tab(ix)
+                    if workspace.tab_host_group(*ix)
+                        == super::super::sidebar::TabHostGroup::Ssh("beta@example.test".into()))
+            }),
+            "collapsed={:?} rows={:?}",
+            workspace.sidebar_sections.host_collapsed,
+            rows
+        );
+    });
+}
+
 /// 显式绘制真实布局，确保命中测试使用当前帧的标签几何。
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();

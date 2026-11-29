@@ -995,7 +995,9 @@
     },
     "close_tab": {
       "title": "關閉此分頁？"
-    }
+    },
+    "local_host": "本機",
+    "new_terminal_for_host": "在此主機新增終端機"
   },
   "remote": {
     "locating": "正在定位遠端目錄…",
