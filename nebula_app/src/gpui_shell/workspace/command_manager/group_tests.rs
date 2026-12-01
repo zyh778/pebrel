@@ -133,7 +133,7 @@ fn builtin_categories_preserve_explicit_moves_and_restore_deleted_recipes(cx: &m
     saved.create_group("Project").unwrap();
     let group = saved.groups()[0].id.clone();
     saved.move_to_group("builtin:conda_list", Some(&group)).unwrap();
-    saved.remove("builtin:gpu_metrics").unwrap();
+    saved.remove("builtin:gpu_torch_check").unwrap();
     saved.restore_builtin_commands().unwrap();
     assert_eq!(saved.group_for("builtin:conda_list"), Some(group.as_str()));
     let (workspace, mut cx) = open_manager(saved, cx);
@@ -141,7 +141,9 @@ fn builtin_categories_preserve_explicit_moves_and_restore_deleted_recipes(cx: &m
         this.enter_command_group(Some(Category::Conda.group_id().into()), window, cx);
         assert!(this.filtered_saved_commands(cx).iter().all(|row| row.id != "builtin:conda_list"));
         this.enter_command_group(Some(Category::Gpu.group_id().into()), window, cx);
-        assert!(this.filtered_saved_commands(cx).iter().any(|row| row.id == "builtin:gpu_metrics"));
+        assert!(
+            this.filtered_saved_commands(cx).iter().any(|row| row.id == "builtin:gpu_torch_check")
+        );
     });
     assert!(!std::fs::read_to_string(&path).unwrap().contains("builtin-category:"));
 }

@@ -449,7 +449,21 @@ fn remote_markdown_renders_and_switches_source_without_losing_text(cx: &mut Test
     cx.simulate_keystrokes("ctrl-/");
     cx.run_until_parked();
     assert!(!file.read_with(cx, |view, _| view.preview));
-    cx.simulate_keystrokes("ctrl-a");
+    // First prepend multi-byte UTF-8 text without SelectAll and draw immediately in preview
+    // mode before the 250ms debounce fires to verify stale outline ranges never panic.
+    cx.simulate_input("# 已编辑\n\n云端修改\n");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-/");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("ctrl-/");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(match crate::platform::Platform::current() {
+        crate::platform::Platform::MacOS => "cmd-a",
+        _ => "ctrl-a",
+    });
     cx.simulate_input("# 已编辑\n\n云端修改\n");
     cx.run_until_parked();
     // 立即切换必须安全；随后推进已有的 250ms 防抖刷新，验证新内容渲染完成。

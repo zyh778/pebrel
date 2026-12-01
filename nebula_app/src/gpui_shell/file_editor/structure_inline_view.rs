@@ -84,7 +84,9 @@ impl TextFileView {
                     .fold(px(0.0), |width, next| width.max(next));
                 frame = frame.w((width + px(12.0)).max(px(40.0))).child(self.render_live_input(cx));
             } else {
-                let raw = &source[spec.range.clone()];
+                let Some(raw) = source.get(spec.range.clone()) else {
+                    continue;
+                };
                 let text = self.outline.part_source(block, spec.preview.as_deref().unwrap_or(raw));
                 let owner = cx.weak_entity();
                 let state = window.use_keyed_state(

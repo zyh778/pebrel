@@ -16,6 +16,9 @@ impl TextFileView {
         let structure = self.outline.structures.get(block)?.as_ref()?.clone();
         let range = self.outline.source_ranges.get(block)?;
         let source = self.source_slice(range.clone(), cx)?;
+        if structure.parts.iter().any(|part| source.get(part.range.clone()).is_none()) {
+            return None;
+        }
         Some(self.render_structure_node(&structure.root, &structure, &source, block, window, cx))
     }
 
@@ -52,7 +55,12 @@ impl TextFileView {
                     } else {
                         div()
                             .whitespace_normal()
-                            .child(source[structure.parts[part].range.clone()].to_owned())
+                            .child(
+                                source
+                                    .get(structure.parts[part].range.clone())
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            )
                             .into_any_element()
                     })
                     .into_any_element()
@@ -67,7 +75,11 @@ impl TextFileView {
                     .is_some_and(|edit| edit.block == block && edit.part == Some(*part));
                 let input = live.then(|| self.render_live_input(cx));
                 let spec = super::code_actions::CodeSpec {
-                    source: source[structure.parts[*part].range.clone()].to_owned().into(),
+                    source: source
+                        .get(structure.parts[*part].range.clone())
+                        .unwrap_or_default()
+                        .to_owned()
+                        .into(),
                     language: self
                         .preview_code_languages
                         .get(&(block, span.start))
@@ -123,7 +135,7 @@ impl TextFileView {
                     } else {
                         TextView::markdown(
                             ("formula-preview", part),
-                            source[span.clone()].to_owned(),
+                            source.get(span.clone()).unwrap_or_default().to_owned(),
                         )
                         .w_full()
                         .min_w_0()
@@ -281,9 +293,8 @@ impl TextFileView {
             self.render_live_input(cx)
         } else {
             let spec = &structure.parts[part];
-            let text = self
-                .outline
-                .part_source(block, spec.preview.as_deref().unwrap_or(&source[spec.range.clone()]));
+            let fallback = source.get(spec.range.clone()).unwrap_or_default();
+            let text = self.outline.part_source(block, spec.preview.as_deref().unwrap_or(fallback));
             let state = window.use_keyed_state(
                 gpui::SharedString::from(format!("document-part-{block}-{part}")),
                 cx,

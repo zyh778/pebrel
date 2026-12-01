@@ -812,8 +812,7 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0_u8; 2048];
-            let _ = sock.read(&mut buf);
+            let _ = read_full_http_request(&mut sock);
             let head = concat!(
                 "HTTP/1.1 200 OK\r\n",
                 "Content-Type: text/event-stream\r\n",
@@ -822,6 +821,8 @@ mod tests {
                 "data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}]}\n\n"
             );
             let _ = sock.write_all(head.as_bytes());
+            let _ = sock.flush();
+            let _ = sock.shutdown(std::net::Shutdown::Write);
         });
 
         let req = ChatStreamRequest {

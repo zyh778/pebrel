@@ -53,7 +53,17 @@ android {
     packaging { resources.excludes += setOf("META-INF/DEPENDENCIES", "META-INF/versions/9/OSGI-INF/MANIFEST.MF") }
     lint { abortOnError = true }
     testBuildType = "preview"
-    testOptions { unitTests.isIncludeAndroidResources = true }
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all {
+                it.systemProperty(
+                    "robolectric.dependency.repo.url",
+                    "https://maven-central.storage-download.googleapis.com/maven2",
+                )
+            }
+        }
+    }
     sourceSets["main"].assets.srcDir("build/generated/pebrelAssets")
     sourceSets["main"].assets.srcDir("build/generated/nativeRelayAssets")
     sourceSets["main"].res.srcDir("build/generated/pebrelResources")

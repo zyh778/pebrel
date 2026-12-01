@@ -50,8 +50,16 @@ fn native_cmd_bootstrap_reports_initial_and_changed_directory() {
     use std::process::{Command, Stdio};
 
     let directory = tempfile::tempdir().unwrap();
-    let first = directory.path().join("项目 空格 ' #100%");
-    let second = directory.path().join("next");
+    let root = directory
+        .path()
+        .canonicalize()
+        .map(|p| {
+            let s = p.to_string_lossy();
+            std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+        })
+        .unwrap_or_else(|_| directory.path().to_path_buf());
+    let first = root.join("项目 空格 ' #100%");
+    let second = root.join("next");
     std::fs::create_dir(&first).unwrap();
     std::fs::create_dir(&second).unwrap();
     let shell = std::env::var("ComSpec").unwrap();
@@ -85,8 +93,16 @@ fn native_powershell_prompt_reports_changed_directory_and_preserves_user_prompt(
     use std::os::windows::process::CommandExt as _;
 
     let directory = tempfile::tempdir().unwrap();
-    let first = directory.path().join("项目 空格 ' #100%");
-    let second = directory.path().join("next");
+    let root = directory
+        .path()
+        .canonicalize()
+        .map(|p| {
+            let s = p.to_string_lossy();
+            std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+        })
+        .unwrap_or_else(|_| directory.path().to_path_buf());
+    let first = root.join("项目 空格 ' #100%");
+    let second = root.join("next");
     std::fs::create_dir(&first).unwrap();
     std::fs::create_dir(&second).unwrap();
     let quote = |path: &std::path::Path| path.to_string_lossy().replace('\'', "''");
