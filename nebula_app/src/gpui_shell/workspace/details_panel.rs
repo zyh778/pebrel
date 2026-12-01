@@ -104,7 +104,6 @@ impl NebulaWorkspace {
         if !self.side_panel.open {
             self.toggle_side_panel(self.side_panel.view, cx);
         }
-        panel.update(cx, |chat, cx| chat.focus_composer(window, cx));
         cx.notify();
     }
 
@@ -114,6 +113,9 @@ impl NebulaWorkspace {
             self.toggle_side_panel(self.side_panel.view, cx);
         } else {
             self.select_ai_chat(window, cx);
+            if let Some((panel, _)) = &self.details_panel.ai_chat {
+                panel.update(cx, |chat, cx| chat.focus_composer(window, cx));
+            }
         }
     }
 

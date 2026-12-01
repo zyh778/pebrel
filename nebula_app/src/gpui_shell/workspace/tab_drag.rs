@@ -117,16 +117,15 @@ impl NebulaWorkspace {
             return drag.source;
         }
         let slots = (drag.offset / drag.pitch.max(1.0)).round() as isize;
+        let min_unpinned = self.pinned_tab_count().min(len.saturating_sub(1));
         if drag.axis == TabDragAxis::Vertical {
             let source_row = self.sidebar_tab_row_index(drag.source).unwrap_or(drag.source);
             let last_row = self.sidebar_tab_rows().len().saturating_sub(1);
             let target_row = (source_row as isize + slots).clamp(0, last_row as isize) as usize;
-            return self.sidebar_tab_at_row(target_row).unwrap_or(drag.source);
+            return self.sidebar_tab_at_row(target_row).unwrap_or(drag.source).max(min_unpinned);
         }
-        (drag.source as isize + slots).clamp(
-            self.pinned_tab_count().min(len.saturating_sub(1)) as isize,
-            len.saturating_sub(1) as isize,
-        ) as usize
+        (drag.source as isize + slots).clamp(min_unpinned as isize, len.saturating_sub(1) as isize)
+            as usize
     }
 
     pub(super) fn update_tab_drag(
