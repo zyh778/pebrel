@@ -54,20 +54,20 @@ Every release entry is provided in English and Simplified Chinese.
 
 **SHA256**
 
-- `Pebrel-v2.3.0-linux-x64-preview.AppImage`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-linux-x64-preview.deb`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-linux-x64-preview.tar.gz`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-linux-arm64-preview.AppImage`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-linux-arm64-preview.deb`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-linux-arm64-preview.tar.gz`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-macos-arm64-preview.dmg`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-macos-x64-preview.dmg`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-windows-x64.zip`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-windows-x64-setup.exe`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-windows-arm64.zip`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-windows-arm64-setup.exe`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-android-universal-preview.apk`: `PENDING FINAL BUILD`
-- `Pebrel-v2.3.0-relay-manual.tar.gz`: `PENDING FINAL BUILD`
+- `Pebrel-v2.3.0-linux-x64-preview.AppImage`: `8eaf33db8b68bd34388dde7adc8f2f50000fb55a296f695e80357a92f71b3b9f`
+- `Pebrel-v2.3.0-linux-x64-preview.deb`: `68fe3bb773fdc1cf68359ac093c0456a0f7bbe904f0c9330f05f68471e39b314`
+- `Pebrel-v2.3.0-linux-x64-preview.tar.gz`: `fc6cbc93c6764abb2dea91ee993c2058de197900709f4bf6fe9bc54f7c3d8ed6`
+- `Pebrel-v2.3.0-linux-arm64-preview.AppImage`: `11e2dd05d2d714dd04a8e8bae009c1564fb9cf28322cb1faa126cc98ca94e1b3`
+- `Pebrel-v2.3.0-linux-arm64-preview.deb`: `2807419fefd9b2862a1dcef07b19dc321bb8a796b360c7c7231546f8dece38f6`
+- `Pebrel-v2.3.0-linux-arm64-preview.tar.gz`: `a5c58a8bedcbadb2e91fa6fc2afe9f5fd4b75e525bf7306290bea82d77dcb368`
+- `Pebrel-v2.3.0-macos-arm64-preview.dmg`: `d6ff2ebfc1d0a79300ad6512c959ad9d5e9dc6787b8c89fc3013277ad9552a2d`
+- `Pebrel-v2.3.0-macos-x64-preview.dmg`: `1f9cafd813e0e22239e1a00c276c3f2fb957777e09ff35ce862629468d0e3a3b`
+- `Pebrel-v2.3.0-windows-x64.zip`: `43e9b16d239c7683da3a67bccd59fa4d9bc563369ad47dcb86b8c3eb5ab530be`
+- `Pebrel-v2.3.0-windows-x64-setup.exe`: `3b6e4daab6b803938f36c4d21420dec20be811f7757f28676d9d200abf9d189b`
+- `Pebrel-v2.3.0-windows-arm64.zip`: `4554b0b1c190d64908cad02d6d1e4c501cc4ca054c2be4719e2ad08f207f734e`
+- `Pebrel-v2.3.0-windows-arm64-setup.exe`: `b5b83589f245601cd492f2de2dfe4f3604f01a0e65e10ae5822c3d078d594ad3`
+- `Pebrel-v2.3.0-android-universal-preview.apk`: `a169e23d51875f9f7d1d567fc86722d1aa64af2ae6e7d6f2c4df2c7be838b74e`
+- `Pebrel-v2.3.0-relay-manual.tar.gz`: `3b32922e745d160617e185085fbd7a8b1903208c8880df7cf36640c44cfc012b`
 
 ## 2.2.0 - 2026-10-08
 
