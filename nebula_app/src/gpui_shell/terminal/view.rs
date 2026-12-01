@@ -3,6 +3,7 @@
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod activity_tests;
 mod agent_activity;
+mod ai_completion;
 mod broadcast;
 mod completion;
 #[cfg(all(test, feature = "gpui-test-support"))]
@@ -447,10 +448,12 @@ pub struct TerminalView {
     /// （典型是退格回显夹在两次取锁之间造成 ghost 左右跳）。
     pub(super) suggest_anchor: Option<(usize, usize)>,
     suggestion_task: Option<suggest::Pending>,
+    ai_suggestion_task: Option<suggest::Pending>,
     completion_session: crate::completion::Session,
     completion_editor: editor::Editor,
     editor_query_task: Option<gpui::Task<()>>,
     ghost_enabled: bool,
+    ai_completion_enabled: bool,
     completion_style: crate::display::CompletionStyle,
     /// BEL 后暂停侧栏转圈，直到用户再往 PTY 打字（旧壳 `awaiting_input`）。
     awaiting_input: bool,
@@ -924,9 +927,11 @@ impl TerminalView {
         let default_cursor_style = settings.term_config().default_cursor_style;
         let cursor_style_changed = self.default_cursor_style != default_cursor_style;
         self.ghost_enabled = settings.ghost;
+        self.ai_completion_enabled = settings.ai_completion;
         self.completion_style = settings.completion_style;
         // 样式/开关热切换即作废当前提示：缓存键留着会挡住新样式的首次重算。
         self.suggestion_task = None;
+        self.ai_suggestion_task = None;
         self.suggest.clear_completion_hints();
         self.suggest.completion_popup_requested = false;
         self.completion_editor.invalidate();

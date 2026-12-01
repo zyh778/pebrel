@@ -39,6 +39,7 @@ use nebula_terminal::tty;
 mod agent_env;
 mod ai_agents;
 mod ai_assistant;
+mod ai_chat;
 mod ai_hook;
 mod ai_providers;
 mod ai_sessions;
@@ -247,7 +248,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         #[cfg(any(windows, target_os = "linux"))]
         if try_hand_over_to_resident(&options) {
             // 启动器进程没有新窗口；转交后主动结束 Dock 的启动等待。
-            #[cfg(target_os = "linux")]
             platform::startup::complete_desktop_startup();
             return Ok(());
         }

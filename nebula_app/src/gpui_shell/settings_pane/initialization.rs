@@ -421,6 +421,7 @@ impl SettingsPane {
             active_provider.website_url,
             active_provider.base_url,
             active_provider.model,
+            active_provider.models.join(", "),
         ];
         let provider_placeholders = provider_input_placeholders(language);
         let provider_inputs = provider_values

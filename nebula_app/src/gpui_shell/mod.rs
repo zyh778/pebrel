@@ -22,6 +22,7 @@ macro_rules! eprintln {
     };
 }
 
+pub mod ai_chat_panel;
 mod assets;
 pub mod code_tab;
 pub mod config;
@@ -192,7 +193,6 @@ pub fn run_shell(
             };
             if handed_over {
                 // 同时启动时会走这里的延迟交接，也必须结束桌面启动通知。
-                #[cfg(target_os = "linux")]
                 crate::platform::startup::complete_desktop_startup();
                 crate::tray::shutdown();
                 return;
@@ -234,7 +234,6 @@ pub fn run_shell(
             shell_id,
         );
         // 静默首窗不会产生可见映射，初始化完成后也必须结束 Dock 的启动等待。
-        #[cfg(target_os = "linux")]
         crate::platform::startup::complete_desktop_startup();
     });
     crate::tray::shutdown();
@@ -342,14 +341,7 @@ pub(crate) fn apply_tray_setting() {
 /// 用户可见效果。禁止 `minimize_window`：托盘关着时任务栏不能留一个
 /// 点不掉的最小化窗口。
 pub(crate) fn hide_native_window(window: &gpui::Window) -> bool {
-    #[cfg(windows)]
-    {
-        native_show(window, false)
-    }
-    #[cfg(not(windows))]
-    {
-        crate::platform::window_visibility::set_visible(window, false)
-    }
+    crate::platform::window_visibility::set_visible(window, false)
 }
 
 /// 只恢复被 `SW_HIDE` 的 HWND，不改变当前前台窗口。
@@ -357,14 +349,7 @@ pub(crate) fn hide_native_window(window: &gpui::Window) -> bool {
 /// Windows 的 `SW_SHOW` 自带激活语义，不能用来处理后台 runtime 请求；
 /// 显式 focus 由调用方在恢复可见性后另行调用 `activate_window`。
 pub(crate) fn reveal_native_window(window: &gpui::Window) -> bool {
-    #[cfg(windows)]
-    {
-        native_show(window, true)
-    }
-    #[cfg(not(windows))]
-    {
-        crate::platform::window_visibility::set_visible(window, true)
-    }
+    crate::platform::window_visibility::set_visible(window, true)
 }
 
 /// 把藏起来的窗口全部显示出来。
@@ -403,19 +388,8 @@ pub(crate) fn reveal_all_windows(cx: &mut App) {
 /// 是对的；但 GPUI 注册窗口类时不带 `hIcon`，也从不发 `WM_SETICON`，于是
 /// 悬停预览角标和 Alt+Tab 走系统默认白框占位图（用户 #51）。开窗后把资源
 /// 图标按窗口 DPI 各挂一份，资源与句柄缓存由 `app_icon` 管理。
-#[cfg(windows)]
 pub(crate) fn set_native_window_icon(window: &gpui::Window) {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = handle.hwnd.get() as *mut core::ffi::c_void;
-
-    crate::app_icon::windows::set_window(hwnd, crate::app_icon::selected());
+    crate::platform::window_visibility::set_native_window_icon(window);
 }
 
 pub(crate) fn apply_app_icon(variant: nebula_settings::AppIconName, cx: &mut App) {
@@ -423,38 +397,16 @@ pub(crate) fn apply_app_icon(variant: nebula_settings::AppIconName, cx: &mut App
         return;
     }
     crate::tray::refresh_app_icon();
-    #[cfg(windows)]
-    crate::app_icon::windows::refresh_pinned(variant);
-    #[cfg(windows)]
-    cx.defer(|cx| {
-        for handle in cx.windows() {
-            if let Err(error) = handle.update(cx, |_, window, _| set_native_window_icon(window)) {
-                log::warn!("failed to update window icon: {error}");
+    crate::platform::window_visibility::refresh_pinned_icon(variant);
+    if crate::platform::window_visibility::supports_native_window_icon() {
+        cx.defer(|cx| {
+            for handle in cx.windows() {
+                if let Err(error) = handle.update(cx, |_, window, _| set_native_window_icon(window))
+                {
+                    log::warn!("failed to update window icon: {error}");
+                }
             }
-        }
-    });
-    cx.refresh_windows();
-}
-
-#[cfg(windows)]
-fn native_show(window: &gpui::Window, show: bool) -> bool {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return false;
-    };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return false;
-    };
-    let hwnd = handle.hwnd.get() as *mut core::ffi::c_void;
-    let cmd = if show {
-        windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE
-    } else {
-        windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE
-    };
-    // SAFETY: hwnd 来自当前 GPUI 窗口；ShowWindow 对无效句柄安全失败。
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, cmd);
+        });
     }
-    true
+    cx.refresh_windows();
 }

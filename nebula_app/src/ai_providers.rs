@@ -106,6 +106,47 @@ impl ProviderKind {
         }
     }
 
+    pub fn preset_models(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi => &["gpt-5.4-mini", "gpt-5.4", "o4-mini", "gpt-4.1", "gpt-4o"],
+            Self::Anthropic => &["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
+            Self::Google => &["gemini-2.5-flash", "gemini-2.5-pro"],
+            Self::Ollama => &["qwen3", "llama3.3", "deepseek-r1"],
+            Self::OpenRouter => &[
+                "openai/gpt-5.4-mini",
+                "anthropic/claude-sonnet-4.5",
+                "google/gemini-2.5-pro",
+                "deepseek/deepseek-r1",
+            ],
+            Self::Qwen => &["qwen3.7-plus", "qwen-max", "qwq-plus", "qwen-coder-plus"],
+            Self::DeepSeek => &["deepseek-chat", "deepseek-reasoner"],
+            Self::Kimi => &["kimi-k2.6", "moonshot-v1-128k"],
+            Self::Zhipu => &["glm-5.1", "glm-4-plus", "glm-z1-air"],
+            Self::Doubao => &["doubao-seed-2-0-pro-260215", "doubao-1-5-thinking-pro"],
+            Self::Mimo => &["mimo-v2.5-pro"],
+            Self::AzureOpenAi => &["gpt-4o", "o4-mini"],
+            Self::Custom => &[],
+        }
+    }
+
+    pub fn env_key_vars(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi => &["OPENAI_API_KEY", "PEBREL_AI_KEY", "NEBULA_AI_KEY"],
+            Self::Anthropic => &["ANTHROPIC_API_KEY", "PEBREL_AI_KEY"],
+            Self::Google => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "PEBREL_AI_KEY"],
+            Self::Ollama => &[],
+            Self::OpenRouter => &["OPENROUTER_API_KEY", "PEBREL_AI_KEY"],
+            Self::Qwen => &["DASHSCOPE_API_KEY", "PEBREL_AI_KEY"],
+            Self::DeepSeek => &["DEEPSEEK_API_KEY", "PEBREL_AI_KEY"],
+            Self::Kimi => &["MOONSHOT_API_KEY", "PEBREL_AI_KEY"],
+            Self::Zhipu => &["ZHIPU_API_KEY", "PEBREL_AI_KEY"],
+            Self::Doubao => &["ARK_API_KEY", "PEBREL_AI_KEY"],
+            Self::Mimo => &["MIMO_API_KEY", "PEBREL_AI_KEY"],
+            Self::AzureOpenAi => &["AZURE_OPENAI_API_KEY", "PEBREL_AI_KEY"],
+            Self::Custom => &["PEBREL_AI_KEY", "OPENAI_API_KEY", "NEBULA_AI_KEY"],
+        }
+    }
+
     pub fn requires_api_key(self) -> bool {
         !matches!(self, Self::Ollama)
     }
@@ -127,6 +168,8 @@ pub struct AiProvider {
     pub base_url: String,
     pub model: String,
     #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
     pub enabled: bool,
     /// A credential reference only. The actual key is held by the OS store.
     #[serde(default)]
@@ -144,7 +187,6 @@ pub struct AiProvider {
 
 impl AiProvider {
     pub fn preset(kind: ProviderKind, id: impl Into<String>) -> Self {
-        let kind = kind;
         Self {
             id: id.into(),
             name: kind.label().to_owned(),
@@ -153,6 +195,7 @@ impl AiProvider {
             kind,
             base_url: kind.default_base_url().to_owned(),
             model: kind.default_model().to_owned(),
+            models: Vec::new(),
             enabled: true,
             api_key_set: false,
             api_key_hint: String::new(),
@@ -160,6 +203,26 @@ impl AiProvider {
             codex_goals: false,
             codex_remote_compaction: false,
         }
+    }
+
+    /// Deduplicated model choices ordered by default model, user-added models,
+    /// then built-in preset models for this provider kind.
+    pub fn available_models(&self) -> Vec<String> {
+        let mut list = Vec::new();
+        let mut push_unique = |candidate: &str| {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() && !list.iter().any(|existing| existing == trimmed) {
+                list.push(trimmed.to_owned());
+            }
+        };
+        push_unique(&self.model);
+        for extra in &self.models {
+            push_unique(extra);
+        }
+        for preset in self.kind.preset_models() {
+            push_unique(preset);
+        }
+        list
     }
 }
 
@@ -179,6 +242,7 @@ pub struct ProviderMetadataDraft {
     pub website_url: String,
     pub base_url: String,
     pub model: String,
+    pub models: String,
 }
 
 impl From<&AiProvider> for ProviderMetadataDraft {
@@ -189,6 +253,7 @@ impl From<&AiProvider> for ProviderMetadataDraft {
             website_url: provider.website_url.clone(),
             base_url: provider.base_url.clone(),
             model: provider.model.clone(),
+            models: provider.models.join(", "),
         }
     }
 }
@@ -203,6 +268,21 @@ fn clean_provider_field(value: &str, allow_whitespace: bool) -> String {
         .to_owned()
 }
 
+pub fn clean_provider_models(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in value.split([',', '\n', ';']) {
+        let cleaned: String =
+            raw.chars().filter(|ch| !ch.is_control() && !ch.is_whitespace()).take(128).collect();
+        if !cleaned.is_empty() && !out.contains(&cleaned) {
+            out.push(cleaned);
+            if out.len() >= 32 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Apply the old editor's exact input policy without involving either UI.
 pub fn apply_metadata_draft(provider: &mut AiProvider, draft: ProviderMetadataDraft) {
     provider.name = clean_provider_field(&draft.name, false);
@@ -210,6 +290,7 @@ pub fn apply_metadata_draft(provider: &mut AiProvider, draft: ProviderMetadataDr
     provider.website_url = clean_provider_field(&draft.website_url, false);
     provider.base_url = clean_provider_field(&draft.base_url, false);
     provider.model = clean_provider_field(&draft.model, false);
+    provider.models = clean_provider_models(&draft.models);
 }
 
 #[derive(Debug, Clone)]
@@ -356,6 +437,47 @@ pub fn load_api_key(id: &str) -> io::Result<Option<Vec<u8>>> {
     crate::ssh_credentials::load_generic_secret(&credential_target(id))
 }
 
+/// Resolve a provider's API key from the OS credential store first, then from
+/// standard provider environment variables. Plaintext stays inside `Zeroizing`.
+pub fn resolve_api_key(provider: &AiProvider) -> io::Result<Option<Zeroizing<String>>> {
+    if !provider.kind.requires_api_key() {
+        return Ok(Some(Zeroizing::new(String::new())));
+    }
+    if let Some(secret) = load_api_key(&provider.id)? {
+        if !secret.is_empty() {
+            let key = String::from_utf8(secret)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            if !key.trim().is_empty() {
+                return Ok(Some(Zeroizing::new(key.trim().to_owned())));
+            }
+        }
+    }
+    for var in provider.kind.env_key_vars() {
+        if let Ok(value) = std::env::var(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(Zeroizing::new(trimmed.to_owned())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Cheap non-secret check for whether a provider is configured to make requests.
+pub fn is_provider_configured(provider: &AiProvider) -> bool {
+    if !provider.enabled || provider.base_url.trim().is_empty() {
+        return false;
+    }
+    if !provider.kind.requires_api_key() || provider.api_key_set {
+        return true;
+    }
+    provider
+        .kind
+        .env_key_vars()
+        .iter()
+        .any(|var| std::env::var(var).is_ok_and(|value| !value.trim().is_empty()))
+}
+
 fn test_url(provider: &AiProvider) -> Result<String, ProviderTestOutcome> {
     let base = provider.base_url.trim().trim_end_matches('/');
     if !(base.starts_with("https://") || base.starts_with("http://")) {
@@ -403,20 +525,16 @@ pub fn test_provider(provider: &AiProvider) -> ProviderTestResult {
     if provider.model.trim().is_empty() {
         return finish(ProviderTestOutcome::MissingModel);
     }
-    let key = if provider.kind.requires_api_key() {
-        let secret = match load_api_key(&provider.id) {
-            Ok(Some(secret)) if !secret.is_empty() => secret,
-            Ok(_) => return finish(ProviderTestOutcome::MissingApiKey),
-            Err(_) => return finish(ProviderTestOutcome::CredentialReadFailed),
-        };
-        match String::from_utf8(secret) {
-            Ok(key) => Zeroizing::new(key),
-            Err(_) => return finish(ProviderTestOutcome::InvalidCredentialEncoding),
-        }
-    } else {
-        Zeroizing::new(String::new())
+    let key = match resolve_api_key(provider) {
+        Ok(Some(key)) => key,
+        Ok(None) => return finish(ProviderTestOutcome::MissingApiKey),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            return finish(ProviderTestOutcome::InvalidCredentialEncoding);
+        },
+        Err(_) => return finish(ProviderTestOutcome::CredentialReadFailed),
     };
     let config = ureq::config::Config::builder()
+        .proxy(crate::update_proxy::resolve(&url))
         .timeout_global(Some(Duration::from_secs(12)))
         .http_status_as_error(false)
         .build();
@@ -482,6 +600,7 @@ mod tests {
             let provider = AiProvider::preset(kind, "test");
             if kind != ProviderKind::Custom {
                 assert!(!provider.base_url.is_empty());
+                assert!(!provider.available_models().is_empty());
             }
             assert!(!provider.api_key_set);
         }
@@ -498,6 +617,7 @@ mod tests {
                 website_url: " https://example.com/a b ".into(),
                 base_url: " https://api.example.com /v1 ".into(),
                 model: " model name ".into(),
+                models: " m1, m2 , m1 \n m3 ".into(),
             },
         );
         assert_eq!(provider.name, "MyProvider");
@@ -505,6 +625,8 @@ mod tests {
         assert_eq!(provider.website_url, "https://example.com/ab");
         assert_eq!(provider.base_url, "https://api.example.com/v1");
         assert_eq!(provider.model, "modelname");
+        assert_eq!(provider.models, vec!["m1", "m2", "m3"]);
+        assert_eq!(provider.available_models(), vec!["modelname", "m1", "m2", "m3"]);
     }
 
     #[test]

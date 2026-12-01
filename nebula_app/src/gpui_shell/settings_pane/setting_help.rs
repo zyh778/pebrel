@@ -103,6 +103,10 @@ pub(super) fn help(key: &str, language: UiLanguage) -> SettingHelp {
             language.pick("根据历史命令给出建议，确认后才填入。", "Suggests commands from history and inserts them only after acceptance."),
             None,
         ),
+        "ai_completion" => (
+            language.text(crate::i18n::Message::SettingsAiCompletionDescription),
+            Some(language.text(crate::i18n::Message::SettingsAiCompletionDetails)),
+        ),
         "accept" => (
             language.pick("选择填入建议时使用的按键。", "Chooses the key used to accept a suggestion."),
             Some(language.pick("如果 Tab 与 Shell 自带补全冲突，可改用右方向键。", "Use Right arrow if Tab conflicts with the shell's own completion.")),
@@ -195,6 +199,7 @@ mod tests {
             "notification_duration",
             "font_family",
             "ghost",
+            "ai_completion",
             "accept",
             "completion_style",
             "copy_on_select",

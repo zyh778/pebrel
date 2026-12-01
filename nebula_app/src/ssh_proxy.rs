@@ -314,21 +314,7 @@ pub async fn connect_command(
     target_port: u16,
 ) -> io::Result<CommandStream> {
     let rendered = render_proxy_command(template, target_host, target_port)?;
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = tokio::process::Command::new("cmd.exe");
-        command.args(["/D", "/S", "/C", &rendered]);
-        // `tokio::process::Command` 不是 `std::process::Command`，用不了
-        // `platform::process::hidden_command`；flag 取值仍只有那一个来源。
-        command.creation_flags(crate::platform::process::CREATE_NO_WINDOW);
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut command = tokio::process::Command::new("sh");
-        command.args(["-c", &rendered]);
-        command
-    };
+    let mut command = crate::platform::process::shell_tokio_command(&rendered);
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

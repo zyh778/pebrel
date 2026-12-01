@@ -793,6 +793,7 @@ impl SettingsPane {
                 Some((cur.background_effects.preset() != "off", "off".to_owned()))
             },
             "language" => pick!(language),
+            "ai_completion" => flag!(ai_completion),
             "accept" => pick!(accept),
             "completion_style" => pick!(completion_style),
             "tabs_position" => pick!(tabs_position),
@@ -1319,6 +1320,13 @@ impl SettingsPane {
                 language.pick("启用命令补全", "Enable command completion"),
                 help("ghost", language),
                 self.runtime.ghost,
+                cx,
+            ))
+            .child(self.switch_row(
+                "ai_completion",
+                language.text(crate::i18n::Message::SettingsAiCompletionTitle),
+                help("ai_completion", language),
+                self.runtime.ai_completion,
                 cx,
             ))
             .child(self.select_row(

@@ -53,6 +53,32 @@ pub(crate) fn hidden_command_with(command: &mut Command, extra_flags: u32) -> &m
     command
 }
 
+/// 抑制 `tokio::process::Command` 子进程的控制台窗口；非 Windows 上是空操作。
+pub(crate) fn hidden_tokio_command(
+    command: &mut tokio::process::Command,
+) -> &mut tokio::process::Command {
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// 构造后台非交互 Shell `tokio::process::Command`，在 Windows 上自动附加 `CREATE_NO_WINDOW`。
+pub(crate) fn shell_tokio_command(script: &str) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let mut command = tokio::process::Command::new("cmd.exe");
+        command.args(["/D", "/S", "/C", script]);
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn configure_process_group(command: &mut Command) {
     use std::os::unix::process::CommandExt as _;

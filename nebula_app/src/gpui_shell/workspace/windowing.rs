@@ -450,7 +450,6 @@ fn open_workspace_window(
         window.set_window_title(crate::brand::NAME);
         crate::platform::window_chrome::configure(window);
         *hwnd_out.borrow_mut() = native_hwnd(window).unwrap_or_default();
-        #[cfg(windows)]
         crate::gpui_shell::set_native_window_icon(window);
         let workspace = cx.new(|cx| {
             NebulaWorkspace::new(

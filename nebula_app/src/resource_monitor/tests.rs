@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 
 /// 构造可控的 /proc 与 df 快照，覆盖数值口径而不依赖本机实时负载。
-fn probe(cpu: &str, rx: u64, tx: u64) -> String {
+pub(super) fn probe(cpu: &str, rx: u64, tx: u64) -> String {
     format!(
         "PEBREL_RESOURCE_V1\n[cpu]\n{cpu}\n[memory]\nMemTotal: 1024 kB\nMemAvailable: 256 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n[network]\nlo: 999 0 0 0 0 0 0 0 999 0 0 0 0 0 0 0\neth0: {rx} 0 0 0 0 0 0 0 {tx} 0 0 0 0 0 0 0\n[disks]\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 1000 300 650 32% /data with spaces\n"
     )

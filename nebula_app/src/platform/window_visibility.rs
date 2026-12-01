@@ -36,9 +36,50 @@ pub(crate) fn x11_is_viewable(xid: u32) -> bool {
     }
 }
 
+pub(crate) const fn supports_native_window_icon() -> bool {
+    cfg!(windows)
+}
+
+pub(crate) fn set_native_window_icon(window: &Window) {
+    #[cfg(windows)]
+    {
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = handle.hwnd.get() as *mut core::ffi::c_void;
+        crate::app_icon::windows::set_window(hwnd, crate::app_icon::selected());
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+pub(crate) fn refresh_pinned_icon(variant: nebula_settings::AppIconName) {
+    #[cfg(windows)]
+    crate::app_icon::windows::refresh_pinned(variant);
+    #[cfg(not(windows))]
+    let _ = variant;
+}
+
 pub(crate) fn set_visible(window: &Window, visible: bool) -> bool {
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return false };
     match handle.as_raw() {
+        #[cfg(windows)]
+        RawWindowHandle::Win32(handle) => {
+            let hwnd = handle.hwnd.get() as *mut core::ffi::c_void;
+            let cmd = if visible {
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE
+            } else {
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE
+            };
+            // SAFETY: hwnd 来自当前 GPUI 窗口；ShowWindow 对无效句柄安全失败。
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, cmd);
+            }
+            true
+        },
         #[cfg(target_os = "macos")]
         RawWindowHandle::AppKit(handle) => {
             // GPUI 的借用保证 NSView 在当前主线程调用期间存活。

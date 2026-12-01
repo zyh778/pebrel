@@ -1508,5 +1508,47 @@
     "save_failed": "Could not save the effect list. Check that the settings location is writable, then try again.",
     "advanced": "Advanced effects",
     "advanced_active": "Advanced effects · Terminal effects enabled"
+  },
+  "ai_provider": {
+    "extra_models": "Additional models",
+    "extra_models_hint": "Comma-separated model IDs shown in the AI Chat model selector alongside the default model.",
+    "extra_models_placeholder": "e.g. gpt-5.4, o4-mini"
+  },
+  "ai_chat": {
+    "title": "AI Chat",
+    "new_chat": "New chat",
+    "history": "History",
+    "back_to_chat": "Back to chat",
+    "no_history": "No saved conversations yet",
+    "untitled": "New conversation",
+    "delete_chat": "Delete conversation",
+    "configure_providers": "Configure AI providers",
+    "no_provider": "Configure an AI provider and API key in Settings to start chatting.",
+    "open_settings": "Open AI Provider Settings",
+    "model": "Model",
+    "select_model": "Select model…",
+    "search_model": "Search models…",
+    "thinking": "Thinking",
+    "thinking_off": "Off",
+    "thinking_low": "Low",
+    "thinking_medium": "Medium",
+    "thinking_high": "High",
+    "reasoning_process": "Thinking process",
+    "input_placeholder": "Ask anything, or paste commands and errors… (Enter to send, Shift+Enter for newline)",
+    "send": "Send",
+    "stop": "Stop",
+    "generating": "Generating…",
+    "stopped": "Generation stopped",
+    "copy_reply": "Copy reply",
+    "copied": "Copied",
+    "you": "You",
+    "assistant": "AI",
+    "empty_hint": "Select a model and thinking level above, then send a message to start streaming.",
+    "messages_count": "{count} messages"
+  },
+  "settings_ai_completion": {
+    "title": "AI command prediction",
+    "description": "Predict command completions using the active AI provider when typing in the terminal.",
+    "details": "Runs asynchronously after a brief pause without blocking local history or path completion. Long tokens and secrets are redacted before sending. Accepting a suggestion only inserts text and never executes the command. Applies immediately to open terminals."
   }
 }

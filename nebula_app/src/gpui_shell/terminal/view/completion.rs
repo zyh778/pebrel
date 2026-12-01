@@ -15,6 +15,7 @@ impl TerminalView {
             self.completion_editor.invalidate();
             self.editor_query_task = None;
             self.suggestion_task = None;
+            self.ai_suggestion_task = None;
             self.suggest.completion_popup_dismiss();
             self.completion_viewport.clear();
             return true;
@@ -44,6 +45,7 @@ impl TerminalView {
                 "escape" => {
                     self.completion_editor.invalidate();
                     self.editor_query_task = None;
+                    self.ai_suggestion_task = None;
                     self.completion_viewport.clear();
                     return suggest::popup_dismiss(&mut self.suggest);
                 },
@@ -79,6 +81,7 @@ impl TerminalView {
             return true;
         }
         if !self.suggest.suggestion.is_empty() && (key == "right" || key == "tab" && !hybrid) {
+            self.ai_suggestion_task = None;
             if let Some(item) = self.suggest.suggestion_edit.take() {
                 self.suggest.suggestion.clear();
                 return self.accept_completion_item(item, cx);
@@ -99,6 +102,7 @@ impl TerminalView {
     /// line_buf 在光标移动/Tab 补全后就是拼接垃圾，不能进历史。Agent 已在
     /// 前台时保留最初 shell 提示符，内部交互的 Enter 不得覆盖退出证据。
     pub(super) fn commit_line(&mut self, cx: &mut Context<Self>) {
+        self.ai_suggestion_task = None;
         self.completion_session.invalidate();
         self.sync_native_prompt();
         let agent_active =
@@ -240,6 +244,7 @@ impl TerminalView {
             || matches!(self.ssh_stage, Some(crate::ssh_session::SshStage::Failed(_)))
         {
             self.suggestion_task = None;
+            self.ai_suggestion_task = None;
             self.suggest_anchor = None;
             self.suggest.completion_popup_requested = false;
             self.suggest.clear_completion_hints();
@@ -250,6 +255,7 @@ impl TerminalView {
             && !self.suggest.completion_echo_ready(line)
         {
             self.suggestion_task = None;
+            self.ai_suggestion_task = None;
             self.suggest_anchor = None;
             self.completion_viewport.clear();
             return;
@@ -266,6 +272,7 @@ impl TerminalView {
                 return;
             }
             self.suggestion_task = None;
+            self.ai_suggestion_task = None;
             self.suggest_anchor = None;
             self.suggest.screen_line.clear();
             self.suggest.completion_popup_requested = false;
@@ -308,6 +315,7 @@ impl TerminalView {
         let preserve_results =
             self.suggestion_task.as_ref().is_some_and(|pending| pending.matches_context(&context));
         self.suggestion_task = None;
+        self.ai_suggestion_task = None;
         // 目录回填只更新候选来源；同一输入的已显示结果不能在重算期间先被清空。
         self.suggest.begin_completion_query(key.clone(), preserve_results);
         self.completion_viewport.update_query(&context.line, self.suggest.completion_items.len());
@@ -384,6 +392,7 @@ impl TerminalView {
                 if !awaiting_directory || !view.suggest.completion_items.is_empty() {
                     view.finish_editor_action(cx);
                 }
+                view.schedule_ai_prediction(key.clone(), expected_context.clone(), cx);
                 cx.notify();
             });
         });

@@ -223,6 +223,28 @@ class StableReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(StableReleaseError, "missing:"):
                 validate_assets(root, version)
 
+    def test_23_requires_native_linux_arm64_without_changing_historical_assets(self) -> None:
+        for historical in ("2.1.2", "2.2.0"):
+            self.assertFalse(
+                any("linux-arm64" in name for name in expected_asset_names(historical))
+            )
+        version = "2.3.0"
+        arm_assets = (
+            f"Pebrel-v{version}-linux-arm64-preview.AppImage",
+            f"Pebrel-v{version}-linux-arm64-preview.deb",
+            f"Pebrel-v{version}-linux-arm64-preview.tar.gz",
+        )
+        for name in arm_assets:
+            self.assertIn(name, expected_asset_names(version))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for asset in expected_asset_names(version):
+                write_fake_asset(root / asset)
+            self.assertEqual(len(validate_assets(root, version)), 14)
+            (root / arm_assets[1]).unlink()
+            with self.assertRaisesRegex(StableReleaseError, "missing: " + arm_assets[1]):
+                validate_assets(root, version)
+
     def test_post_191_requires_native_windows_arm64_installer(self) -> None:
         for version in ("1.9.0", "1.9.1"):
             with self.subTest(historical_version=version):

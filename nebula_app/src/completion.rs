@@ -13,6 +13,7 @@ use crate::runtime_exec::PaneExecContext;
 use pebrel_completions::command_context::ShellSyntax;
 use pebrel_completions::semantic::{Context as SemanticContext, Source};
 
+pub(crate) mod ai;
 mod connections;
 pub(crate) mod metadata;
 pub(crate) mod paths;
@@ -47,6 +48,10 @@ impl Cancellation {
     pub(crate) fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
+
+    pub(crate) fn as_atomic(&self) -> &Arc<AtomicBool> {
+        &self.0
+    }
 }
 
 /// 来源缓存跟随 pane，具体来源及其适用条件不再由界面决定。
@@ -55,6 +60,7 @@ pub(crate) struct Session {
     git: Arc<crate::git_completion::Cache>,
     scripts: Arc<project_scripts::Cache>,
     connections: Arc<connections::Cache>,
+    ai: Arc<ai::Cache>,
 }
 
 impl Session {
@@ -62,6 +68,55 @@ impl Session {
         self.git.invalidate();
         self.scripts.invalidate();
         self.connections.invalidate();
+        self.ai.invalidate();
+    }
+
+    pub(crate) fn ai_request(
+        &self,
+        cwd: &str,
+        env: &SuggestEnv,
+        line: &str,
+        cursor: usize,
+        execution: Option<&PaneExecContext>,
+    ) -> Option<ai::AiPredictionRequest> {
+        let effective_env = if env.is_this_machine()
+            && let Some(distro) = execution.and_then(PaneExecContext::wsl_distribution)
+        {
+            SuggestEnv::Wsl { distro: distro.unwrap_or_default().to_owned() }
+        } else {
+            env.clone()
+        };
+        let local = effective_env.is_this_machine()
+            && execution.is_none_or(|e| e.wsl_distribution().is_none());
+        let dialect = if local {
+            execution
+                .and_then(PaneExecContext::shell_program)
+                .map(|p| format!("{:?}", ShellSyntax::for_program(p)))
+                .unwrap_or_else(|| {
+                    format!(
+                        "{:?}",
+                        ShellSyntax::for_program(&crate::platform::shell::default_shell_id())
+                    )
+                })
+        } else {
+            format!("{:?}", ShellSyntax::Literal)
+        };
+        let recent = shared()
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recent(&effective_env.history_scope(), 5);
+        let provider_store = crate::ai_providers::load();
+        ai::AiPredictionRequest::build(
+            self.ai.clone(),
+            &provider_store,
+            cwd,
+            &effective_env,
+            dialect,
+            line,
+            cursor,
+            recent,
+        )
     }
 
     pub(crate) fn request(

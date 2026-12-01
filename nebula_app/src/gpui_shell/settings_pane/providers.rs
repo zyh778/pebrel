@@ -3,6 +3,12 @@ use super::*;
 mod key;
 
 impl SettingsPane {
+    pub fn focus_providers_section(&mut self, cx: &mut Context<Self>) {
+        self.active_section = 3;
+        self.about_sponsor_open = false;
+        cx.notify();
+    }
+
     pub(super) fn active_provider_index(&self) -> Option<usize> {
         self.provider_store
             .providers
@@ -15,7 +21,8 @@ impl SettingsPane {
         let Some(index) = self.active_provider_index() else { return };
         let draft =
             crate::ai_providers::ProviderMetadataDraft::from(&self.provider_store.providers[index]);
-        let values = [draft.name, draft.note, draft.website_url, draft.base_url, draft.model];
+        let values =
+            [draft.name, draft.note, draft.website_url, draft.base_url, draft.model, draft.models];
         for (input, value) in self.provider_inputs.iter().zip(values) {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
@@ -33,6 +40,7 @@ impl SettingsPane {
             self.provider_codex_confirm = None;
             self.provider_status = None;
             self.sync_provider_inputs(window, cx);
+            cx.emit(SettingsPaneEvent::Changed);
             cx.notify();
         }
     }
@@ -47,11 +55,13 @@ impl SettingsPane {
             website_url: values[2].clone(),
             base_url: values[3].clone(),
             model: values[4].clone(),
+            models: values.get(5).cloned().unwrap_or_default(),
         };
         crate::ai_providers::apply_metadata_draft(&mut self.provider_store.providers[index], draft);
         match crate::ai_providers::save(&self.provider_store) {
             Ok(()) => {
                 self.provider_status = Some(ProviderStatus::Saved);
+                cx.emit(SettingsPaneEvent::Changed);
                 true
             },
             Err(error) => {
@@ -71,7 +81,10 @@ impl SettingsPane {
         self.provider_store.active_id = id;
         self.provider_codex_confirm = None;
         match crate::ai_providers::save(&self.provider_store) {
-            Ok(()) => self.provider_status = Some(ProviderStatus::Added),
+            Ok(()) => {
+                self.provider_status = Some(ProviderStatus::Added);
+                cx.emit(SettingsPaneEvent::Changed);
+            },
             Err(error) => self.provider_status = Some(ProviderStatus::Error(error.to_string())),
         }
         self.sync_provider_inputs(window, cx);
@@ -94,6 +107,7 @@ impl SettingsPane {
                 self.provider_status = Some(ProviderStatus::Deleted);
                 self.provider_codex_confirm = None;
                 self.sync_provider_inputs(window, cx);
+                cx.emit(SettingsPaneEvent::Changed);
             },
             Err(error) => self.provider_status = Some(ProviderStatus::Error(error.to_string())),
         }
@@ -115,8 +129,9 @@ impl SettingsPane {
             _ => return,
         }
         self.provider_codex_confirm = None;
-        if let Err(error) = crate::ai_providers::save(&self.provider_store) {
-            self.provider_status = Some(ProviderStatus::Error(error.to_string()));
+        match crate::ai_providers::save(&self.provider_store) {
+            Ok(()) => cx.emit(SettingsPaneEvent::Changed),
+            Err(error) => self.provider_status = Some(ProviderStatus::Error(error.to_string())),
         }
         cx.notify();
     }
@@ -285,6 +300,12 @@ impl SettingsPane {
                     div().w(px(330.0)).child(Input::new(&self.provider_inputs[4])),
                     cx,
                 ))
+                .child(self.row(
+                    language.text(crate::i18n::Message::AiProviderExtraModels),
+                    language.text(crate::i18n::Message::AiProviderExtraModelsHint),
+                    div().w(px(330.0)).child(Input::new(&self.provider_inputs[5])),
+                    cx,
+                ))
                 .child(
                     self.row(
                         "API Key",
@@ -395,19 +416,19 @@ impl SettingsPane {
                     .items_start()
                     .gap_4()
                     .child(
-                        v_flex()
+                        div()
                             .w(px(210.0))
                             .flex_shrink_0()
                             .h(px(420.0))
-                            .gap_1()
                             .overflow_y_scrollbar()
-                            .children(provider_rows)
                             .child(
-                                NebulaButton::new("provider-add")
-                                    .label(language.pick("+ 自定义供应商", "+ Custom provider"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_provider(window, cx);
-                                    })),
+                                v_flex().w_full().gap_1().children(provider_rows).child(
+                                    NebulaButton::new("provider-add")
+                                        .label(language.pick("+ 自定义供应商", "+ Custom provider"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_provider(window, cx);
+                                        })),
+                                ),
                             ),
                     )
                     .child(editor),

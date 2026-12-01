@@ -37,6 +37,7 @@ impl NebulaWorkspace {
                 self.apply_runtime_settings(cx);
                 // 键位编辑器可能改了 keybind= 表：注入/撤销随之热更新。
                 self.apply_custom_keybinds(cx);
+                self.refresh_ai_chat_providers(window, cx);
                 if matches!(event, SettingsPaneEvent::BackupRestored) && self.command_manager_open {
                     self.refresh_command_manager(window, cx);
                 }
@@ -45,6 +46,13 @@ impl NebulaWorkspace {
             SettingsPaneEvent::LaunchSsh(host) => {
                 self.add_ssh_terminal(host.clone(), window, cx);
             },
+        }
+    }
+
+    pub(super) fn open_provider_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some((view, _)) = self.settings_surface.as_ref() {
+            view.update(cx, |pane, cx| pane.focus_providers_section(cx));
         }
     }
 

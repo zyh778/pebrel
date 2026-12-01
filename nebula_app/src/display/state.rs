@@ -25,6 +25,29 @@ pub enum NebulaCompletionKind {
     Command,
     Dir,
     File,
+    Ai,
+}
+
+impl NebulaCompletionKind {
+    pub fn legacy_tag(self, language: super::UiLanguage) -> &'static str {
+        match self {
+            Self::History => language.pick("历史", "hist"),
+            Self::Command => language.pick("命令", "cmd"),
+            Self::Dir => language.pick("目录", "dir"),
+            Self::File => language.pick("文件", "file"),
+            Self::Ai => "AI",
+        }
+    }
+
+    pub fn legacy_icon(self) -> char {
+        match self {
+            Self::History => '↶',
+            Self::Command => '›',
+            Self::Dir => '/',
+            Self::File => '·',
+            Self::Ai => '✦',
+        }
+    }
 }
 
 /// One row of the popup completion list.

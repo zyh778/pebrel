@@ -154,13 +154,14 @@ pub(super) fn localized_select_labels(
 
 pub(super) fn provider_input_placeholders(
     language: crate::display::UiLanguage,
-) -> [&'static str; 5] {
+) -> [&'static str; 6] {
     [
         language.pick("供应商名称", "Provider name"),
         language.pick("备注（可包含空格）", "Note (spaces allowed)"),
         language.pick("官方网站", "Official website"),
         language.pick("API 请求地址", "API endpoint"),
         language.pick("默认模型", "Default model"),
+        language.text(crate::i18n::Message::AiProviderExtraModelsPlaceholder),
     ]
 }
 

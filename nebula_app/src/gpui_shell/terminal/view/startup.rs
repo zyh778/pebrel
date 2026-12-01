@@ -233,9 +233,11 @@ impl TerminalView {
             },
         };
 
-        let (ghost_enabled, completion_style) = match cx.try_global::<Settings>() {
-            Some(settings) => (settings.ghost, settings.completion_style),
-            None => (true, Default::default()),
+        let (ghost_enabled, ai_completion_enabled, completion_style) = match cx
+            .try_global::<Settings>()
+        {
+            Some(settings) => (settings.ghost, settings.ai_completion, settings.completion_style),
+            None => (true, true, Default::default()),
         };
 
         let focus_handle = cx.focus_handle();
@@ -377,11 +379,13 @@ impl TerminalView {
             },
             suggest_anchor: None,
             suggestion_task: None,
+            ai_suggestion_task: None,
             completion_session: crate::completion::Session::default(),
             completion_editor: super::editor::Editor::default(),
             editor_query_task: None,
             completion_viewport: super::super::completion_viewport::CompletionViewport::default(),
             ghost_enabled,
+            ai_completion_enabled,
             completion_style,
             awaiting_input: false,
             last_command_failed: false,

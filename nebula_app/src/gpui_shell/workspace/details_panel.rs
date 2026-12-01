@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::display::side_panel::PanelView;
+use crate::gpui_shell::ai_chat_panel::{AiChatPanel, AiChatPanelEvent};
 use crate::gpui_shell::file_editor::{DocumentDetails, DocumentSection, TextFileView};
 use crate::gpui_shell::widgets::toolbar_button;
 use crate::i18n::Message;
@@ -28,6 +29,8 @@ pub(super) struct DetailsPanelState {
     previous_tab: Option<u8>,
     transition: u64,
     monitor: monitor::MonitorPanel,
+    pub(super) ai_chat_open: bool,
+    ai_chat: Option<(Entity<AiChatPanel>, Subscription)>,
 }
 
 impl Default for DetailsPanelState {
@@ -42,6 +45,8 @@ impl Default for DetailsPanelState {
             previous_tab: None,
             transition: 0,
             monitor: monitor::MonitorPanel::default(),
+            ai_chat_open: false,
+            ai_chat: None,
         }
     }
 }
@@ -54,8 +59,67 @@ fn panel_width(preferred: f32, available: f32) -> f32 {
 }
 
 impl NebulaWorkspace {
+    fn ensure_ai_chat_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<AiChatPanel> {
+        if let Some((panel, _)) = &self.details_panel.ai_chat {
+            return panel.clone();
+        }
+        let panel = cx.new(|cx| AiChatPanel::new(window, cx));
+        let sub = cx.subscribe_in(
+            &panel,
+            window,
+            |workspace, _, event: &AiChatPanelEvent, window, cx| match event {
+                AiChatPanelEvent::OpenProviderSettings => {
+                    workspace.open_provider_settings(window, cx);
+                },
+            },
+        );
+        self.details_panel.ai_chat = Some((panel.clone(), sub));
+        panel
+    }
+
+    pub(super) fn refresh_ai_chat_providers(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((panel, _)) = &self.details_panel.ai_chat {
+            panel.update(cx, |chat, cx| chat.refresh_providers(window, cx));
+        }
+    }
+
+    pub(super) fn select_ai_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.ensure_ai_chat_panel(window, cx);
+        panel.update(cx, |chat, cx| chat.refresh_providers(window, cx));
+        self.details_panel.ai_chat_open = true;
+        self.details_panel.monitor.select(None);
+        self.details_panel.section = None;
+        self.file_tree_menu = None;
+        if self.reader_focus_active(cx) {
+            self.clear_reader_focus(cx);
+        }
+        if !self.side_panel.open {
+            self.toggle_side_panel(self.side_panel.view, cx);
+        }
+        panel.update(cx, |chat, cx| chat.focus_composer(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn toggle_ai_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side_panel.open && self.details_panel.ai_chat_open && !self.reader_focus_active(cx)
+        {
+            self.toggle_side_panel(self.side_panel.view, cx);
+        } else {
+            self.select_ai_chat(window, cx);
+        }
+    }
+
     /// 右侧监控入口复用既有面板开关；选中状态和后台任务同步切换。
     fn select_monitor(&mut self, kind: monitor::Kind, cx: &mut Context<Self>) {
+        self.details_panel.ai_chat_open = false;
         self.details_panel.monitor.select(Some(kind));
         self.details_panel.section = None;
         self.file_tree_menu = None;
@@ -71,6 +135,7 @@ impl NebulaWorkspace {
         view: crate::display::side_panel::PanelView,
         cx: &mut Context<Self>,
     ) {
+        self.details_panel.ai_chat_open = false;
         self.details_panel.monitor.select(None);
         if !self.side_panel.open {
             self.toggle_side_panel(view, cx);
@@ -89,7 +154,10 @@ impl NebulaWorkspace {
 
     /// 文件快捷键在文档和监控面板中均可切换到文件入口。
     pub(super) fn toggle_file_tree(&mut self, cx: &mut Context<Self>) {
-        if self.active_document_section(cx).is_some() || self.details_panel.monitor.kind.is_some() {
+        if self.active_document_section(cx).is_some()
+            || self.details_panel.monitor.kind.is_some()
+            || self.details_panel.ai_chat_open
+        {
             self.details_panel.section = None;
             self.select_side_panel_view(crate::display::side_panel::PanelView::Files, cx);
             return;
@@ -100,7 +168,10 @@ impl NebulaWorkspace {
 
     /// 版本控制快捷键遵循相同的右栏选择规则。
     pub(super) fn toggle_git_tree(&mut self, cx: &mut Context<Self>) {
-        if self.active_document_section(cx).is_some() || self.details_panel.monitor.kind.is_some() {
+        if self.active_document_section(cx).is_some()
+            || self.details_panel.monitor.kind.is_some()
+            || self.details_panel.ai_chat_open
+        {
             self.details_panel.section = None;
             self.select_side_panel_view(crate::display::side_panel::PanelView::Git, cx);
             return;
@@ -166,7 +237,7 @@ impl NebulaWorkspace {
     }
 
     pub(super) fn active_document_section(&self, cx: &App) -> Option<DocumentSection> {
-        if self.details_panel.monitor.kind.is_some() {
+        if self.details_panel.monitor.kind.is_some() || self.details_panel.ai_chat_open {
             return None;
         }
         let document = self.active_details_document(cx)?;
@@ -205,6 +276,20 @@ impl NebulaWorkspace {
         }
     }
 
+    pub(super) fn render_ai_chat_button(&self, disabled: bool, cx: &mut Context<Self>) -> Button {
+        let active = self.side_panel.open
+            && self.details_panel.ai_chat_open
+            && !self.reader_focus_active(cx);
+        toolbar_button("toggle-ai-chat", IconName::Bot)
+            .disabled(disabled)
+            .selected(active)
+            .when(active, |button| button.bg(cx.theme().secondary))
+            .tooltip(crate::gpui_shell::config::ui_language(cx).text(Message::AiChatTitle))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_ai_chat(window, cx);
+            }))
+    }
+
     pub(super) fn render_right_sidebar_button(
         &self,
         disabled: bool,
@@ -238,6 +323,7 @@ impl NebulaWorkspace {
         if !self.side_panel.open {
             self.toggle_side_panel(self.side_panel.view, cx);
         }
+        self.details_panel.ai_chat_open = false;
         self.details_panel.monitor.select(None);
         self.details_panel.section = Some(section);
         self.file_tree_menu = None;
@@ -245,7 +331,7 @@ impl NebulaWorkspace {
     }
 
     /// 鼠标和键盘共用同一次标签选择，重复激活当前入口会关闭右栏。
-    fn activate_details_tab(&mut self, index: u8, cx: &mut Context<Self>) {
+    fn activate_details_tab(&mut self, index: u8, window: &mut Window, cx: &mut Context<Self>) {
         if self.side_panel.open && self.details_tab(cx) == index {
             self.toggle_side_panel(self.side_panel.view, cx);
             return;
@@ -255,6 +341,7 @@ impl NebulaWorkspace {
             1 => self.select_document_section(DocumentSection::Outline, cx),
             4 => self.select_monitor(monitor::Kind::Resources, cx),
             5 => self.select_monitor(monitor::Kind::Gpu, cx),
+            6 => self.select_ai_chat(window, cx),
             _ => {
                 self.details_panel.section = None;
                 self.select_side_panel_view(
@@ -266,6 +353,9 @@ impl NebulaWorkspace {
     }
 
     fn details_tab(&self, cx: &App) -> u8 {
+        if self.details_panel.ai_chat_open {
+            return 6;
+        }
         match self.details_panel.monitor.kind {
             Some(monitor::Kind::Resources) => return 4,
             Some(monitor::Kind::Gpu) => return 5,
@@ -318,6 +408,7 @@ impl NebulaWorkspace {
             IconName::ChartPie,
         ));
         tabs.push((5, "side-panel-gpu", language.text(Message::GpuMonitorTitle), IconName::Cpu));
+        tabs.push((6, "side-panel-ai", language.text(Message::AiChatTitle), IconName::Bot));
         let label_limit = (width
             - 16.0
             - (tabs.len() + 1) as f32 * HEADER_CONTROL_SIZE
@@ -384,12 +475,14 @@ impl NebulaWorkspace {
                         )
                         .child(label),
                 )
-                .on_click(cx.listener(move |view, _, _, cx| view.activate_details_tab(index, cx)))
-                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                .on_click(
+                    cx.listener(move |view, _, window, cx| view.activate_details_tab(index, window, cx)),
+                )
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.modifiers == gpui::Modifiers::default()
                         && matches!(event.keystroke.key.as_str(), "enter" | "space")
                     {
-                        view.activate_details_tab(index, cx);
+                        view.activate_details_tab(index, window, cx);
                         cx.stop_propagation();
                     }
                 }))
@@ -461,9 +554,15 @@ impl NebulaWorkspace {
         };
         let section = self.active_document_section(cx);
         let monitoring = self.details_panel.monitor.kind.is_some();
-        let remote =
-            open && !monitoring && section.is_none() && self.route_remote_browser(window, cx);
-        let panel = if monitoring {
+        let ai_chat_active = self.details_panel.ai_chat_open;
+        let remote = open
+            && !ai_chat_active
+            && !monitoring
+            && section.is_none()
+            && self.route_remote_browser(window, cx);
+        let panel = if ai_chat_active {
+            self.ensure_ai_chat_panel(window, cx).into_any_element()
+        } else if monitoring {
             self.render_monitor(window, cx)
         } else if section.is_some() {
             self.details_panel.document.as_ref().unwrap().1.clone().into_any_element()

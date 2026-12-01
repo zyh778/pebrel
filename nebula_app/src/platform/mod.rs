@@ -58,7 +58,7 @@ pub(crate) mod window_capture;
 pub(crate) mod window_chrome;
 #[cfg(feature = "gpui-shell")]
 pub(crate) mod window_material;
-#[cfg(all(unix, feature = "gpui-shell"))]
+#[cfg(feature = "gpui-shell")]
 pub(crate) mod window_visibility;
 pub(crate) mod wsl_guest_shell;
 pub(crate) mod wsl_hooks;

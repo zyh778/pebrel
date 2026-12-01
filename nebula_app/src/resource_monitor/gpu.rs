@@ -59,8 +59,7 @@ impl Drop for QueryChild {
 pub(crate) async fn sample_local() -> Result<Vec<Device>, Error> {
     let mut command = tokio::process::Command::new("nvidia-smi");
     command.args([QUERY, FORMAT]).env("LC_ALL", "C");
-    #[cfg(windows)]
-    command.creation_flags(crate::platform::process::CREATE_NO_WINDOW);
+    crate::platform::process::hidden_tokio_command(&mut command);
     sample_command(command, BUDGET).await
 }
 

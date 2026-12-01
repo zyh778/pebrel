@@ -91,10 +91,39 @@ if [[ -n "$preview_id" && ! "$preview_id" =~ ^[0-9A-Za-z][0-9A-Za-z.-]{0,31}$ ]]
   echo "invalid Preview id: $preview_id" >&2
   exit 2
 fi
-if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
-  echo "Linux Preview packages must be built natively on Linux x86_64" >&2
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "Linux packages must be built natively on Linux" >&2
   exit 1
 fi
+host_arch="$(uname -m)"
+case "$host_arch" in
+  x86_64)
+    elf_machine="Advanced Micro Devices X86-64"
+    deb_architecture="amd64"
+    appimage_arch="x86_64"
+    max_glibc="2.35"
+    if [[ "$channel" == "stable" ]]; then
+      asset_architecture="x64"
+    else
+      asset_architecture="x86_64"
+    fi
+    ;;
+  aarch64)
+    elf_machine="AArch64"
+    deb_architecture="arm64"
+    appimage_arch="aarch64"
+    max_glibc="2.39"
+    if [[ "$channel" == "stable" ]]; then
+      asset_architecture="arm64"
+    else
+      asset_architecture="aarch64"
+    fi
+    ;;
+  *)
+    echo "unsupported Linux host architecture: $host_arch (expected x86_64 or aarch64)" >&2
+    exit 1
+    ;;
+esac
 
 for command in appstreamcli convert desktop-file-validate dpkg dpkg-deb \
   dpkg-shlibdeps gzip ldd readelf sha256sum tar; do
@@ -117,7 +146,7 @@ repo="$(cd "$script_directory/.." && pwd -P)"
 binary="$(cd "$(dirname "$binary")" && pwd -P)/$(basename "$binary")"
 hook_binary="$(dirname "$binary")/pebrel-hook"
 if [[ ! -f "$hook_binary" || ! -x "$hook_binary" ]] || \
-  ! readelf -h "$hook_binary" | grep -Fq "Advanced Micro Devices X86-64"; then
+  ! readelf -h "$hook_binary" | grep -Fq "$elf_machine"; then
   echo "missing or incompatible native hook helper: $hook_binary" >&2
   exit 1
 fi
@@ -133,7 +162,6 @@ if [[ "$channel" == "stable" ]]; then
   package_name="pebrel"
   package_description="Pebrel GPU-accelerated terminal"
   package_note=""
-  asset_architecture="x64"
   release="$version"
 else
   desktop_source="$repo/packaging/linux/io.github.kuddev.pebrel.preview.desktop"
@@ -142,7 +170,6 @@ else
   package_name="pebrel-preview"
   package_description="Pebrel cross-platform Preview"
   package_note=" This package is a Preview build and is not a stable release."
-  asset_architecture="x86_64"
   release="$version-preview.$preview_id"
 fi
 icon_source="$repo/extra/logo/nebula.png"
@@ -170,8 +197,8 @@ if [[ "$version_text" != *"$version"* ]]; then
   echo "binary version does not match package version $version: $version_text" >&2
   exit 1
 fi
-if ! readelf -h "$binary" | grep -Fq "Advanced Micro Devices X86-64"; then
-  echo "Pebrel binary is not an x86_64 ELF executable" >&2
+if ! readelf -h "$binary" | grep -Fq "$elf_machine"; then
+  echo "Pebrel binary is not a native $host_arch ELF executable" >&2
   exit 1
 fi
 ldd_output="$(ldd "$binary")"
@@ -191,8 +218,8 @@ if [[ ${#glibc_versions[@]} -eq 0 ]]; then
   exit 1
 fi
 required_glibc="${glibc_versions[${#glibc_versions[@]} - 1]}"
-if dpkg --compare-versions "$required_glibc" gt "2.35"; then
-  echo "Pebrel requires GLIBC_$required_glibc; Preview baseline is at most GLIBC_2.35" >&2
+if dpkg --compare-versions "$required_glibc" gt "$max_glibc"; then
+  echo "Pebrel requires GLIBC_$required_glibc; $host_arch baseline is at most GLIBC_$max_glibc" >&2
   exit 1
 fi
 
@@ -270,7 +297,7 @@ tool_output="$work/linuxdeploy-output"
 mkdir -p "$tool_output"
 (
   cd "$tool_output"
-  ARCH=x86_64 \
+  ARCH="$appimage_arch" \
   APPIMAGE_EXTRACT_AND_RUN=1 \
   NO_STRIP=1 \
     "$linuxdeploy" \
@@ -344,7 +371,7 @@ Package: $package_name
 Version: $expected_deb_version
 Section: utils
 Priority: optional
-Architecture: amd64
+Architecture: $deb_architecture
 Maintainer: Kuddev <Kuddev@users.noreply.github.com>
 Installed-Size: $installed_size
 Depends: $dependencies
@@ -362,7 +389,7 @@ if [[ "$(dpkg-deb --field "$deb_path" Package)" != "$package_name" ]]; then
   echo "Debian package identity verification failed" >&2
   exit 1
 fi
-if [[ "$(dpkg-deb --field "$deb_path" Architecture)" != "amd64" ]]; then
+if [[ "$(dpkg-deb --field "$deb_path" Architecture)" != "$deb_architecture" ]]; then
   echo "Debian package architecture verification failed" >&2
   exit 1
 fi

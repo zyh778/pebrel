@@ -228,6 +228,13 @@ impl NebulaHistory {
             .map_or_else(Vec::new, |pool| pool.hints(prefix, limit))
     }
 
+    pub fn recent(&self, scope: &HistoryScope, limit: usize) -> Vec<String> {
+        let Some(pool) = self.pools.get(&scope.clone().normalized()) else {
+            return Vec::new();
+        };
+        pool.entries.iter().rev().take(limit).cloned().collect()
+    }
+
     fn load_file(&mut self, category: &HistoryScope) {
         let path = history_path(category.file_name());
         let Ok(data) = std::fs::read_to_string(path) else { return };

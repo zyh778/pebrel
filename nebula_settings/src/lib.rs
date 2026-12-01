@@ -25,6 +25,8 @@ mod background_effects;
 pub use background_effects::{BackgroundEffectRequest, BackgroundEffects};
 mod terminal_effects;
 pub use terminal_effects::{EffectAnimation, TerminalEffects};
+mod completion;
+pub use completion::{CompletionStyleName, DEFAULT_AI_COMPLETION};
 mod cursor_motion;
 mod custom_theme;
 pub use cursor_motion::CursorMotion;
@@ -588,81 +590,6 @@ impl AcceptKeyName {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
-pub enum CompletionStyleName {
-    #[default]
-    Inline,
-    Popup,
-    Hybrid,
-}
-
-impl CompletionStyleName {
-    pub const ALL: [Self; 3] = [Self::Inline, Self::Popup, Self::Hybrid];
-    pub const VALUES: [&'static str; 3] = ["inline", "popup", "hybrid"];
-
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Inline => Self::Popup,
-            Self::Popup => Self::Hybrid,
-            Self::Hybrid => Self::Inline,
-        }
-    }
-
-    /// 混合模式仅在用户请求后显示列表，候选生成仍复用已有两种呈现。
-    pub fn active_style(self, popup_requested: bool) -> Self {
-        match self {
-            Self::Hybrid if popup_requested => Self::Popup,
-            Self::Hybrid => Self::Inline,
-            style => style,
-        }
-    }
-
-    pub fn from_settings(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "inline" | "ghost" => Some(Self::Inline),
-            "popup" | "menu" | "list" => Some(Self::Popup),
-            "hybrid" => Some(Self::Hybrid),
-            _ => None,
-        }
-    }
-
-    pub fn settings_value(self) -> &'static str {
-        match self {
-            Self::Inline => "inline",
-            Self::Popup => "popup",
-            Self::Hybrid => "hybrid",
-        }
-    }
-}
-
-#[cfg(test)]
-mod completion_mode_tests {
-    use super::*;
-
-    #[test]
-    fn modes_round_trip_preserve_other_settings_and_reset_to_inline() {
-        for mode in CompletionStyleName::ALL {
-            let input = "accept=right\nunknown=keep\ncompletion_style=inline\n";
-            let saved = apply_updates(input, &[("completion_style", mode.settings_value().into())]);
-            assert_eq!(
-                RuntimeSettings::from_raw(&RawSettings::from_text(&saved)).completion_style,
-                mode
-            );
-            assert!(saved.contains("unknown=keep"));
-            assert!(saved.contains("accept=right"));
-            assert_eq!(CompletionStyleName::from_settings(mode.settings_value()), Some(mode));
-        }
-        assert_eq!(CompletionStyleName::Hybrid.cycle(), CompletionStyleName::Inline);
-        assert_eq!(CompletionStyleName::from_settings("ghost"), Some(CompletionStyleName::Inline));
-        assert_eq!(CompletionStyleName::from_settings("list"), Some(CompletionStyleName::Popup));
-        assert_eq!(
-            RuntimeSettings::from_raw(&RawSettings::from_text("completion_style=invalid"))
-                .completion_style,
-            CompletionStyleName::Inline
-        );
-    }
-}
-
 /// 标签栏位置。这里只提供产品当前支持的两种布局，避免把设置扩成未实现的
 /// 通用停靠系统。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
@@ -1032,6 +959,8 @@ pub struct RuntimeSettings {
     pub startup_directory: Option<String>,
     /// AI 内联补全（ghost text）。
     pub ghost: bool,
+    /// AI 命令预测补全（使用当前启用的 AI 供应商异步预测）。
+    pub ai_completion: bool,
     pub accept: AcceptKeyName,
     pub completion_style: CompletionStyleName,
     /// 全宽字形（CJK 等）bold run 用 Regular 字形（粗体提亮不加粗）。
@@ -1220,6 +1149,7 @@ impl RuntimeSettings {
             shell: raw.value("shell").or_else(|| raw.value("executor")).map(str::to_owned),
             startup_directory: raw.value("startup_directory").map(str::to_owned),
             ghost: raw.value("ghost").map(|v| v != "0").unwrap_or(true),
+            ai_completion: raw.bool_on("ai_completion").unwrap_or(DEFAULT_AI_COMPLETION),
             accept: raw.value("accept").and_then(AcceptKeyName::from_settings).unwrap_or_default(),
             completion_style: raw
                 .value("completion_style")

@@ -1508,5 +1508,47 @@
     "save_failed": "效果列表保存失败，请检查设置目录的写入权限后重试。",
     "advanced": "高级效果",
     "advanced_active": "高级效果 · 终端效果已启用"
+  },
+  "ai_provider": {
+    "extra_models": "可选模型列表",
+    "extra_models_hint": "用英文逗号分隔多个模型 ID，将与默认模型一起显示在 AI 对话的模型选择器中。",
+    "extra_models_placeholder": "例如：gpt-5.4, o4-mini"
+  },
+  "ai_chat": {
+    "title": "AI 对话",
+    "new_chat": "新建对话",
+    "history": "历史对话",
+    "back_to_chat": "返回对话",
+    "no_history": "暂无历史对话记录",
+    "untitled": "新对话",
+    "delete_chat": "删除对话",
+    "configure_providers": "配置 AI 供应商",
+    "no_provider": "请先在设置中配置 AI 供应商及 API Key 后开始对话。",
+    "open_settings": "打开 AI 供应商设置",
+    "model": "模型",
+    "select_model": "选择模型…",
+    "search_model": "搜索模型…",
+    "thinking": "思考程度",
+    "thinking_off": "关闭",
+    "thinking_low": "低",
+    "thinking_medium": "中",
+    "thinking_high": "高",
+    "reasoning_process": "思考过程",
+    "input_placeholder": "输入问题、命令或报错信息…（Enter 发送，Shift+Enter 换行）",
+    "send": "发送",
+    "stop": "停止生成",
+    "generating": "正在生成…",
+    "stopped": "已停止生成",
+    "copy_reply": "复制回复",
+    "copied": "已复制",
+    "you": "我",
+    "assistant": "AI",
+    "empty_hint": "在上方选择模型和思考程度，发送消息即可开始流式对话。",
+    "messages_count": "{count} 条消息"
+  },
+  "settings_ai_completion": {
+    "title": "AI 指令预测补全",
+    "description": "在终端输入指令时，使用当前启用的 AI 供应商进行智能预测补全。",
+    "details": "在停止输入片刻后后台异步请求，不阻塞本地历史与路径补全；长令牌等疑似密钥会先脱敏再发送。接受建议只填入文本，绝不自动执行命令。对已打开终端立即生效。"
   }
 }

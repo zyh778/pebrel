@@ -26,6 +26,8 @@ pub(crate) mod first_frame;
 mod x11;
 #[cfg(target_os = "linux")]
 pub(crate) use x11::complete_desktop_startup;
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn complete_desktop_startup() {}
 #[cfg(any(unix, test))]
 mod login;
 

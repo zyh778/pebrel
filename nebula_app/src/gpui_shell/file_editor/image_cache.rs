@@ -150,7 +150,7 @@ impl ImageCache for DocumentImageCache {
         let remote_path = match resource {
             Resource::Path(path) if self.remote => {
                 let path = path.to_string_lossy().into_owned();
-                Some(if cfg!(windows) { path.replace('\\', "/") } else { path })
+                Some(if std::path::MAIN_SEPARATOR == '\\' { path.replace('\\', "/") } else { path })
             },
             _ => None,
         };

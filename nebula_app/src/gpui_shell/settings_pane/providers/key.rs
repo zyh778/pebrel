@@ -71,7 +71,10 @@ impl SettingsPane {
                                     }
                                     pane.provider_status = Some(
                                         match crate::ai_providers::save(&pane.provider_store) {
-                                            Ok(()) => ProviderStatus::ApiKeySaved,
+                                            Ok(()) => {
+                                                cx.emit(SettingsPaneEvent::Changed);
+                                                ProviderStatus::ApiKeySaved
+                                            },
                                             Err(error) => ProviderStatus::Error(error.to_string()),
                                         },
                                     );

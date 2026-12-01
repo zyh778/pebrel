@@ -55,6 +55,13 @@ def expected_asset_names(version: str) -> tuple[str, ...]:
     # 已发布的 2.1.1 及更早资产集合保持不变；后续发布必须带上配套离线中转包。
     if version_parts >= (2, 1, 2):
         names += (f"Pebrel-v{version}-relay-manual.tar.gz",)
+    # 2.3.0 起同步构建原生 Linux ARM64 安装包（AppImage / deb / tar.gz），历史版本清单保持不变。
+    if version_parts >= (2, 3, 0):
+        names += (
+            f"Pebrel-v{version}-linux-arm64-preview.AppImage",
+            f"Pebrel-v{version}-linux-arm64-preview.deb",
+            f"Pebrel-v{version}-linux-arm64-preview.tar.gz",
+        )
     # The old-name installer was retired from 1.7.0; retain historical manifests.
     if version_parts < (1, 7, 0):
         names += (f"NebulaTerminal-{version}-windows-x64-setup.exe",)

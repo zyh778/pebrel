@@ -34,6 +34,7 @@ const RESET_KEYS: &[&str] = &[
     "executor",
     "startup_directory",
     "ghost",
+    "ai_completion",
     "accept",
     "completion_style",
     "cjk_bold_regular",
