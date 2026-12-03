@@ -1,6 +1,117 @@
 use super::*;
 use crate::i18n::Message;
 
+fn busy_window_dialog(
+    dialog: Dialog,
+    window: &Window,
+    cx: &App,
+    language: crate::i18n::UiLanguage,
+    body: SharedString,
+    process: &str,
+) -> Dialog {
+    use gpui_component::button::ButtonCustomVariant;
+    use gpui_component::dialog::{CancelDialog, ConfirmDialog};
+
+    let theme = cx.theme();
+    let width = (window.viewport_size().width - px(32.0)).clamp(px(220.0), px(360.0));
+    let muted = theme.muted_foreground;
+    let title = language.text(Message::WorkspaceCloseWindowTitle);
+    let cancel = language.text(Message::CommonCancel);
+    let force = language.text(Message::WorkspaceCloseWindowForce);
+    let process_range = (!process.is_empty())
+        .then(|| body.find(process).map(|start| start..start + process.len()))
+        .flatten();
+    let pill = gpui::HighlightStyle {
+        color: Some(theme.link),
+        background_color: Some(theme.foreground.opacity(0.07)),
+        ..Default::default()
+    };
+    let key = |label: &'static str| {
+        div()
+            .px(px(5.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.foreground.opacity(0.05))
+            .text_color(muted)
+            .font_family(theme.mono_font_family.clone())
+            .text_size(px(10.0))
+            .child(label)
+    };
+    let button = |id: &'static str, label: &'static str, shortcut, danger: bool| {
+        let fill = if danger { theme.danger.opacity(0.16) } else { theme.secondary };
+        let edge = if danger { theme.danger.opacity(0.42) } else { theme.border };
+        let ink = if danger && theme.is_dark() {
+            theme.danger.blend(theme.foreground.opacity(0.30))
+        } else {
+            theme.foreground
+        };
+        let hover =
+            if danger { theme.danger.opacity(0.23) } else { theme.foreground.opacity(0.10) };
+        Button::new(id)
+            .debug_selector(move || id.into())
+            .aria_label(label)
+            .custom(ButtonCustomVariant::new(cx).color(fill).foreground(ink).hover(hover).active(
+                if danger { theme.danger.opacity(0.32) } else { theme.foreground.opacity(0.14) },
+            ))
+            .border_1()
+            .h(px(30.0))
+            .px(px(12.0))
+            .rounded(px(6.0))
+            .border_color(edge)
+            .cursor_pointer()
+            .child(
+                h_flex()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .font_medium()
+                    .child(label)
+                    .child(key(shortcut)),
+            )
+    };
+    dialog
+        .width(width)
+        .margin_top(((window.viewport_size().height - px(148.0)) * 0.5).max(px(16.0)))
+        .px(px(20.0))
+        .py(px(18.0))
+        .rounded(px(10.0))
+        .bg(theme.popover)
+        .close_button(false)
+        .overlay_closable(true)
+        .title(
+            div()
+                .debug_selector(|| "busy-window-title".into())
+                .text_size(px(14.0))
+                .font_semibold()
+                .child(title),
+        )
+        .content(move |content, _, _| {
+            content.child(
+                div().text_size(px(12.5)).line_height(relative(1.5)).text_color(muted).child(
+                    gpui::StyledText::new(body.clone())
+                        .with_highlights(process_range.clone().map(|range| (range, pill))),
+                ),
+            )
+        })
+        .footer(
+            DialogFooter::new()
+                .w_full()
+                .pt(px(10.0))
+                .child(button("busy-window-cancel", cancel, "Esc", false).on_click(
+                    |_, window, cx| {
+                        window.dispatch_action(Box::new(CancelDialog), cx);
+                    },
+                ))
+                .child(button("busy-window-force", force, "↵", true).on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(ConfirmDialog), cx);
+                })),
+        )
+        .button_props(
+            DialogButtonProps::default().ok_text(force).cancel_text(cancel).show_cancel(true),
+        )
+}
+
 impl NebulaWorkspace {
     pub(super) fn request_close_pane(
         &mut self,
@@ -34,8 +145,8 @@ impl NebulaWorkspace {
             .on_ok(move |_, window, cx| {
                 let _ = workspace.update(cx, |workspace, cx| {
                     // 固定/取消固定可能移动标签；pane 身份在确认期间保持稳定。
-                    if let Some(tab_ix) = workspace.tab_of_pane(pane_id) {
-                        workspace.close_pane(tab_ix, pane_id, window, cx);
+                    if let Some(current) = workspace.tab_of_pane(pane_id) {
+                        workspace.close_pane(current, pane_id, window, cx);
                     }
                 });
                 true
@@ -56,11 +167,11 @@ impl NebulaWorkspace {
             self.close_tab(tab_ix, window, cx);
             return;
         };
+        let tab_id = self.tab_meta[tab_ix].runtime_id.clone();
         let language = crate::gpui_shell::config::ui_language(cx);
         let body: SharedString =
             language.format(Message::WorkspaceCloseRunningProcess, &[("process", &process)]).into();
         let workspace = cx.entity().downgrade();
-        let tab_id = self.tab_meta[tab_ix].runtime_id.clone();
         window.open_dialog(cx, move |dialog, window, _cx| {
             let workspace = workspace.clone();
             let tab_id = tab_id.clone();
@@ -76,10 +187,8 @@ impl NebulaWorkspace {
             .on_ok(move |_, window, cx| {
                 let _ = workspace.update(cx, |workspace, cx| {
                     // 确认框保留原标签身份，不能关闭排序后占据旧下标的其它标签。
-                    if let Some(ix) =
-                        workspace.tab_meta.iter().position(|meta| meta.runtime_id == tab_id)
-                    {
-                        workspace.close_tab(ix, window, cx);
+                    if let Ok(current) = workspace.runtime_tab_index(&tab_id.0) {
+                        workspace.close_tab(current, window, cx);
                     }
                 });
                 true
@@ -135,38 +244,30 @@ impl NebulaWorkspace {
             .into();
         let confirm_workspace = cx.entity().downgrade();
         let close_workspace = confirm_workspace.clone();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let confirm_workspace = confirm_workspace.clone();
             let close_workspace = close_workspace.clone();
-            confirm_dialog(
-                dialog,
-                window,
-                language.text(Message::WorkspaceCloseWindowTitle),
-                body.clone(),
-                language.text(Message::CommonClose),
-                language.text(Message::CommonCancel),
-                ButtonVariant::Danger,
-            )
-            .on_ok(move |_, window, cx| {
-                let _ = confirm_workspace.update(cx, |workspace, cx| {
-                    if persist_session {
-                        workspace.finish_close_window(window, cx);
-                    }
-                    workspace.window_close_confirm_open = false;
-                    // `remove_window` 是确认后的最终动作，不会重新触发
-                    // should-close，从而避免再次弹出同一确认框。
-                    if !persist_session {
-                        window.remove_window();
-                    }
-                });
-                true
-            })
-            .on_close(move |_, _, cx| {
-                let _ = close_workspace.update(cx, |workspace, cx| {
-                    workspace.window_close_confirm_open = false;
-                    cx.notify();
-                });
-            })
+            busy_window_dialog(dialog, window, cx, language, body.clone(), &process)
+                .on_ok(move |_, window, cx| {
+                    let _ = confirm_workspace.update(cx, |workspace, cx| {
+                        if persist_session {
+                            workspace.finish_close_window(window, cx);
+                        }
+                        workspace.window_close_confirm_open = false;
+                        // `remove_window` 是确认后的最终动作，不会重新触发
+                        // should-close，从而避免再次弹出同一确认框。
+                        if !persist_session {
+                            window.remove_window();
+                        }
+                    });
+                    true
+                })
+                .on_close(move |_, _, cx| {
+                    let _ = close_workspace.update(cx, |workspace, cx| {
+                        workspace.window_close_confirm_open = false;
+                        cx.notify();
+                    });
+                })
         });
         false
     }
@@ -214,7 +315,7 @@ impl NebulaWorkspace {
                         cx.notify();
                         return;
                     }
-                    if workspace.save_clean_window_session(cx).is_err() {
+                    if workspace.save_clean_window_session(window, cx).is_err() {
                         workspace.window_close_pending = false;
                         let language = crate::gpui_shell::config::ui_language(cx);
                         crate::gpui_shell::toast::banner(

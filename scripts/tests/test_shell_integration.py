@@ -150,6 +150,18 @@ class ShellIntegrationTests(unittest.TestCase):
     def test_zsh_command_status_and_utf8_cwd(self) -> None:
         self.check_protocol("zsh")
 
+    def test_zsh_alt_arrows_move_between_words(self) -> None:
+        session = self.start("zsh", "bindkey -e\n")
+        os.write(session.master, b"print -r -- alpha beta gamma\x1b[1;3D\x1b[1;3DX\x1b[1;3CY\n")
+        output = session.wait(b"\x1b]133;A\x07")
+        self.assertIn(b"\x1b]133;C\x07alpha Xbeta Ygamma\r\n", output)
+
+    def test_zsh_alt_arrow_keeps_user_binding(self) -> None:
+        session = self.start("zsh", "bindkey -e\nbindkey '\\e[1;3D' backward-char\n")
+        os.write(session.master, b"print -r -- alpha beta\x1b[1;3DX\n")
+        output = session.wait(b"\x1b]133;A\x07")
+        self.assertIn(b"\x1b]133;C\x07alpha betXa\r\n", output)
+
     def test_zsh_loads_user_rcs_without_host_global_rcs(self) -> None:
         session = self.start("zsh")
         session.command('print -r -- "RCS=$options[rcs] GLOBAL_RCS=$options[globalrcs]"',
@@ -204,6 +216,16 @@ class ShellIntegrationTests(unittest.TestCase):
         session = self.start("bash", "PROMPT_COMMAND=\"printf 'USER_PROMPT\\\\n'\"\n")
         session.command("(exit 7)", b"\x1b]133;D;7\x07")
         self.assertIn(b"USER_PROMPT", session.output)
+
+    def test_bash_clears_mouse_reporting_after_a_killed_foreground_command(self) -> None:
+        session = self.start("bash", "PROMPT_COMMAND='printf \"STATUS=%s_END\" \"$?\"'\n")
+        output = session.command(r"""sh -c 'printf "\033[?1000h\033[?1006h"; kill -KILL $$'""",
+                                 b"\x1b]133;D;137\x07")
+        reset = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
+        self.assertIn(b"\x1b[?1000h\x1b[?1006h", output)
+        self.assertIn(reset, output)
+        self.assertLess(output.index(reset), output.index(b"STATUS=137_END"))
+        self.assertNotIn(reset, session.command("false", b"\x1b]133;D;1\x07"))
 
     def test_bash_does_not_replace_user_debug_trap(self) -> None:
         session = self.start("bash", "trap 'printf USER_DEBUG' DEBUG\n")

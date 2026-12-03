@@ -48,6 +48,7 @@ use nebula_split::{DIVIDER_GAP, HIT_SLOP, RemoveOutcome, SplitDirection, SplitNa
 mod agents;
 mod closing;
 mod command_manager;
+mod hibernation;
 mod keyboard_bindings;
 mod render;
 #[cfg(test)]
@@ -56,6 +57,7 @@ use keyboard_bindings::{
 };
 mod details_panel;
 mod documents;
+mod export;
 mod file_tree;
 mod key_actions;
 mod launcher_menu;
@@ -67,6 +69,7 @@ mod quick_jump;
 mod quick_terminal;
 mod recipes;
 mod remote_files;
+mod remote_tab;
 mod rename;
 #[cfg(test)]
 use rename::apply_cancel_rename;
@@ -84,14 +87,21 @@ mod terminal_activity;
 use shell_picker::shell_palette_rows;
 mod settings_navigation;
 mod sidebar;
+mod sidebar_groups;
 mod ssh_dialog;
+mod ssh_reconnect;
 mod tab_drag;
 mod tab_duplication;
 mod tab_menu;
+mod tab_menu_surface;
 mod tab_order;
 mod tab_presentation;
 use tab_presentation::TabMeta;
 use tab_presentation::TabPresentation;
+mod split_drag;
+use split_drag::SplitDrag;
+#[cfg(test)]
+use split_drag::split_drag_visual_geometry;
 mod tab_scroll;
 mod top_tabs;
 mod update_dialog;
@@ -181,6 +191,7 @@ fn title_bar_panel_controls() -> gpui::Div {
 /// 注册工作区快捷键；在 `gpui_component::init` 之后调用一次。
 pub fn init(cx: &mut App) {
     keyboard_bindings::init(cx);
+    tab_menu_surface::bind_keys(cx);
 }
 
 /// 一个终端 pane：视图实体 + 宿主订阅。id 即 `TerminalView::pane_id`
@@ -195,6 +206,7 @@ struct TerminalPane {
 }
 
 enum WorkspaceTab {
+    Sleeping(Box<hibernation::SleepingTab>),
     Terminal {
         /// pane 实体属主（无序存储，按 id 查找）。见模块头的生命周期合同。
         panes: Vec<TerminalPane>,
@@ -243,7 +255,7 @@ impl WorkspaceTab {
     }
 
     fn is_terminal(&self) -> bool {
-        matches!(self, Self::Terminal { .. })
+        matches!(self, Self::Terminal { .. } | Self::Sleeping(_))
     }
 
     /// 聚焦 pane 的视图（Terminal tab）；其余 tab 类型返回 None。
@@ -257,25 +269,11 @@ impl WorkspaceTab {
     }
 }
 
-/// 进行中的分隔条拖拽：目标 Split 节点以树路径寻址（`nebula_split::Divider`
-/// 同语义）。指针→比例的换算依赖 [`NebulaWorkspace::split_bounds`] 记录的
-/// 该节点上一帧视口矩形。
-struct SplitDrag {
-    tab: usize,
-    path: Vec<bool>,
-    direction: SplitDirection,
-    /// Lightweight visual preview. The pane flex tree keeps using its committed
-    /// ratio until mouse-up, so dragging never reflows terminal grids.
-    preview_ratio: f32,
-    close_target: Option<bool>,
-    last_notified: std::time::Instant,
-}
-
 /// Split 视口 / pane 矩形的帧记录（canvas prepaint 回写，`Rc<RefCell>`
 /// 避免 paint 阶段反向 update 实体）。键：(tab 下标, 节点路径)。
 type SplitBoundsStore = Rc<RefCell<HashMap<(usize, Vec<bool>), Bounds<Pixels>>>>;
 /// 键：pane id（方向导航要拿所有叶子的屏幕矩形算最近邻）。
-type PaneBoundsStore = Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>;
+type PaneBoundsStore = Rc<RefCell<pane_header::PaneBounds>>;
 
 /// GPUI `Bounds` → `nebula_split::Rect`（同为窗口逻辑像素坐标系）。
 fn to_split_rect(bounds: &Bounds<Pixels>) -> nebula_split::Rect {
@@ -285,57 +283,6 @@ fn to_split_rect(bounds: &Bounds<Pixels>) -> nebula_split::Rect {
         f32::from(bounds.size.width),
         f32::from(bounds.size.height),
     )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SplitDragVisual {
-    divider: nebula_split::Rect,
-    close_area: Option<nebula_split::Rect>,
-}
-
-/// Compute the cheap split-drag overlay without changing either pane's layout.
-/// `close_target` uses [`nebula_split::drag_close_target`] semantics: `false`
-/// is the first (left/top) child, `true` the second (right/bottom) child.
-fn split_drag_visual_geometry(
-    direction: SplitDirection,
-    viewport: nebula_split::Rect,
-    preview_ratio: f32,
-    close_target: Option<bool>,
-) -> SplitDragVisual {
-    let usable = match direction {
-        SplitDirection::LeftRight => (viewport.w - DIVIDER_GAP).max(0.0),
-        SplitDirection::TopBottom => (viewport.h - DIVIDER_GAP).max(0.0),
-    };
-    let split = usable * preview_ratio.clamp(0.0, 1.0);
-    let divider = match direction {
-        SplitDirection::LeftRight => {
-            nebula_split::Rect::new(viewport.x + split, viewport.y, DIVIDER_GAP, viewport.h)
-        },
-        SplitDirection::TopBottom => {
-            nebula_split::Rect::new(viewport.x, viewport.y + split, viewport.w, DIVIDER_GAP)
-        },
-    };
-    let close_area = close_target.map(|second| match (direction, second) {
-        (SplitDirection::LeftRight, false) => {
-            nebula_split::Rect::new(viewport.x, viewport.y, split, viewport.h)
-        },
-        (SplitDirection::LeftRight, true) => nebula_split::Rect::new(
-            divider.x + divider.w,
-            viewport.y,
-            (viewport.w - split - divider.w).max(0.0),
-            viewport.h,
-        ),
-        (SplitDirection::TopBottom, false) => {
-            nebula_split::Rect::new(viewport.x, viewport.y, viewport.w, split)
-        },
-        (SplitDirection::TopBottom, true) => nebula_split::Rect::new(
-            viewport.x,
-            divider.y + divider.h,
-            viewport.w,
-            (viewport.h - split - divider.h).max(0.0),
-        ),
-    });
-    SplitDragVisual { divider, close_area }
 }
 
 /// 侧栏分界线在终端卡 canvas 里绘制，但视觉上属于整个窗口 chrome。
@@ -376,21 +323,9 @@ fn dock_tree(target: SplitTree<u64>, source: SplitTree<u64>, nav: SplitNav) -> S
 /// "删除按钮偏移了"）。
 const TAB_CLOSE_SIZE: f32 = 20.0;
 
-/// TABS 标题行右侧 `+` / `⋯`：命中区对照旧壳 `chrome.rs` 的 `plus_sz = 20`，
-/// 中间 `s(2)`。旧壳三点只占 15 宽，是因为它画的是瘦 chevron；竖三点要
-/// 方格才不被裁。Lucide viewBox 有内边距，图标铺满 20px 命中区，笔画才
-/// 接近旧壳 `push_add` 的 6px 臂 / `push_more` 的 2.8px 点；`Button::xsmall()`
-/// 里图标只有 12px，看起来会小一圈。
-const SIDEBAR_PLUS_SIZE: f32 = 20.0;
-const SIDEBAR_MENU_W: f32 = 20.0;
-const SIDEBAR_HEADER_ICON: f32 = 18.0;
-
-/// 侧栏文字的字号档位，**乘在终端字号上**（旧壳 chrome 同源）：标签行走
-/// BODY(1.0)——旧壳 `draw_ui_text_tracked(.., 1.0, ..)`，分组标题与右侧
-/// shell 短标各压一档。硬编码 `text_sm`(14px) 时侧栏比旧壳整体小一号，
-/// 且用户调大字号也不跟——那是用户报的"按钮比旧版小太多"。
-const SIDEBAR_TITLE_SCALE: f32 = 0.82;
-const SIDEBAR_TAG_SCALE: f32 = 0.80;
+/// Match the compact Tabs header in the prototype, with a larger hit area than the glyph.
+const SIDEBAR_HEADER_ACTION: f32 = 28.0;
+const SIDEBAR_HEADER_ICON: f32 = 15.0;
 
 /// 侧栏 tab 标签的水平预算（逻辑 px）：外层 `p_2`、行内 `px_2`、行内
 /// `gap_2` 与右侧状态槽都从侧栏宽里扣掉，剩下的除以实测 cell 宽就是可用
@@ -411,13 +346,16 @@ const PALETTE_METADATA_MAX_WIDTH: f32 = 260.0;
 /// 与 Shell 选择器的 launcher row 共用同一命中高度；不能只放大文字或底色，
 /// 否则 hover、点击和键盘选中会再次出现三套几何。
 const PALETTE_ROW_HEIGHT: f32 = 42.0;
-const PALETTE_GROUP_HEADER_HEIGHT: f32 = 26.0;
-const PALETTE_FILTER_BAR_HEIGHT: f32 = 26.0;
+const PALETTE_GROUP_HEADER_HEIGHT: f32 = 40.0;
+const PALETTE_FILTER_BAR_HEIGHT: f32 = 44.0;
 const PALETTE_ROW_GAP: f32 = 4.0;
 const PALETTE_SCROLLBAR_CONTENT_GUTTER: f32 = 16.0;
 
 #[derive(Clone)]
 enum WorkspacePaletteAction {
+    TerminalReading {
+        commands: bool,
+    },
     Shared(crate::display::command_palette::PaletteAction),
     /// 聚焦已经存在的工作区标签，不创建副本。
     FocusTab(usize),
@@ -541,13 +479,14 @@ struct WorkspacePaletteRow {
     hint_style: WorkspacePaletteHintStyle,
     search: String,
     action: WorkspacePaletteAction,
-    /// 行首的彩色品牌图标（只有 shell/配置档行有）。旧壳的 shell 菜单同样
-    /// 是「图标 + 名字 + 灰色命令行」三段式，光靠文字分不清 pwsh 与 5.1。
-    icon: Option<std::sync::Arc<gpui::RenderImage>>,
-    /// SSH 主机行用 Nerd Font 码位（旧壳 `os_icons`），不是品牌 PNG。
-    icon_glyph: Option<char>,
-    /// 通用名词行使用组件库的线性图标；与品牌图片、系统 Nerd Font 图标互斥。
-    icon_path: Option<SharedString>,
+    icon: Option<PaletteIcon>,
+}
+
+#[derive(Clone)]
+enum PaletteIcon {
+    Shell(crate::gpui_shell::widgets::ShellIcon),
+    Host(&'static crate::display::ui::os_icons::OsIcon),
+    Symbol(SharedString),
 }
 
 pub(super) fn open_in_file_manager(path: &Path) {
@@ -609,6 +548,7 @@ pub struct NebulaWorkspace {
     tabs: Vec<WorkspaceTab>,
     /// 与 `tabs` 同下标的用户元数据，见 [`TabMeta`]。
     tab_meta: Vec<TabMeta>,
+    tab_sleep: hibernation::TabSleepState,
     /// 正在行内重命名的标签，见 [`TabRename`]。
     tab_rename: Option<TabRename>,
     pane_rename: Option<PaneRename>,
@@ -625,8 +565,7 @@ pub struct NebulaWorkspace {
     settings_restore_sidebar_collapsed: Option<bool>,
     settings_restore_side_panel_open: bool,
     sidebar_collapsed: bool,
-    /// 侧栏模块统一拥有各分区的折叠与监控状态，工作区只负责组合。
-    sidebar_sections: sidebar::SidebarSections,
+    sidebar_tab_layout: sidebar_groups::SidebarTabLayout,
     /// 标签栏布局：默认沿用左侧栏；Top 将同一组 tab 放进标题栏。
     tabs_position: nebula_settings::TabsPositionName,
     density: nebula_settings::DensityName,
@@ -635,12 +574,6 @@ pub struct NebulaWorkspace {
     /// 首次手动切换后才启用折叠动画：启动帧保持静止落位（旧壳同感，
     /// spring 构造时直接初始化在端点上）。
     sidebar_fold_armed: bool,
-    /// 同理，tab 列表的折叠动画也只在首次手动切换后启用。
-    tabs_fold_armed: bool,
-    /// 折叠/展开动画期间冻结视口高度：旧壳 `tabs_avail` 来自面板剩余高度，
-    /// 绝不把卷帘裁剪量回去再算窗口，否则溢出列表会被锁成一行滚动区。
-    tabs_fold_frozen: bool,
-    tabs_fold_seq: u64,
     /// 旧壳 `nebula_tabs_scroll`：TABS 溢出时的整行窗口起点。
     tabs_scroll: usize,
     /// 列表视口（逻辑 px），由 canvas 回写；0 表示尚未量到。
@@ -675,7 +608,7 @@ pub struct NebulaWorkspace {
     /// pane 矩形的帧记录（ctrl+alt+方向 的最近邻导航用）。
     pane_bounds: PaneBoundsStore,
     /// 标题栏背景使用本帧实际终端列边界，与两侧面板和卡缝连续衔接。
-    titlebar_background: window_titlebar::TitleBarBackground,
+    window_backdrop: window_titlebar::WindowBackdrop,
     theme_transition: crate::gpui_shell::theme::ThemeTransition,
     /// GPUI presentation over the shared old-shell command catalog.
     command_palette_open: bool,
@@ -687,6 +620,7 @@ pub struct NebulaWorkspace {
     command_manager_group: Option<String>,
     command_group_menu: Option<command_manager::GroupMenu>,
     command_manager_input: Entity<InputState>,
+    command_manager_language: crate::i18n::UiLanguage,
     command_manager_selection: command_manager::CommandSelection,
     command_manager_scroll: gpui::UniformListScrollHandle,
     saved_commands: crate::saved_commands::SavedCommands,
@@ -751,11 +685,11 @@ pub struct NebulaWorkspace {
     sidebar_logo_load: logos::LogoLoad,
     /// 跟随系统深浅：OS 外观切换的监听（旧壳 ThemeChanged 的对应物）。
     _appearance_sub: Subscription,
-    /// spinner 在窗口失焦时冻结为静态状态；重新聚焦后由一次 render 恢复按需帧循环。
+    /// 可见失焦窗口继续转圈；活跃状态只用于跳过不必要的最小化查询。
     spinner_window_active: bool,
     _spinner_activation_sub: Subscription,
-    /// 侧栏「运行中」spinner 的相位（0..1，旧壳 `SPINNER_PERIOD` 800ms 一
-    /// 圈）与上次帧时刻。侧栏和顶栏共用 GPUI 屏幕帧时钟。
+    /// 侧栏「运行中」spinner 的相位（0..1，每秒一圈）与上次帧时刻。
+    /// 侧栏和顶栏共用 GPUI 屏幕帧时钟。
     spinner_phase: f32,
     spinner_last: std::time::Instant,
     /// render 与 next-frame 回调之间的单槽门闩：防止其他 UI 更新重复挂帧。
@@ -799,12 +733,10 @@ impl NebulaWorkspace {
         let runtime = nebula_settings::RuntimeSettings::load();
         let sidebar_width = runtime.sidebar_width;
         windowing::observe_window_bounds(runtime_window_id, window, cx);
-        let initial_grid = windowing::prepare_initial_grid(
-            window,
-            cx,
-            sidebar_width,
-            window_role == windowing::WindowRole::Regular,
-        );
+        let fit_default_grid = window_role == windowing::WindowRole::Regular
+            && !windowing::startup_geometry::restored_size(runtime_window_id, cx);
+        let initial_grid =
+            windowing::prepare_initial_grid(window, cx, sidebar_width, fit_default_grid);
         let this = cx.entity().downgrade();
         let appearance_sub = window.observe_window_appearance(move |_, cx| {
             if let Some(workspace) = this.upgrade() {
@@ -814,13 +746,18 @@ impl NebulaWorkspace {
         let spinner_window_active = window.is_window_active();
         let spinner_activation_sub =
             cx.observe_window_activation(window, Self::native_window_activation);
-        let command_palette_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索命令…"));
-        let command_manager_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索已保存命令…"));
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let command_palette_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language.text(crate::i18n::Message::WorkspaceSearchCommands))
+        });
+        let command_manager_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(language.text(crate::i18n::Message::CommandsSearch))
+        });
         let file_tree_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
-                workspace_ui_language().pick("搜索文件和文件夹…", "Search files and folders..."),
+                workspace_ui_language().text(crate::i18n::Message::FilesFilterPlaceholder),
             )
         });
         let git_commit_input = vcs_panel::CommitInput::new(window, cx);
@@ -852,6 +789,7 @@ impl NebulaWorkspace {
         let mut this = Self {
             tabs: Vec::new(),
             tab_meta: Vec::new(),
+            tab_sleep: hibernation::TabSleepState::default(),
             tab_rename: None,
             pane_rename: None,
             // 首窗仍从 1 起，保持既有 runtime/测试身份；后续窗口用高 32 位
@@ -867,14 +805,11 @@ impl NebulaWorkspace {
             settings_restore_sidebar_collapsed: None,
             settings_restore_side_panel_open: false,
             sidebar_collapsed: false,
-            sidebar_sections: sidebar::SidebarSections::default(),
+            sidebar_tab_layout: sidebar_groups::SidebarTabLayout::default(),
             tabs_position: runtime.tabs_position,
             density: runtime.density,
             sidebar_width,
             sidebar_fold_armed: false,
-            tabs_fold_armed: false,
-            tabs_fold_frozen: false,
-            tabs_fold_seq: 0,
             tabs_scroll: 0,
             tabs_viewport_h: 0.0,
             tabs_list_width: 0.0,
@@ -892,8 +827,8 @@ impl NebulaWorkspace {
             _sidebar_resize_keys: Self::subscribe_sidebar_resize_cancel(window, cx),
             reader_focus: None,
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
-            pane_bounds: Rc::new(RefCell::new(HashMap::new())),
-            titlebar_background: window_titlebar::TitleBarBackground::default(),
+            pane_bounds: PaneBoundsStore::default(),
+            window_backdrop: window_titlebar::WindowBackdrop::new(cx),
             theme_transition: crate::gpui_shell::theme::ThemeTransition::default(),
             command_palette_open: false,
             command_palette_input,
@@ -902,6 +837,7 @@ impl NebulaWorkspace {
             command_manager_group: None,
             command_group_menu: None,
             command_manager_input,
+            command_manager_language: language,
             command_manager_selection: Default::default(),
             command_manager_scroll: gpui::UniformListScrollHandle::new(),
             saved_commands: crate::saved_commands::SavedCommands::load().unwrap_or_default(),
@@ -937,7 +873,7 @@ impl NebulaWorkspace {
             spinner_window_active,
             _spinner_activation_sub: spinner_activation_sub,
             spinner_phase: 0.0,
-            spinner_last: std::time::Instant::now(),
+            spinner_last: cx.background_executor().now(),
             spinner_frame_pending: std::cell::Cell::new(false),
             spinner_visible: std::cell::Cell::new(false),
             window_close_confirm_open: false,
@@ -978,10 +914,10 @@ impl NebulaWorkspace {
                 }
             },
             windowing::WorkspaceStartup::NewTerminal { cwd } => {
-                this.add_terminal_at(cwd, None, window, cx);
+                this.add_terminal_at(cwd.or_else(Self::cold_start_cwd), None, window, cx);
             },
-            windowing::WorkspaceStartup::LaunchTerminal { cwd, launch } => {
-                this.add_terminal_with(launch, cwd, None, window, cx);
+            windowing::WorkspaceStartup::LaunchTerminal { cwd, launch, hold } => {
+                this.add_terminal_with_hold(launch, cwd, hold, window, cx);
             },
             windowing::WorkspaceStartup::Empty => {},
         }
@@ -1035,18 +971,21 @@ impl NebulaWorkspace {
                     name: name.clone(),
                     command: command.clone(),
                     args: args.clone(),
-                    cwd: profile_cwd.as_deref().and_then(crate::session::valid_dir),
+                    cwd: shell_launch::profile_directory(command, profile_cwd.as_deref()),
                     shell_id: shell_id.clone(),
                     terminal_profile_id: None,
                 };
                 TerminalLaunch::Local {
                     cwd: profile.cwd.clone().or(cwd),
-                    shell: Some(profile.shell()),
+                    shell: Some(shell_launch::profile_shell(&profile)),
                     shell_name: profile.shell_id.clone().or_else(|| Some(profile.name.clone())),
                 }
             },
             LaunchSession::Ssh { host } => {
-                TerminalLaunch::Ssh { destination: host.clone(), cwd: None }
+                TerminalLaunch::Ssh { destination: host.clone(), cwd: None, resume_target: None }
+            },
+            LaunchSession::Serial { destination } => {
+                TerminalLaunch::Serial { destination: destination.clone() }
             },
         }
     }
@@ -1058,6 +997,7 @@ impl NebulaWorkspace {
                 Some(crate::shell_detect::shell_short_tag(name).into())
             },
             crate::session::LaunchSession::Ssh { .. } => Some("ssh".into()),
+            crate::session::LaunchSession::Serial { .. } => Some("serial".into()),
             crate::session::LaunchSession::Profile { name, shell_id, .. } => Some(
                 crate::shell_detect::shell_short_tag(shell_id.as_deref().unwrap_or(name)).into(),
             ),
@@ -1081,7 +1021,7 @@ impl NebulaWorkspace {
         self.sidebar_width = runtime.sidebar_width;
         self.tabs_position = runtime.tabs_position;
         self.density = runtime.density;
-        self.reveal_active_tab();
+        self.reveal_active_tab(cx);
         self.sync_settings_layout(tab_reveal_instant(cx));
         self.sidebar_resizing = None;
         self.reveal_if_tray_disabled(cx);
@@ -1100,9 +1040,9 @@ impl NebulaWorkspace {
         self.add_terminal_with(launch, cwd, None, window, cx);
     }
 
-    /// 设置页「启动目录」：非空且确实存在的目录才生效（旧壳同判定）。
+    /// 设置页「启动目录」：宿主验证本机路径，WSL 验证来宾路径。
     fn startup_directory() -> Option<std::path::PathBuf> {
-        nebula_settings::RuntimeSettings::load().startup_directory_path()
+        shell_launch::configured_directory()
     }
 
     /// 创建一个 pane 实体（分配 id、spawn 会话、挂宿主订阅）；调用方决定
@@ -1155,7 +1095,7 @@ impl NebulaWorkspace {
         // 默认 shell 只在“创建新 Tab”的这一刻取样，并把实际 program/args
         // 一起冻结进 Tab launch。设置页随后改默认值只影响下一次创建；冷
         // 恢复也按本 Tab 的 launch 重建，不会把混合工作区抹成同一种 shell。
-        let launch_session = shell_launch::configured_local_launch(cx);
+        let launch_session = shell_launch::configured_at(cx, cwd.as_deref());
         self.add_terminal_with(launch_session, cwd, command, window, cx)
     }
 
@@ -1192,7 +1132,7 @@ impl NebulaWorkspace {
             TabMeta { shell_tag, launch: Some(launch_session), ..TabMeta::default() },
         );
         self.active = at;
-        self.reveal_active_tab();
+        self.reveal_active_tab(cx);
         self.focus_active(window, cx);
         self.sync_side_panel_to_active(true, cx);
         cx.notify();
@@ -1230,102 +1170,24 @@ impl NebulaWorkspace {
                 }
             }
         }
-        let grid = self.inherited_grid(cx);
-        let launch = crate::gpui_shell::terminal::view::TerminalLaunch::Ssh {
-            destination: destination.clone(),
-            cwd: remote_cwd,
-        };
-        let pane = self.new_pane(grid, launch, None, window, cx);
-        let focused = pane.id;
-        let tab = WorkspaceTab::Terminal {
-            tree: SplitTree::leaf(pane.id),
-            panes: vec![pane],
-            focused,
-            zoomed: false,
-            broadcast: false,
-        };
-        let position = nebula_settings::RuntimeSettings::load().new_tab_position;
-        let at = new_tab_insert_index(position, self.active, self.tabs.len());
-        let at = self.insert_tab_at(
-            at,
-            tab,
-            TabMeta {
-                shell_tag: Some("ssh".into()),
-                launch: Some(crate::session::LaunchSession::Ssh { host: destination }),
-                ..TabMeta::default()
-            },
-        );
-        self.active = at;
-        self.reveal_active_tab();
-        self.focus_active(window, cx);
-        self.sync_side_panel_to_active(true, cx);
-        cx.notify();
-    }
-
-    /// 在同一 tab、同一分屏位置替换失败的 SSH pane。先把新实体及订阅完整
-    /// 建好，再原子替换树叶和 pane 所有权；旧实体的异步泵只会更新旧 Entity，
-    /// 因而无法把迟到的 Failed/Ready 写进新连接。
-    fn retry_ssh_pane(
-        &mut self,
-        tab_ix: usize,
-        pane_id: u64,
-        destination: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(WorkspaceTab::Terminal { panes, .. }) = self.tabs.get(tab_ix) else { return };
-        let Some(old) = panes.iter().find(|pane| pane.id == pane_id) else { return };
-        let custom_name = old.custom_name.clone();
-        let name_history = old.name_history.clone();
-        let (grid, remote_cwd) = {
-            let view = old.view.read(cx);
-            if view.ssh_destination.as_deref() != Some(destination.as_str()) {
-                return;
-            }
+        let (launch, session) = if destination.starts_with(crate::serial_session::SCHEME) {
             (
-                (view.grid_cols() as u16, view.grid_rows() as u16),
-                (!view.cwd.is_empty()).then(|| view.cwd.clone()),
+                crate::gpui_shell::terminal::view::TerminalLaunch::Serial {
+                    destination: destination.clone(),
+                },
+                crate::session::LaunchSession::Serial { destination },
+            )
+        } else {
+            (
+                crate::gpui_shell::terminal::view::TerminalLaunch::Ssh {
+                    destination: destination.clone(),
+                    cwd: remote_cwd,
+                    resume_target: None,
+                },
+                crate::session::LaunchSession::Ssh { host: destination },
             )
         };
-
-        let launch = crate::gpui_shell::terminal::view::TerminalLaunch::Ssh {
-            destination: destination.clone(),
-            cwd: remote_cwd,
-        };
-        let mut replacement = self.new_pane(grid, launch, None, window, cx);
-        replacement.custom_name = custom_name;
-        replacement.name_history = name_history;
-        self.forget_pane_rename(pane_id);
-        let replacement_id = replacement.id;
-        let old = {
-            let Some(WorkspaceTab::Terminal { panes, tree, focused, .. }) =
-                self.tabs.get_mut(tab_ix)
-            else {
-                replacement.view.read(cx).shutdown();
-                return;
-            };
-            let Some(index) = panes.iter().position(|pane| pane.id == pane_id) else {
-                replacement.view.read(cx).shutdown();
-                return;
-            };
-            if !tree.replace_leaf(pane_id, replacement_id) {
-                replacement.view.read(cx).shutdown();
-                return;
-            }
-            if *focused == pane_id {
-                *focused = replacement_id;
-            }
-            std::mem::replace(&mut panes[index], replacement)
-        };
-
-        self.runtime_hub.record_pane_closed(self.runtime_window_id, pane_id);
-        self.pane_bounds.borrow_mut().remove(&pane_id);
-        old.view.read(cx).shutdown();
-        if tab_ix == self.active {
-            self.focus_active(window, cx);
-            self.sync_side_panel_to_active(true, cx);
-        }
-        cx.notify();
+        self.open_remote_tab(launch, session, window, cx);
     }
 
     /// 在聚焦 pane 上开分屏（ctrl+shift+d / ctrl+shift+s，对齐旧壳
@@ -1353,12 +1215,7 @@ impl NebulaWorkspace {
         };
         let (cols, rows, launch) = {
             let view = anchor.view.read(cx);
-            let (launch, cwd) = tab_duplication::copy_launch(
-                view.session_launch.clone(),
-                tab_duplication::CopyKind::Split,
-                tab_duplication::PaneOrigin::of(view),
-            );
-            let launch = Self::terminal_launch_from_session(&launch, cwd);
+            let launch = tab_duplication::split_launch(view, cx);
             (view.grid_cols() as u16, view.grid_rows() as u16, launch)
         };
         let grid = match direction {
@@ -1496,15 +1353,6 @@ impl NebulaWorkspace {
         (0..self.tabs.len()).find_map(|tab_ix| self.busy_process_in_tab(tab_ix, None, cx))
     }
 
-    fn save_clean_window_session(&mut self, cx: &mut App) -> std::io::Result<()> {
-        windowing::save_current_window_session(
-            self.runtime_window_id,
-            self.snapshot_session(cx),
-            session_persistence::SaveReason::WindowClose,
-            cx,
-        )
-    }
-
     /// 聚焦另一个 pane（点击上报或方向导航落点）。
     fn focus_pane(
         &mut self,
@@ -1530,9 +1378,7 @@ impl NebulaWorkspace {
         cx.notify();
     }
 
-    /// ctrl+alt+方向：按上一帧 pane 矩形找目标方向最近邻（垂直漂移 4 倍
-    /// 惩罚，`nebula_split::nav_target` 与旧壳同式）。缩放态先退出缩放再
-    /// 导航，pane 矩形下一帧才有——本次导航按缩放前记录的矩形执行。
+    /// Ctrl+Alt+方向：在未放大的分屏布局中寻找最近邻。
     fn navigate_pane(&mut self, nav: SplitNav, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active;
         let Some(WorkspaceTab::Terminal { panes, focused, zoomed, .. }) = self.tabs.get_mut(active)
@@ -1542,15 +1388,15 @@ impl NebulaWorkspace {
         if panes.len() < 2 {
             return;
         }
-        *zoomed = false;
-        let focused_id = *focused;
-        let bounds = self.pane_bounds.borrow();
-        let rects: Vec<(u64, nebula_split::Rect)> = panes
-            .iter()
-            .filter_map(|pane| bounds.get(&pane.id).map(|b| (pane.id, to_split_rect(b))))
-            .collect();
-        drop(bounds);
-        if let Some(target) = nebula_split::nav_target(&rects, focused_id, nav) {
+        let target = self.pane_bounds.borrow().direction_target(
+            panes.iter().map(|pane| pane.id),
+            *focused,
+            nav,
+        );
+        if std::mem::take(zoomed) {
+            self.mark_structural_resize(active, cx);
+        }
+        if let Some(target) = target {
             self.focus_pane(active, target, window, cx);
         } else {
             cx.notify();
@@ -1630,32 +1476,15 @@ impl NebulaWorkspace {
             self.runtime_window_id,
             self.snapshot_session(cx),
             session_persistence::SaveReason::TabsClosed,
+            window,
             cx,
         ) {
             log::warn!("Could not save closed tabs: {error}");
         }
-        self.reveal_active_tab();
+        self.reveal_active_tab(cx);
         self.focus_active(window, cx);
         self.sync_side_panel_to_active(true, cx);
         cx.notify();
-    }
-
-    fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.tabs.len() {
-            return;
-        }
-        self.leave_settings(window, cx);
-        if ix < self.tabs.len() && ix != self.active {
-            self.clear_reader_focus(cx);
-            self.active = ix;
-            if let Some(meta) = self.tab_meta.get_mut(ix) {
-                meta.has_bell = false;
-            }
-            self.reveal_active_tab();
-            self.focus_active(window, cx);
-            self.sync_side_panel_to_active(true, cx);
-            cx.notify();
-        }
     }
 
     /// ctrl+shift+w（对齐旧壳 CloseTab 语义）：tab 有分屏时关聚焦 pane，
@@ -1678,27 +1507,6 @@ impl NebulaWorkspace {
         }
     }
 
-    fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open {
-            if let Some((view, _)) = self.settings_surface.as_ref() {
-                let focus = view.read(cx).focus_handle(cx);
-                window.defer(cx, move |window, cx| window.focus(&focus, cx));
-            }
-            return;
-        }
-        let focus = match self.tabs.get(self.active) {
-            Some(tab @ WorkspaceTab::Terminal { .. }) => match tab.focused_view() {
-                Some(view) => view.read(cx).focus_handle(cx),
-                None => return,
-            },
-            Some(WorkspaceTab::Settings { view, .. }) => view.read(cx).focus_handle(cx),
-            Some(WorkspaceTab::Document { view, .. }) => view.read(cx).focus_handle(cx),
-            Some(WorkspaceTab::Code { view, .. }) => view.read(cx).focus_handle(cx),
-            Some(WorkspaceTab::Image { .. }) | None => return,
-        };
-        window.defer(cx, move |window, cx| window.focus(&focus, cx));
-    }
-
     /// 聚焦 tab 的**宿主可见** cwd。必须先识别 WSL，再读 `local_cwd()`：Windows
     /// 会把来宾 `/` 当成当前盘根目录，反过来的顺序会把 WSL `/` 显示成 `D:\`。
     /// WSL `/mnt/<盘>` 与可达 UNC 仍可供复制/Explorer 等宿主操作使用。
@@ -1707,6 +1515,9 @@ impl NebulaWorkspace {
     fn active_local_cwd(&self, cx: &App) -> Option<std::path::PathBuf> {
         if let Some(located) = self.active_wsl_cwd(cx) {
             return crate::shell_detect::wsl_host_cwd(&located);
+        }
+        if let Some(WorkspaceTab::Sleeping(saved)) = self.tabs.get(self.active) {
+            return Some(saved.cwd.clone());
         }
         let view = self.tabs.get(self.active).and_then(WorkspaceTab::focused_view)?;
         view.read(cx).local_cwd()
@@ -1852,52 +1663,6 @@ impl NebulaWorkspace {
         cx.notify();
     }
 
-    fn run_selected_palette_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let action = self
-            .filtered_palette_rows(cx)
-            .get(self.command_palette_selected)
-            .map(|item| item.action.clone());
-        let Some(action) = action else { return };
-        match action {
-            WorkspacePaletteAction::Shared(action) => self.run_palette_action(action, window, cx),
-            WorkspacePaletteAction::LayoutRecipes => {
-                self.dismiss_palette_state();
-                self.open_layout_recipes(window, cx);
-            },
-            WorkspacePaletteAction::FocusTab(tab) => {
-                self.dismiss_palette_state();
-                self.activate_tab(tab, window, cx);
-                self.focus_active(window, cx);
-                cx.notify();
-            },
-            WorkspacePaletteAction::FocusPane { tab, pane } => {
-                self.dismiss_palette_state();
-                self.activate_tab(tab, window, cx);
-                self.focus_pane(tab, pane, window, cx);
-                self.focus_active(window, cx);
-                cx.notify();
-            },
-            WorkspacePaletteAction::OpenDirectory(path) => {
-                self.dismiss_palette_state();
-                self.add_terminal_at(Some(path), None, window, cx);
-            },
-            WorkspacePaletteAction::RunAiSession { command, cwd } => {
-                self.dismiss_palette_state();
-                self.add_terminal_at(cwd, Some(command), window, cx);
-            },
-            WorkspacePaletteAction::LaunchSshHost(host) => {
-                self.dismiss_palette_state();
-                self.add_ssh_terminal(host, window, cx);
-            },
-            WorkspacePaletteAction::LaunchShell(detected) => {
-                self.launch_palette_shell(detected, window, cx);
-            },
-            WorkspacePaletteAction::LaunchProfile(profile) => {
-                self.launch_palette_profile(profile, window, cx);
-            },
-        }
-    }
-
     fn open_quick_jump_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.command_manager_open = false;
         self.shell_picker_open = false;
@@ -1923,14 +1688,13 @@ impl NebulaWorkspace {
         );
         let language = workspace_ui_language();
         let rows = shell_palette_rows(
-            crate::shell_detect::detect_shells(),
+            crate::shell_detect::refresh_detection(), // 打开即重扫：新装的 shell 不用重启
             crate::terminal_profiles::TerminalProfiles::load()
                 .map(|store| store.as_config_profiles())
                 .unwrap_or_default(),
             &crate::gpui_shell::ssh_hosts::SshHostLists::load(),
             &default_shell_id,
             language,
-            window.scale_factor().max(0.5),
         );
         self.palette_override = Some(rows);
         self.shell_picker_open = true;
@@ -2163,81 +1927,6 @@ impl NebulaWorkspace {
         }
     }
 
-    /// 导出整个窗口为工作区文件（旧壳 `export_workspace(None)`）。
-    fn export_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let export = self.snapshot_session(cx);
-        if export.tabs.is_empty() {
-            return;
-        }
-        self.prompt_save_workspace(export, "workspace", window, cx);
-    }
-
-    /// 导出单个标签为工作区文件（旧壳 `export_workspace(Some(ix))` 同合同：
-    /// 只导出可恢复的终端标签，文件名取标签名，扩展名 `.nebula-workspace.json`，
-    /// 落盘走共享 v4 schema）。
-    fn export_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let session = self.snapshot_session(cx);
-        // snapshot 只收终端标签，所以下标要按「第几个可导出标签」重算。
-        let exportable_before = self
-            .tabs
-            .iter()
-            .take(ix)
-            .filter(|tab| matches!(tab, WorkspaceTab::Terminal { .. }))
-            .count();
-        let Some(tab) = session.tabs.get(exportable_before).cloned() else { return };
-        let stem = tab
-            .custom_name
-            .clone()
-            .or_else(|| {
-                tab.cwd.rsplit(['/', '\\']).find(|part| !part.is_empty()).map(str::to_owned)
-            })
-            .unwrap_or_else(|| "tab".to_owned());
-        let export = crate::session::Session::new(0, vec![tab]);
-        self.prompt_save_workspace(export, &stem, window, cx);
-    }
-
-    fn prompt_save_workspace(
-        &self,
-        export: crate::session::Session,
-        stem: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let stem: String = stem
-            .chars()
-            .map(|c| {
-                if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                    '-'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let directory =
-            crate::platform::dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-        let prompt =
-            cx.prompt_for_new_path(&directory, Some(&format!("{stem}.nebula-workspace.json")));
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = prompt.await else { return };
-            let result = crate::session::save_to(&path, &export);
-            let _ = this.update_in(cx, |_, window, cx| match result {
-                Ok(()) => crate::gpui_shell::toast::toast(
-                    window,
-                    cx,
-                    crate::display::ToastKind::Success,
-                    format!("已导出到 {}", path.display()),
-                ),
-                Err(error) => crate::gpui_shell::toast::toast(
-                    window,
-                    cx,
-                    crate::display::ToastKind::Warning,
-                    format!("工作区导出失败：{error}"),
-                ),
-            });
-        })
-        .detach();
-    }
-
     /// Terminal tab 的内容区：单叶直渲、缩放态聚焦 pane 满卡，否则按
     /// 分屏树递归铺陈。
     fn render_terminal_tab(&self, tab_ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -2247,47 +1936,24 @@ impl NebulaWorkspace {
             return div().into_any_element();
         };
         if *zoomed || tree.is_leaf() {
-            let pane = self.tabs[tab_ix].primary_terminal_pane();
-            let view = pane.map(|pane| pane.view.clone());
-            let probe = pane.map(|pane| {
-                let pane_id = pane.id;
-                let store = self.pane_bounds.clone();
-                // 普通单 Pane 也必须记录窗口坐标；dock 命中与旧壳一样依赖
-                // 当前终端区域，不能只在进入分屏递归后才得到边界。
-                gpui::canvas(
-                    move |bounds, _, _| {
-                        store.borrow_mut().insert(pane_id, bounds);
-                    },
-                    |_, _, _, _| (),
-                )
-                .absolute()
-                .inset_0()
-            });
-            // 缩放态也要画标题条：否则进了独占就没有退出按钮，只剩快捷键。
-            // 满卡时标题条两个上角都贴着卡片圆角。
-            let header = pane.filter(|_| pane_header::header_visible(panes.len())).map(|pane| {
-                let ordinal = pane_header::pane_order(tree)
-                    .iter()
-                    .position(|id| *id == pane.id)
-                    .map_or(1, |at| at + 1);
-                self.render_pane_header(
-                    tab_ix,
-                    pane.id,
-                    ordinal,
-                    &pane.view,
-                    pane.custom_name.as_deref(),
-                    true,
-                    *zoomed,
-                    *broadcast,
-                    pane_header::HeaderCorners { top_left: true, top_right: true },
-                    cx,
-                )
-            });
-            return v_flex()
-                .size_full()
-                .children(header)
-                .child(div().flex_1().min_h_0().relative().children(probe).children(view))
-                .into_any_element();
+            let Some(pane) = self.tabs[tab_ix].primary_terminal_pane() else {
+                return div().into_any_element();
+            };
+            let ordinal = pane_header::pane_order(tree)
+                .iter()
+                .position(|id| *id == pane.id)
+                .map_or(1, |at| at + 1);
+            return self.render_terminal_pane(
+                tab_ix,
+                pane,
+                ordinal,
+                pane_header::header_visible(panes.len()),
+                true,
+                *zoomed,
+                *broadcast,
+                pane_header::HeaderCorners { top_left: true, top_right: true },
+                cx,
+            );
         }
         let mut path = Vec::new();
         let order = pane_header::pane_order(tree);
@@ -2331,65 +1997,21 @@ impl NebulaWorkspace {
     ) -> gpui::AnyElement {
         match node {
             SplitTree::Leaf(id) => {
-                let id = *id;
-                let pane = panes.iter().find(|pane| pane.id == id);
-                let view = pane.map(|pane| pane.view.clone());
-                let store = self.pane_bounds.clone();
-                let is_focused = id == focused;
-                let dim = gpui::black().opacity(crate::display::NEBULA_UNFOCUSED_SPLIT_DIM);
-                let veil = div().absolute().inset_0().bg(dim);
-                let ordinal = order.iter().position(|other| *other == id).map_or(1, |at| at + 1);
-                let header = pane.map(|pane| {
-                    self.render_pane_header(
-                        tab_ix,
-                        id,
-                        ordinal,
-                        &pane.view,
-                        pane.custom_name.as_deref(),
-                        is_focused,
-                        false,
-                        broadcast,
-                        corners,
-                        cx,
-                    )
-                });
-                // 布局：标题条固定高 + 终端吃剩余。canvas 探针仍量**整个叶子**
-                // ——方向导航与 dock 命中读的是 pane 矩形，不是终端矩形。
-                v_flex()
-                    .size_full()
-                    .relative()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(
-                        gpui::canvas(
-                            move |bounds, _, _| {
-                                store.borrow_mut().insert(id, bounds);
-                            },
-                            |_, _, _, _| (),
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .children(header)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .relative()
-                            .children(view)
-                            // 与旧壳一致：不用焦点描边，仅给非活动 pane 覆 30%
-                            // 黑色 veil。veil 只盖终端区——压暗标题条会把四个
-                            // pane 的标题一起糊成灰。
-                            .when(
-                                !is_focused
-                                    && cx
-                                        .try_global::<crate::gpui_shell::config::Settings>()
-                                        .is_none_or(|settings| settings.dim_inactive_panes),
-                                |pane| pane.child(veil),
-                            ),
-                    )
-                    .into_any_element()
+                let Some(pane) = panes.iter().find(|pane| pane.id == *id) else {
+                    return div().into_any_element();
+                };
+                let ordinal = order.iter().position(|other| other == id).map_or(1, |at| at + 1);
+                self.render_terminal_pane(
+                    tab_ix,
+                    pane,
+                    ordinal,
+                    true,
+                    *id == focused,
+                    false,
+                    broadcast,
+                    corners,
+                    cx,
+                )
             },
             SplitTree::Split { direction, ratio, dragging, first, second, .. } => {
                 let direction = *direction;
@@ -2440,11 +2062,15 @@ impl NebulaWorkspace {
                 let drag_start_ratio = *ratio;
                 let divider_id =
                     SharedString::from(format!("split-divider-{tab_ix}-{drag_path:?}"));
-                let bar_color =
-                    if dragging { cx.theme().primary } else { cx.theme().border.opacity(0.35) };
+                let bar_color = if dragging {
+                    gpui::transparent_black()
+                } else {
+                    cx.theme().border.opacity(0.35)
+                };
                 // 视觉线 DIVIDER_GAP，命中区向两侧各扩 HIT_SLOP（旧壳同参）。
                 let hit = div()
-                    .id(divider_id)
+                    .id(divider_id.clone())
+                    .debug_selector(move || divider_id.to_string())
                     .absolute()
                     .map(|hit| match direction {
                         SplitDirection::LeftRight => hit
@@ -2462,24 +2088,19 @@ impl NebulaWorkspace {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            this.split_drag = Some(SplitDrag {
-                                tab: tab_ix,
-                                path: drag_path.clone(),
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if this.begin_split_drag(
+                                tab_ix,
+                                &drag_path,
                                 direction,
-                                preview_ratio: drag_start_ratio,
-                                close_target: None,
-                                last_notified: std::time::Instant::now(),
-                            });
-                            if let Some(WorkspaceTab::Terminal { tree, .. }) =
-                                this.tabs.get_mut(tab_ix)
-                                && let Some(SplitTree::Split { preview_ratio, dragging, .. }) =
-                                    tree.node_mut(&drag_path)
-                            {
-                                *preview_ratio = None;
-                                *dragging = true;
+                                drag_start_ratio,
+                                event.position,
+                                window,
+                                cx,
+                            ) {
+                                cx.stop_propagation();
+                                window.prevent_default();
                             }
-                            cx.notify();
                         }),
                     );
                 let divider = div()
@@ -2490,7 +2111,7 @@ impl NebulaWorkspace {
                         SplitDirection::TopBottom => bar.h(px(DIVIDER_GAP)).w_full(),
                     })
                     .bg(bar_color)
-                    .child(hit);
+                    .child(gpui::deferred(hit).with_priority(1));
 
                 div()
                     .size_full()
@@ -2516,177 +2137,6 @@ impl NebulaWorkspace {
                     .into_any_element()
             },
         }
-    }
-
-    /// 分隔条拖拽的指针移动：指针位置 → 原始比例 → 轻量预览线（常规带跟手、
-    /// 关闭区钉边示意"松手即关"）。pane flex、终端网格与 PTY 都不追预览，
-    /// 松手后才做一次结构提交。高频鼠标事件最多按 120Hz 通知绘制。
-    fn update_split_drag(
-        &mut self,
-        event: &gpui::MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.split_drag.is_none() {
-            return;
-        }
-        if event.pressed_button != Some(MouseButton::Left) {
-            let position = event.position;
-            self.finish_split_drag(position, window, cx);
-            return;
-        }
-        let raw = match self.split_drag_raw_ratio(event.position, window, cx) {
-            Some(raw) => raw,
-            None => return,
-        };
-        let preview_ratio = nebula_split::preview_ratio(raw);
-        let close_target = nebula_split::drag_close_target(raw);
-        let Some(drag) = self.split_drag.as_mut() else { return };
-        let changed = (drag.preview_ratio - preview_ratio).abs() > f32::EPSILON
-            || drag.close_target != close_target;
-        if !changed {
-            return;
-        }
-        let close_changed = drag.close_target != close_target;
-        drag.preview_ratio = preview_ratio;
-        drag.close_target = close_target;
-        if close_changed || drag.last_notified.elapsed() >= Duration::from_millis(8) {
-            drag.last_notified = std::time::Instant::now();
-            cx.notify();
-        }
-    }
-
-    /// Visual-only divider/close preview. It lives above the stable pane tree,
-    /// so moving it does not invoke `TerminalElement::prepaint` with new bounds.
-    fn split_drag_visual(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let drag = self.split_drag.as_ref()?;
-        let viewport = self.split_bounds.borrow().get(&(drag.tab, drag.path.clone())).copied()?;
-        let visual = split_drag_visual_geometry(
-            drag.direction,
-            to_split_rect(&viewport),
-            drag.preview_ratio,
-            drag.close_target,
-        );
-        let line = visual.divider;
-        let close = visual.close_area.map(|area| {
-            div()
-                .absolute()
-                .left(px(area.x))
-                .top(px(area.y))
-                .w(px(area.w))
-                .h(px(area.h))
-                .bg(cx.theme().warning.opacity(0.12))
-        });
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .children(close)
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(line.x))
-                        .top(px(line.y))
-                        .w(px(line.w))
-                        .h(px(line.h))
-                        .bg(cx.theme().primary.opacity(0.88)),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// 当前拖拽的指针位置 → 未钳制原始比例（依赖上一帧节点视口记录）。
-    fn split_drag_raw_ratio(
-        &self,
-        position: gpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<f32> {
-        let drag = self.split_drag.as_ref()?;
-        let viewport = self.split_bounds.borrow().get(&(drag.tab, drag.path.clone())).copied()?;
-        let (cell_w, line_h) = TerminalView::cell_metrics(window, cx);
-        let cell = match drag.direction {
-            SplitDirection::LeftRight => f32::from(cell_w),
-            SplitDirection::TopBottom => f32::from(line_h),
-        };
-        Some(nebula_split::drag_ratio(
-            drag.direction,
-            to_split_rect(&viewport),
-            DIVIDER_GAP,
-            cell,
-            f32::from(position.x),
-            f32::from(position.y),
-        ))
-    }
-
-    /// 松手：关闭区按被挤压侧收尾（仅当那一侧是单叶——子树不做整树误杀，
-    /// 按钳制带提交）；常规带比例吸附整数单元格后写回提交值。
-    fn finish_split_drag(
-        &mut self,
-        position: gpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let raw = self.split_drag_raw_ratio(position, window, cx);
-        let Some(drag) = self.split_drag.take() else { return };
-        let viewport = self.split_bounds.borrow().get(&(drag.tab, drag.path.clone())).copied();
-        let (cell_w, line_h) = TerminalView::cell_metrics(window, cx);
-        let cell = match drag.direction {
-            SplitDirection::LeftRight => f32::from(cell_w),
-            SplitDirection::TopBottom => f32::from(line_h),
-        };
-
-        // 先裁定拖拽关闭；借用两段式（close_pane 需要 &mut self）。
-        let mut close_target: Option<u64> = None;
-        if let (Some(raw), Some(WorkspaceTab::Terminal { tree, .. })) =
-            (raw, self.tabs.get_mut(drag.tab))
-        {
-            if let Some(squeezed_second) = nebula_split::drag_close_target(raw) {
-                if let Some(SplitTree::Split { first, second, .. }) = tree.node_mut(&drag.path) {
-                    let child = if squeezed_second { second.as_ref() } else { first.as_ref() };
-                    if let SplitTree::Leaf(id) = child {
-                        close_target = Some(*id);
-                    }
-                }
-            }
-        }
-        if let Some(pane_id) = close_target {
-            // 繁忙 pane 会先弹确认框而不会立刻 remove_leaf；必须先清掉拖拽态，
-            // 否则确认框背后会残留一条永久高亮的分隔线。
-            if let Some(WorkspaceTab::Terminal { tree, .. }) = self.tabs.get_mut(drag.tab)
-                && let Some(SplitTree::Split { preview_ratio, dragging, .. }) =
-                    tree.node_mut(&drag.path)
-            {
-                *preview_ratio = None;
-                *dragging = false;
-            }
-            self.request_close_pane(drag.tab, pane_id, window, cx);
-            cx.notify();
-            return;
-        }
-
-        if let Some(WorkspaceTab::Terminal { tree, .. }) = self.tabs.get_mut(drag.tab) {
-            if let Some(SplitTree::Split { ratio, preview_ratio, dragging, .. }) =
-                tree.node_mut(&drag.path)
-            {
-                if let (Some(raw), Some(viewport)) = (raw, viewport) {
-                    let vp = to_split_rect(&viewport);
-                    let extent = match drag.direction {
-                        SplitDirection::LeftRight => vp.w,
-                        SplitDirection::TopBottom => vp.h,
-                    };
-                    *ratio = nebula_split::commit_ratio(
-                        nebula_split::preview_ratio(raw),
-                        extent,
-                        DIVIDER_GAP,
-                        cell,
-                    );
-                }
-                *preview_ratio = None;
-                *dragging = false;
-            }
-        }
-        cx.notify();
     }
 }
 

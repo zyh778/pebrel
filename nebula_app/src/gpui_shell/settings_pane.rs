@@ -18,9 +18,9 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
-    MouseMoveEvent, ParentElement as _, Render, RenderImage, Rgba as GpuiRgba, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, anchored, deferred,
-    div, img, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, RenderImage,
+    Rgba as GpuiRgba, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, anchored, deferred, div, img, px,
 };
 use gpui_component::input::InputEvent;
 use gpui_component::select::{SelectEvent, SelectItem};
@@ -45,6 +45,7 @@ mod appearance_picker;
 mod background_color;
 mod background_shader;
 mod backup;
+mod command_history;
 mod cursor_motion;
 mod design;
 mod font_picker;
@@ -62,14 +63,21 @@ mod keymap;
 mod launcher_actions;
 mod localization;
 mod mobile;
+mod nav_view;
 mod navigation;
 mod notifications;
+mod plugins;
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod plugins_tests;
+mod plugins_view;
 mod shell_picker;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod shell_picker_tests;
 mod sponsor;
 mod status;
 mod theme_advanced;
+mod theme_community;
+mod theme_community_view;
 mod theme_editor;
 mod theme_foreground;
 mod theme_package;
@@ -80,6 +88,7 @@ mod theme_transfer;
 mod theme_transfer_view;
 
 use localization::*;
+pub(super) use navigation::SETTINGS_NAV_WIDTH;
 use navigation::*;
 use shell_picker::*;
 pub(super) use status::SshStatus;
@@ -93,10 +102,12 @@ pub enum SettingsPaneEvent {
     Close,
     Changed,
     BackupRestored,
+    WallpaperPreview,
     /// 导入 Profile 已落盘；Tab 的 Shell 面板若正打开，需要重建候选快照。
     TerminalProfilesChanged,
     /// 设置页"连接"按钮：宿主开 SSH tab（连接语义在业务层）。
     LaunchSsh(String),
+    InstallAgent(crate::ai_agents::AgentKind),
 }
 
 pub(super) type SharedSelect = Entity<SelectState<Vec<SharedString>>>;
@@ -111,8 +122,12 @@ pub struct SettingsPane {
     launch_at_login: bool,
     /// 当前分区（`SECTIONS` 下标）；默认落在应用主页。
     active_section: usize,
+    /// 导航子项筛选；只在属于当前大类时生效，见 `visible_nav_child`。
+    active_nav_child: Option<NavChild>,
+    nav_scroll: gpui::ScrollHandle,
     agents: agents::AgentSettingsState,
     mobile: mobile::MobileState,
+    plugins: plugins::PluginsState,
     appearance_picker: Option<appearance_picker::AppearancePicker>,
     appearance_picker_seq: u64,
     shader_picker: Option<Task<()>>,
@@ -161,6 +176,9 @@ pub struct SettingsPane {
     pub(super) theme_foreground_picker: theme_foreground::ThemeForegroundState,
     opacity_slider: Entity<SliderState>,
     wallpaper_opacity_slider: Entity<SliderState>,
+    wallpaper_peek: bool,
+    wallpaper_peek_changed: bool,
+    collapsed_nav_section: Option<usize>,
     scroll_speed_slider: Entity<SliderState>,
     scroll_speed_focus: FocusHandle,
     pub(super) proxy_url_input: Entity<InputState>,
@@ -168,8 +186,9 @@ pub struct SettingsPane {
     pub(super) proxy_test_seq: u64,
     pub(super) proxy_test_status: crate::display::ProxyTestStatus,
     provider_store: crate::ai_providers::ProviderStore,
-    /// Name / note / website / endpoint / model. API keys deliberately do not
-    /// use a GPUI text widget; the native credential dialog is write-only.
+    provider_ui: providers::ProviderUi,
+    /// Name / note / website / endpoint / model. Auth JSON is an ephemeral
+    /// editor draft owned by ProviderUi; secrets never enter ProviderStore.
     provider_inputs: Vec<Entity<InputState>>,
     provider_status: Option<ProviderStatus>,
     provider_test_seq: u64,
@@ -180,6 +199,7 @@ pub struct SettingsPane {
     /// SSH 区的行为实现拆在 `ssh_settings.rs`（同类型第二个 impl 块）。
     pub(super) ssh_library: super::ssh_settings::library::HostLibraryState,
     pub(super) ssh_hosts: crate::gpui_shell::ssh_hosts::SshHostLists,
+    pub(super) ssh_icon_refresh: Option<gpui::Task<()>>,
     /// SSH 编辑器的文本字段常驻，以便所有文本改动都能使进行中的测试失效。
     pub(super) ssh_username_input: Entity<InputState>,
     pub(super) ssh_destination_input: Entity<InputState>,
@@ -225,6 +245,7 @@ pub struct SettingsPane {
     font_imported: Vec<String>,
     font_family_input: Entity<InputState>,
     font_family_cjk_input: Entity<InputState>,
+    ui_font_family_input: Entity<InputState>,
     font_size_input: Entity<InputState>,
     font_size_editing: Option<bool>,
     /// 字体输入框上一帧的窗口坐标。字体目录是宽弹层，不能把整条设置行当
@@ -342,6 +363,7 @@ impl SettingsPane {
             (&self.ssh_icon_filter_input, "ssh_icon_filter"),
             (&self.font_family_input, "font_family"),
             (&self.font_family_cjk_input, "font_family"),
+            (&self.ui_font_family_input, "font_family"),
             (&self.backup_pass_input, "backup_password"),
             (&self.backup_secret_input, "backup_secret"),
         ] {
@@ -532,11 +554,36 @@ impl SettingsPane {
             return;
         }
         self.runtime.background_image_opacity = opacity;
+        super::wallpaper::set_image_opacity_live(opacity, cx);
         cx.notify();
+        if self.wallpaper_peek {
+            self.wallpaper_peek_changed = true;
+        } else {
+            self.persist_wallpaper_opacity(cx);
+        }
+    }
+
+    fn persist_wallpaper_opacity(&mut self, cx: &mut Context<Self>) {
+        let opacity = self.runtime.background_image_opacity;
         self.schedule_slider_persist(
             vec![("background_image_opacity", format!("{opacity:.2}"))],
             cx,
         );
+    }
+
+    pub(super) fn wallpaper_peeking(&self) -> bool {
+        self.wallpaper_peek && self.active_section == 1
+    }
+
+    pub(super) fn set_wallpaper_peek(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.wallpaper_peek != active {
+            self.wallpaper_peek = active;
+            if !active && std::mem::take(&mut self.wallpaper_peek_changed) {
+                self.persist_wallpaper_opacity(cx);
+            }
+            cx.emit(SettingsPaneEvent::WallpaperPreview);
+            cx.notify();
+        }
     }
 
     /// `Change` 同时覆盖鼠标拖动和键盘调整，因此统一用 debounce 延后落盘：
@@ -646,11 +693,8 @@ impl SettingsPane {
     /// 按当前设置值重建下拉候选（导入后新增行即时可见）。
     fn refresh_shell_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = crate::platform::shell::effective_shell_id(self.runtime.shell.as_deref());
-        let (items, selected) = shell_select_items(
-            &current,
-            window.scale_factor().max(0.5),
-            crate::gpui_shell::config::ui_language(cx),
-        );
+        let (items, selected) =
+            shell_select_items(&current, crate::gpui_shell::config::ui_language(cx));
         self.shell_select.update(cx, |state, cx| {
             state.set_items(items, window, cx);
             state.set_selected_index(Some(IndexPath::default().row(selected)), window, cx);
@@ -704,7 +748,7 @@ impl SettingsPane {
             };
             crate::gpui_shell::widgets::settings_select_frame(
                 SharedString::from(format!("settings-select-{key}")),
-                Select::new(&state).appearance(false).h_full().rounded(px(6.0)),
+                Select::new(&state).appearance(false).h_full().rounded(px(8.0)),
                 cx,
             )
             .debug_selector(move || format!("settings-select-{key}"))
@@ -721,7 +765,7 @@ impl SettingsPane {
             help("shell", language),
             crate::gpui_shell::widgets::settings_select_frame(
                 "settings-shell-select",
-                Select::new(&self.shell_select).appearance(false).h_full().rounded(px(6.0)),
+                Select::new(&self.shell_select).appearance(false).h_full().rounded(px(8.0)),
                 cx,
             )
             .w(px(SETTINGS_SELECT_WIDTH))
@@ -768,6 +812,7 @@ impl SettingsPane {
             "dim_inactive_panes" => flag!(dim_inactive_panes),
             "multiline_paste_confirm" => flag!(multiline_paste_confirm),
             "tab_close_visible" => flag!(tab_close_visible),
+            "static_tab_titles" => flag!(static_tab_titles),
             "terminal_proxy" => flag!(terminal_proxy),
             "refresh_environment" => flag!(refresh_environment),
             "powerline" => flag!(powerline),
@@ -779,6 +824,7 @@ impl SettingsPane {
             "cjk_bold_regular" => flag!(cjk_bold_regular),
             "fetch" => flag!(fetch),
             "keep_session" => flag!(keep_session),
+            "tab_sleep_minutes" => pick!(tab_sleep),
             "restore_session" => flag!(restore_session),
             "resume_ai" => flag!(resume_ai),
             "tray" => flag!(tray),
@@ -889,9 +935,9 @@ impl SettingsPane {
                     cx,
                 )
                 .into_any_element(),
-            None => self
-                .row_shell(label, desc.into(), None, false, layout, control, cx)
-                .into_any_element(),
+            None => {
+                self.row_shell(label, desc.into(), None, layout, control, cx).into_any_element()
+            },
         }
     }
 
@@ -1031,7 +1077,26 @@ impl SettingsPane {
                 .w(px(220.0))
                 .items_center()
                 .gap_3()
-                .child(div().flex_1().min_w_0().child(Slider::new(state)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(
+                            state == &self.wallpaper_opacity_slider && cx.theme().is_dark(),
+                            |slider| {
+                                slider.capture_any_mouse_down(cx.listener(
+                                    |this, event: &MouseDownEvent, _, cx| {
+                                        if event.button == MouseButton::Left
+                                            && super::wallpaper::settings_wallpaper_visible(cx)
+                                        {
+                                            this.set_wallpaper_peek(true, cx);
+                                        }
+                                    },
+                                ))
+                            },
+                        )
+                        .child(Slider::new(state)),
+                )
                 .child(div()
                         .w(px(48.0))
                         .flex_shrink_0()
@@ -1277,7 +1342,7 @@ impl SettingsPane {
     fn section_profiles(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let language = crate::gpui_shell::config::ui_language(cx);
         let terminal = self
-            .group(language.pick("启动", "Startup"), cx)
+            .nav_group(NavChild::Startup, cx)
             .child(self.shell_select_row(cx))
             .child(self.startup_directory_row(cx))
             .when(
@@ -1293,7 +1358,7 @@ impl SettingsPane {
                 },
             );
         let alerts = self
-            .group(language.pick("提醒", "Alerts"), cx)
+            .nav_group(NavChild::Alerts, cx)
             .child(self.switch_row(
                 "ai_toasts",
                 language.text(crate::i18n::Message::SettingsNotificationsAiMessages),
@@ -1314,7 +1379,7 @@ impl SettingsPane {
                 cx,
             ));
         let completion = self
-            .group(language.pick("补全", "Completion"), cx)
+            .nav_group(NavChild::Completion, cx)
             .child(self.switch_row(
                 "ghost",
                 language.pick("启用命令补全", "Enable command completion"),
@@ -1334,7 +1399,8 @@ impl SettingsPane {
                 language.text(crate::i18n::Message::SettingsCompletionMode),
                 help("completion_style", language),
                 cx,
-            ));
+            ))
+            .child(self.command_history_row(cx));
         v_flex().w_full().gap(px(GROUP_GAP)).child(terminal).child(completion).child(alerts)
     }
 
@@ -1346,7 +1412,7 @@ impl SettingsPane {
             .w_full()
             .gap(px(GROUP_GAP))
             .child(
-                self.group(language.pick("鼠标与选区", "Mouse and selection"), cx)
+                self.nav_group(NavChild::Mouse, cx)
                     .child(
                         self.switch_row(
                             "focus_follows_mouse",
@@ -1389,7 +1455,14 @@ impl SettingsPane {
                     )),
             )
             .child(
-                self.group(language.pick("标签与窗口", "Tabs and windows"), cx)
+                self.nav_group(NavChild::Tabs, cx)
+                    .child(self.switch_row(
+                        "static_tab_titles",
+                        language.text(crate::i18n::Message::SettingsPaneKeepTabTitles),
+                        help("static_tab_titles", language),
+                        self.runtime.static_tab_titles,
+                        cx,
+                    ))
                     .child(self.select_row(
                         "tabs_position",
                         language.pick("标签栏位置", "Tab bar position"),
@@ -1428,7 +1501,8 @@ impl SettingsPane {
         // 平台没实现的开关整行不画：开着却没效果比没有更糟（见
         // `platform::capabilities` 的说明）。
         let caps = crate::platform::CAPABILITIES;
-        self.group(language.pick("会话生命周期", "Session lifecycle"), cx)
+        let lifecycle = self
+            .group(language.pick("会话生命周期", "Session lifecycle"), cx)
             .when(caps.launch_at_login, |group| {
                 group.child(self.switch_row(
                     "launch_at_login",
@@ -1459,6 +1533,12 @@ impl SettingsPane {
                     cx,
                 ))
             })
+            .child(self.select_row(
+                "tab_sleep_minutes",
+                language.text(crate::i18n::Message::TabSleepAutomatic),
+                language.text(crate::i18n::Message::TabSleepAutomaticHelp),
+                cx,
+            ))
             .child(self.switch_row(
                 "restore_session",
                 language.pick("启动时恢复上次标签", "Restore previous tabs at startup"),
@@ -1481,7 +1561,8 @@ impl SettingsPane {
                     self.runtime.tray,
                     cx,
                 ))
-            })
+            });
+        v_flex().w_full().child(lifecycle)
     }
 
     fn section_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1503,124 +1584,18 @@ impl SettingsPane {
             0 => self.section_home(window, cx),
             1 => self.section_appearance(window, cx),
             2 => self.section_profiles(window, cx),
-            3 => self.section_providers(cx),
+            3 => self.section_providers(window, cx),
             4 => self.section_ssh(window, cx),
             5 => self.section_network(cx),
             6 => self.section_interaction(cx),
             7 => self.section_keymap(cx),
             8 => self.section_advanced(cx),
-            10 => self.section_agents(cx),
+            10 => self.section_agents(window, cx),
             MOBILE_SECTION => self.section_mobile(window, cx),
+            PLUGINS_SECTION => self.section_plugins(window, cx),
             _ => self.section_backup(window, cx),
         }
         .into_any_element()
-    }
-
-    fn render_nav(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        use gpui::IntoElement as _;
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        // 选中底直接取 workspace 侧栏那一枚 token。两处都是"当前在哪"的
-        // 指示，中间只隔着一条 hairline，用两种蓝会读成两套系统。
-        let active_bg = theme.sidebar_accent;
-        let active_fg = theme.sidebar_accent_foreground;
-        let active_icon = theme.primary;
-        let foreground = theme.foreground;
-        let hover_bg = crate::gpui_shell::theme::settings_hover_bg(cx, false);
-        let hairline = crate::gpui_shell::theme::settings_hairline(cx);
-        // 返回入口和分类共用紧凑菜单尺寸；字号与搜索框一致，不继承终端配置字号。
-        let mut nav = v_flex()
-            .w(px(SETTINGS_NAV_WIDTH))
-            .h_full()
-            .flex_shrink_0()
-            .px_2()
-            .pt(px(12.0))
-            .pb(px(8.0))
-            .gap(px(2.0))
-            .text_sm()
-            .line_height(px(20.0))
-            .border_r_1()
-            .border_color(hairline)
-            .child(
-                div()
-                    .id("settings-back")
-                    .mx_1()
-                    .mb(px(10.0))
-                    .h(px(SETTINGS_NAV_ROW_HEIGHT))
-                    .px(px(10.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_color(muted)
-                    .hover(move |item| item.bg(hover_bg).text_color(foreground))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsPaneEvent::Close)))
-                    .child(Icon::new(IconName::ArrowLeft).size(px(SETTINGS_NAV_ICON_SIZE)))
-                    .child(language.pick("返回工作区", "Back to workspace")),
-            )
-            .child(self.render_nav_search(window, cx));
-        let searching = !self.settings_search_input.read(cx).value().trim().is_empty();
-        let mut previous_group = None;
-        for ix in self.matching_settings_sections(cx) {
-            let group = NAV_GROUPS.iter().position(|(_, sections)| sections.contains(&ix));
-            if !searching && previous_group.is_some() && previous_group != group {
-                nav = nav.child(div().h(px(10.0)).flex_shrink_0());
-            }
-            previous_group = group;
-            let active = ix == self.active_section;
-            nav = nav.child(
-                div()
-                    .id(("settings-nav", ix))
-                    .px(px(10.0))
-                    .ml_1()
-                    .mr_1()
-                    .h(px(SETTINGS_NAV_ROW_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .rounded_md()
-                    .cursor_pointer()
-                    // 选中态同时改变底色、墨色和字重，余光扫过也能确认当前位置。
-                    .font_weight(if active {
-                        gpui::FontWeight::MEDIUM
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .when(active, |item| item.bg(active_bg).text_color(active_fg))
-                    .when(!active, |item| item.text_color(muted).hover(|s| s.bg(hover_bg)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_section = ix;
-                        this.about_sponsor_open = false;
-                        cx.notify();
-                    }))
-                    .child(
-                        Icon::default()
-                            .path(section_icon(ix))
-                            .size(px(SETTINGS_NAV_ICON_SIZE))
-                            .flex_shrink_0()
-                            .text_color(if active { active_icon } else { muted }),
-                    )
-                    .child(section_label(ix, language)),
-            );
-        }
-        nav.child(div().flex_1().min_h(px(24.0)))
-            .child(
-                Button::new("settings-restore-defaults")
-                    .icon(IconName::Undo2)
-                    .label(language.pick("恢复默认设置", "Restore defaults"))
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .h(px(SETTINGS_NAV_ROW_HEIGHT))
-                    .justify_start()
-                    .px_3()
-                    .text_color(muted)
-                    .tooltip(language.pick("恢复设置与快捷键；保留 SSH 主机、凭据和历史，并备份原设置。", "Restores settings and shortcuts. Keeps SSH hosts, credentials and history, and backs up current settings."))
-                    .on_click(cx.listener(|this, _, window, cx| this.confirm_reset_all_settings(window, cx))),
-            )
-            .into_any_element()
     }
 }
 
@@ -1635,12 +1610,10 @@ impl Focusable for SettingsPane {
 impl Render for SettingsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::gpui_shell::theme::sync_component_focus_ring(window, cx);
-        let nav = self.render_nav(window, cx);
+        let (sidebar_bg, content_bg) = crate::gpui_shell::theme::settings_surface_colors(cx);
+        let nav = self.render_nav(sidebar_bg, window, cx);
         let content = self.section_content(window, cx);
-        // 这里**不再**挂 font_family。旧壳设置页整页走终端 mono，是因为自绘
-        // 只有一套字形缓存；GPUI 壳没有这个限制，继承那个观感只会让中文说明
-        // 字距发虚、行更长。根字体由 `theme.font_family`（Windows 上是雅黑
-        // UI）提供，等宽退回它真正的职责：标记机器可读的字面量。
+        // 设置页复用 UI 西文与本机中文回退，终端字体不参与表单排版。
         let base_px = self.font_size_px(cx);
         let font_picker_open = self.font_picker_open;
         let bg_picker_open = self.bg_picker_open && self.active_section == 1;
@@ -1652,12 +1625,26 @@ impl Render for SettingsPane {
         let theme_package_modal = self.theme_package_modal(window, cx);
         let backup_drawer = self.backup_drawer(window, cx);
         let mobile_relay_modal = self.mobile_relay_modal(cx);
+        let provider_drawer = self.provider_drawer(window, cx);
         let application_page = self.active_section == 0;
         let mobile_page = self.active_section == MOBILE_SECTION;
+        let form_page = matches!(self.active_section, 1 | 2 | 5 | 6 | 8);
+        let peeking = self.wallpaper_peeking();
 
         div()
             .size_full()
+            .font(crate::gpui_shell::typography::ui_font(cx))
             .track_focus(&self.focus_handle)
+            .when(peeking, |root| {
+                root.capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    if event.button == MouseButton::Left {
+                        this.set_wallpaper_peek(false, cx);
+                    }
+                }))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.set_wallpaper_peek(false, cx);
+                }))
+            })
             // 旧壳 `input/chrome.rs` 的合同是页面任何左键先撤销捕获。
             // 行自身会 stop_propagation 并完成「同行取消 / 他行转移」；其它
             // 控件的 mouse_down 仍先取得自己的焦点，这里只清状态，不抢焦点，
@@ -1688,14 +1675,7 @@ impl Render for SettingsPane {
                     },
                 ))
             })
-            // 旧壳设置页是独立的不透明 panel；终端壁纸只属于终端内容，
-            // 不应穿透设置文字和控件。
-            //
-            // 这层不透明底必须自带卡圆角：外层终端卡虽然 `overflow_hidden`，
-            // 但 GPUI 的裁剪是矩形 content_mask、不跟圆角，方角底会直接盖掉
-            // 卡的四个圆角——这就是设置页看着「四角是直角」的原因。
-            .rounded(crate::gpui_shell::theme::card_radius(cx))
-            .bg(crate::gpui_shell::theme::settings_panel_bg(cx))
+            // 背景和圆角归 workspace 卡容器；此处再次铺底会叠加不透明度。
             .text_color(cx.theme().foreground)
             // 正文继承主字号；导航和搜索使用组件小字号，说明与徽标单独缩小。
             .text_size(px(base_px))
@@ -1703,62 +1683,53 @@ impl Render for SettingsPane {
             .flex()
             .flex_row()
             .child(nav)
+            .when(!cx.theme().is_dark(), |root| root.child(
+                div()
+                    .debug_selector(|| "settings-nav-divider".into())
+                    .w(px(1.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(crate::gpui_shell::theme::settings_hairline(cx)),
+            ))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .debug_selector(|| "settings-content".into())
+                    .bg(content_bg)
+                    .opacity(if peeking { 0.16 } else { 1.0 })
                     .child(
                         v_flex()
                             .flex_1()
                             .min_h_0()
-                            .px_5()
-                            // 内容与页头线之间的一口气。分组之间的 24 由各
-                            // section 容器的 `gap` 提供，不放在这里，也不放在
-                            // 组自己身上——组自带 `pt` 时，首个元素不是分组的
-                            // 页（按键映射开头是搜索框）就会直接贴到线上。
-                            .pt(px(20.0))
-                            .pb(px(22.0))
-                            .when(!application_page, |content| content.pt(px(28.0)).pb(px(30.0)))
-                            .when(mobile_page, |content| content.p_0())
-                            // 注意这层包装 `v_flex` 的 `w_full` 不能删（2026-08-23
-                            // 又栽了一次）：`overflow_y_scrollbar` 把内容层清成
-                            // `Display::Block`，而 flex 容器在 block 父里
-                            // `width:auto` 是 shrink-to-fit——不写 `w_full` 就退回
-                            // 按内容取宽，每行各算一个宽度。判据是"窗口拖宽拖窄
-                            // 都齐、卡在中间某个宽度不齐"：内容自然宽超过可用宽
-                            // 时被压住反而对齐，没超过就各取各的。
-                            //
-                            // 不设行宽上限：内容跟着窗口延伸。标签与值离得
-                            // 太远的问题由控件列定宽 + 右对齐解决（见
-                            // design::CTRL_COL_W），不靠把整页钉窄。
-                            // 正文继承设置根的统一主字号；只有说明、徽标、
-                            // 快捷键提示等次级信息在各自元素上显式缩小。
+                            .when(!form_page, |content| {
+                                content.px_5().pt(px(20.0)).pb(px(22.0))
+                            })
+                            .when(!form_page && !application_page, |content| {
+                                content.pt(px(28.0)).pb(px(30.0))
+                            })
+                            .when(mobile_page || self.active_section == 3, |content| content.p_0())
                             .overflow_y_scrollbar()
-                            // 这层 v_flex 不能省。`overflow_y_scrollbar` 不是
-                            // 就地加滚动条：它把本容器的样式 clone 到自己新建
-                            // 的外层 div，再把这层样式清空、只补 flex_1（见
-                            // gpui-component scroll/scrollable.rs）。于是真正
-                            // 承载正文的那层退回 gpui 默认的 Display::Block，
-                            // 各分组的 `w_full` 不再撑满，而是各自按内容取宽：
-                            // 2026-08-17 A/B 实测，去掉这层后预览组右缘停在
-                            // 1356 而主题组到 1762，一组一个宽度，控件既不贴左
-                            // 也不贴右。补一层竖向 flex 后分组走交叉轴 stretch
-                            // 取宽，症状消失。
-                            //
-                            // 行宽上限：控件贴的是这个上限的右边，不是窗口的右
-                            // 边。没有它时标签在最左、值在最右，1080px 宽的窗口
-                            // 里眼睛要横跨一整屏才能把"这一项"和"它现在是什么"
-                            // 配上，扫到第三行就串行。窗口再宽只是两侧留白变多。
+                            // Scrollable wraps the content in a block; the full-width flex
+                            // column keeps cards aligned when the window is resized.
                             .child(
                                 div()
+                                    .debug_selector(|| "settings-content-area".into())
                                     .w_full()
                                     .flex()
                                     .justify_center()
                                     .child(
                                         v_flex()
+                                            .debug_selector(|| "settings-content-column".into())
                                             .w_full()
-                                            .when(matches!(self.active_section, 4 | 9 | 10 | MOBILE_SECTION), |content| {
+                                            .when(form_page, |content| {
+                                                content.max_w(px(design::CONTENT_MAX_WIDTH))
+                                                    .px(px(design::CONTENT_PAD_X))
+                                                    .pt(px(design::CONTENT_PAD_TOP))
+                                                    .pb(px(design::CONTENT_PAD_BOTTOM))
+                                            })
+                                            .when(matches!(self.active_section, 4 | 9 | 10 | MOBILE_SECTION | PLUGINS_SECTION), |content| {
                                                 content.items_center()
                                             })
                                             .when(application_page, |content| content.max_w(px(960.0)))
@@ -1768,6 +1739,7 @@ impl Render for SettingsPane {
                     ),
             )
             .when_some(backup_drawer, |root, drawer| root.child(drawer))
+            .when_some(provider_drawer, |root, drawer| root.child(drawer))
             .when_some(ssh_editor_modal, |root, modal| root.child(modal))
             .when_some(appearance_picker_modal, |root, modal| root.child(modal))
             .when_some(theme_editor_modal, |root, modal| root.child(modal))

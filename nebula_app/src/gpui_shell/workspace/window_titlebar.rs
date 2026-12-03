@@ -1,4 +1,10 @@
 use super::*;
+use crate::gpui_shell::wallpaper::workspace_strip::WorkspaceStrip;
+use crate::{
+    gpui_shell::{settings_pane::SETTINGS_NAV_WIDTH, widgets::toolbar_button},
+    i18n::Message,
+    platform::window_chrome::TitleBarLayout,
+};
 
 fn title_bar_height(_density: nebula_settings::DensityName) -> f32 {
     // Content density must not compress the application chrome.
@@ -7,30 +13,44 @@ fn title_bar_height(_density: nebula_settings::DensityName) -> f32 {
 
 pub(super) fn effective_title_bar_height(
     density: nebula_settings::DensityName,
-    native_layout: Option<(f32, f32)>,
+    native_layout: Option<TitleBarLayout>,
 ) -> f32 {
-    native_layout.map_or_else(|| title_bar_height(density), |(height, _)| height)
+    native_layout.map_or_else(|| title_bar_height(density), |layout| layout.height)
 }
 
 /// Prepaint records the actual pane column before any titlebar paint runs. Keep
 /// this cell for the workspace lifetime, so resizing and panel animations do not
 /// allocate a new shared slot or duplicate the body's layout calculations.
-#[derive(Clone, Default)]
-pub(super) struct TitleBarBackground(Rc<std::cell::Cell<Option<Bounds<Pixels>>>>);
+#[derive(Clone)]
+pub(super) struct WindowBackdrop {
+    pane: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    pub(super) wallpaper: Entity<WorkspaceStrip>,
+}
 
-impl TitleBarBackground {
-    pub(super) fn record_pane(&self, bounds: Bounds<Pixels>) {
-        self.0.set(Some(bounds));
+impl WindowBackdrop {
+    pub(super) fn new(cx: &mut Context<NebulaWorkspace>) -> Self {
+        let wallpaper = cx.new(WorkspaceStrip::new);
+        cx.observe(&wallpaper, |_, _, cx| cx.notify()).detach();
+        Self { pane: Rc::default(), wallpaper }
     }
 
-    fn element(&self) -> gpui::Canvas<()> {
-        let pane_bounds = self.0.clone();
+    pub(super) fn record_pane(&self, bounds: Bounds<Pixels>) {
+        self.pane.set(Some(bounds));
+    }
+
+    fn element(&self, top_tabs: bool) -> gpui::Canvas<()> {
+        let pane_bounds = self.pane.clone();
         canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
                 let card = crate::gpui_shell::theme::PaneCardStyle::current(cx);
                 let shell = cx.theme().background;
-                let Some(pane) = pane_bounds.get().filter(|_| card.radius == 0.0) else {
+                let tabs = crate::gpui_shell::theme::tab_bar_background(cx);
+                if top_tabs && crate::gpui_shell::wallpaper::tab_bar_material_is_custom(cx) {
+                    window.paint_quad(fill(bounds, tabs));
+                    return;
+                }
+                let Some(pane) = pane_bounds.get() else {
                     window.paint_quad(fill(bounds, shell));
                     return;
                 };
@@ -38,12 +58,16 @@ impl TitleBarBackground {
                 let title_right = title_left + f32::from(bounds.size.width);
                 let pane_left = f32::from(pane.origin.x).clamp(title_left, title_right);
                 let pane_right = f32::from(pane.right()).clamp(pane_left, title_right);
-                let content = crate::gpui_shell::theme::card_content_bg(cx);
+                let content = if card.radius == 0.0 {
+                    crate::gpui_shell::theme::card_content_bg(cx)
+                } else {
+                    shell
+                };
 
                 // Adjacent bands receive alpha once. The actual pane bounds also
                 // account for a hidden sidebar and an open file tree.
                 for (left, right, color) in [
-                    (title_left, pane_left, shell),
+                    (title_left, pane_left, tabs),
                     (pane_left, pane_right, content),
                     (pane_right, title_right, shell),
                 ] {
@@ -126,7 +150,37 @@ fn system_decorated_toolbar(window: &mut Window, cx: &mut App) -> gpui::Stateful
         }))
 }
 
+/// 标题栏右侧工具组；右缘留白由平台层决定（见 `RIGHT_CONTROLS_INSET`）。
+pub(super) fn title_bar_right_controls() -> gpui::Div {
+    title_bar_panel_controls()
+        .flex_shrink_0()
+        .debug_selector(|| "titlebar-right-controls".into())
+        .gap(px(8.0))
+        .pr(px(crate::platform::window_chrome::RIGHT_CONTROLS_INSET))
+}
+
 impl NebulaWorkspace {
+    pub(super) fn render_terminal_find_button(
+        &self,
+        settings_active: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_component::button::Button {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let disabled = settings_active
+            || self.tabs.get(self.active).and_then(WorkspaceTab::focused_view).is_none();
+        toolbar_button("terminal-find", IconName::Search, disabled)
+            .debug_selector(|| "terminal-find".to_owned())
+            .aria_label(language.text(Message::TerminalReadingOpen))
+            .tooltip(language.text(Message::TerminalReadingShortcut))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.run_workspace_palette_action(
+                    WorkspacePaletteAction::TerminalReading { commands: false },
+                    window,
+                    cx,
+                );
+            }))
+    }
+
     pub(super) fn render_window_title_bar(
         &self,
         settings_active: bool,
@@ -136,41 +190,104 @@ impl NebulaWorkspace {
         let top_tabs = self.tabs_position == nebula_settings::TabsPositionName::Top;
         let native_layout = crate::platform::window_chrome::layout(window);
         let title_bar_height = effective_title_bar_height(self.density, native_layout);
-        let content = if top_tabs {
-            self.render_top_title_bar(settings_active, window, cx)
+        let align_with_native_controls =
+            native_layout.is_some_and(|layout| layout.native_controls_visible);
+        let left_inset = native_layout.map_or(12.0, |layout| layout.left_inset);
+        // The component adds .pl_3() to the inner drag area in full screen.
+        let fullscreen_inset =
+            if window.is_fullscreen() { f32::from(window.rem_size()) * 0.75 } else { 0.0 };
+        let fill = if crate::gpui_shell::wallpaper::native_underlay_active(cx)
+            && !crate::gpui_shell::wallpaper::tab_bar_material_is_custom(cx)
+        {
+            cx.theme().title_bar
         } else {
-            self.render_sidebar_title_bar(settings_active, cx)
+            gpui::transparent_black()
         };
-        // Ubuntu 的系统标题栏已包含窗口按钮，内部仅保留工具栏；客户端装饰仍使用原组件。
+        let content = if top_tabs {
+            self.render_top_title_bar(settings_active, align_with_native_controls, window, cx)
+        } else {
+            self.render_sidebar_title_bar(settings_active, left_inset + fullscreen_inset, cx)
+        };
+        // Ubuntu 等系统标题栏已包含窗口按钮，内部仅保留工具栏；客户端装饰仍使用原组件。
         let bar = if crate::platform::window_chrome::uses_system_title_bar(window) {
             system_decorated_toolbar(window, cx)
                 .h(px(title_bar_height))
-                .when(!settings_active, |bar| bar.bg(gpui::transparent_black()).border_b_0())
-                .when(settings_active, |bar| {
-                    bar.border_color(crate::gpui_shell::theme::settings_hairline(cx))
-                })
+                .when(!settings_active, |bar| bar.bg(fill).border_b_0())
+                .when(settings_active, |bar| bar.bg(gpui::transparent_black()).border_b_0())
                 .when(top_tabs, |bar| bar.pl(px(top_tabs::TOP_TAB_LEFT_INSET)))
+                .when(!top_tabs, |bar| bar.pl(px(left_inset)))
                 .child(content)
                 .into_any_element()
         } else {
             let bar = TitleBar::new()
+                .on_close_window(cx.listener(|workspace, _, window, cx| {
+                    // Linux 的客户端标题栏默认直接销毁窗口；必须复用系统关窗的会话与文档守卫。
+                    if workspace.should_close_window(window, cx) {
+                        window.remove_window();
+                    }
+                }))
                 .h(px(title_bar_height))
-                .when(!settings_active, |bar| bar.bg(gpui::transparent_black()).border_b_0())
-                .when(settings_active, |bar| {
-                    bar.border_b_1().border_color(crate::gpui_shell::theme::settings_hairline(cx))
+                .when(!settings_active, |bar| {
+                    // Explicit tab surfaces are painted once by TitleBarBackground.
+                    // Keep the pre-existing native-wallpaper path for inherited mode.
+                    bar.bg(fill).border_b_0()
                 })
+                .when(settings_active, |bar| bar.bg(gpui::transparent_black()).border_b_0())
                 .when(top_tabs && native_layout.is_none(), |bar| {
                     bar.pl(px(top_tabs::TOP_TAB_LEFT_INSET))
                 })
+                .when(!top_tabs, |bar| bar.pl(px(left_inset)))
                 .child(content);
-            // AppKit 控件及其位置继续由系统拥有，保留原有窗口控件布局。
-            let bar = if let Some((_, inset)) = native_layout { bar.pl(px(inset)) } else { bar };
+            // AppKit owns both the control group and its geometry. Read the live
+            // frames so system layout, resize and full-screen transitions agree.
+            let bar =
+                if let Some(layout) = native_layout { bar.pl(px(layout.left_inset)) } else { bar };
             bar.into_any_element()
         };
 
         title_bar_frame()
             .debug_selector(|| "workspace-titlebar".to_owned())
-            .when(!settings_active, |title| title.child(self.titlebar_background.element()))
+            .when(!settings_active, |title| title.child(self.window_backdrop.element(top_tabs)))
+            .when(settings_active, |title| {
+                let (sidebar_bg, content_bg) =
+                    crate::gpui_shell::theme::settings_surface_colors(cx);
+                let hairline = crate::gpui_shell::theme::settings_hairline(cx);
+                title.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .child(
+                            div()
+                                .debug_selector(|| "settings-sidebar-titlebar".to_owned())
+                                .w(px(SETTINGS_NAV_WIDTH))
+                                .flex_shrink_0()
+                                .bg(sidebar_bg),
+                        )
+                        .when(!cx.theme().is_dark(), |title| {
+                            title.child(
+                                div()
+                                    .debug_selector(|| "settings-titlebar-divider".to_owned())
+                                    .w(px(1.0))
+                                    .flex_shrink_0()
+                                    .bg(hairline),
+                            )
+                        })
+                        .child(div().flex_1().min_w_0().bg(content_bg).when(!top_tabs, |title| {
+                            title
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(
+                                    crate::gpui_shell::config::ui_language(cx)
+                                        .text(Message::CommonSettings),
+                                )
+                        })),
+                )
+            })
             .child(bar)
     }
 }
@@ -183,6 +300,57 @@ mod tests {
         Root, WindowExt,
         text::{TextView, TextViewState},
     };
+
+    #[gpui::test]
+    fn terminal_find_precedes_command_manager_in_both_tab_layouts(cx: &mut TestAppContext) {
+        use crate::gpui_shell::workspace::windowing;
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::gpui_shell::scientific_render::init(cx);
+            super::super::init(cx);
+            windowing::initialize(cx, crate::runtime_api::RuntimeHub::new());
+        });
+        let mut workspace = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                NebulaWorkspace::new(
+                    window,
+                    None,
+                    None,
+                    1,
+                    crate::runtime_api::RuntimeHub::new(),
+                    windowing::WorkspaceStartup::Empty,
+                    windowing::WindowRole::Regular,
+                    cx,
+                )
+            });
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workspace = workspace.unwrap();
+        window.simulate_resize(gpui::size(px(1200.0), px(800.0)));
+        for position in
+            [nebula_settings::TabsPositionName::Sidebar, nebula_settings::TabsPositionName::Top]
+        {
+            window.update(|window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.tabs_position = position;
+                    cx.notify();
+                });
+                window.draw(cx).clear(cx);
+            });
+            let find = window.debug_bounds("terminal-find").unwrap();
+            let commands = window.debug_bounds("command-manager-toggle").unwrap();
+            assert!(find.right() < commands.left(), "{position:?}");
+            let controls = window.debug_bounds("titlebar-right-controls").unwrap();
+            let last_button = window.debug_bounds("toggle-right-sidebar").unwrap();
+            assert_eq!(
+                controls.right() - last_button.right(),
+                px(crate::platform::window_chrome::RIGHT_CONTROLS_INSET),
+                "{position:?}: toolbar actions keep their gap before the native controls"
+            );
+        }
+    }
 
     struct DocumentWindow(Entity<TextViewState>);
 
@@ -228,7 +396,7 @@ mod tests {
 
 #[cfg(test)]
 mod density_tests {
-    use super::{effective_title_bar_height, title_bar_height};
+    use super::{TitleBarLayout, effective_title_bar_height, title_bar_height};
     use nebula_settings::DensityName;
 
     #[test]
@@ -237,7 +405,9 @@ mod density_tests {
         assert_eq!(title_bar_height(DensityName::Compact), 48.0);
         assert_eq!(effective_title_bar_height(DensityName::Standard, None), 48.0);
         assert_eq!(effective_title_bar_height(DensityName::Compact, None), 48.0);
-        assert_eq!(effective_title_bar_height(DensityName::Compact, Some((34.0, 7.0))), 34.0);
+        let native =
+            TitleBarLayout { height: 34.0, left_inset: 7.0, native_controls_visible: true };
+        assert_eq!(effective_title_bar_height(DensityName::Compact, Some(native)), 34.0);
         assert!(title_bar_height(DensityName::Compact) >= 32.0 + 2.0 * 4.0);
     }
 }

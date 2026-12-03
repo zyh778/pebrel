@@ -258,9 +258,9 @@ pub(crate) fn build_runtime_sequence_for_program(
         && modifiers.shift
         && !modifiers.control
         && !modifiers.alt
-        && shift_enter_as_lf(program, mode)
+        && let Some(sequence) = shift_enter_compatibility(program, mode)
     {
-        return vec![b'\n'; usize::from(repeat)];
+        return sequence.repeat(usize::from(repeat));
     }
     build_runtime_sequence(key, modifiers, repeat, mode)
 }
@@ -323,6 +323,17 @@ pub(crate) fn build_runtime_codex_submission(text: &str, mode: TermMode) -> Vec<
         } else {
             bytes.extend_from_slice(text.as_bytes());
         }
+        bytes.extend(build_runtime_sequence(RuntimeKey::Right, Default::default(), 1, mode));
+    }
+    bytes.extend(build_runtime_sequence(RuntimeKey::Enter, Default::default(), 1, mode));
+    bytes
+}
+
+/// Commit echoed runtime text. Claude also buffers a fresh paste; a non-text
+/// boundary must precede Enter so that Enter cannot become pasted content.
+pub(crate) fn build_runtime_deferred_submission(program: Option<&str>, mode: TermMode) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if program == Some("claude") {
         bytes.extend(build_runtime_sequence(RuntimeKey::Right, Default::default(), 1, mode));
     }
     bytes.extend(build_runtime_sequence(RuntimeKey::Enter, Default::default(), 1, mode));
@@ -566,13 +577,23 @@ pub(crate) fn use_win32_input_mode(mode: TermMode) -> bool {
 /// protocol. Claude enables CSI-u only for a terminal-name allowlist (including
 /// WT); unknown terminals use its LF newline binding. ConPTY translates a native
 /// Shift+Return record to CR for byte readers, even when UnicodeChar is LF.
+/// CodeBuddy's own terminal setup maps Shift+Enter to ESC CR. ConPTY's 9001
+/// announcement describes its host input, not this byte reader's capabilities.
 /// Keep native records for other Windows readers (Codex and PSReadLine).
-pub(crate) fn shift_enter_as_lf(program: Option<&str>, mode: TermMode) -> bool {
-    !mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL)
-        && (!cfg!(windows)
-            || !use_win32_input_mode(mode)
-            || program.and_then(crate::ai_agents::AgentKind::parse)
-                == Some(crate::ai_agents::AgentKind::Claude))
+pub(crate) fn shift_enter_compatibility(
+    program: Option<&str>,
+    mode: TermMode,
+) -> Option<&'static [u8]> {
+    use crate::ai_agents::AgentKind;
+    if mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL) {
+        return None;
+    }
+    match program.and_then(AgentKind::parse) {
+        Some(AgentKind::CodeBuddy) => Some(b"\x1b\r"),
+        Some(AgentKind::Claude) => Some(b"\n"),
+        _ if cfg!(windows) && use_win32_input_mode(mode) => None,
+        _ => Some(b"\n"),
+    }
 }
 
 /// Synthesize key-up sequences for modifiers still held when the window loses
@@ -1187,6 +1208,42 @@ mod vt_tests {
     }
 
     #[test]
+    fn codebuddy_runtime_newline_uses_its_documented_terminal_binding() {
+        let shift = RuntimeKeyModifiers { shift: true, ..Default::default() };
+        for program in ["codebuddy", "cbc", "codebuddy-code", "codebuddy-lowmem"] {
+            for mode in [TermMode::empty(), TermMode::WIN32_INPUT_MODE] {
+                for repeat in [0, 1, 2] {
+                    assert_eq!(
+                        build_runtime_sequence_for_program(
+                            RuntimeKey::Enter,
+                            shift,
+                            repeat,
+                            mode,
+                            Some(program),
+                        ),
+                        b"\x1b\r".repeat(usize::from(repeat)),
+                    );
+                }
+            }
+            for mode in [
+                TermMode::DISAMBIGUATE_ESC_CODES,
+                TermMode::WIN32_INPUT_MODE | TermMode::REPORT_ALL_KEYS_AS_ESC,
+            ] {
+                assert_eq!(
+                    build_runtime_sequence_for_program(
+                        RuntimeKey::Enter,
+                        shift,
+                        1,
+                        mode,
+                        Some(program),
+                    ),
+                    build_runtime_sequence(RuntimeKey::Enter, shift, 1, mode),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn runtime_ctrl_letter_uses_c0_or_kitty_without_printable_text() {
         let modifiers = RuntimeKeyModifiers { control: true, ..Default::default() };
         assert_eq!(
@@ -1233,6 +1290,38 @@ mod vt_tests {
             build_runtime_codex_submission("prompt", TermMode::APP_CURSOR),
             b"prompt\x1bOC\r",
         );
+    }
+
+    #[test]
+    fn runtime_submission_claude_deferred_boundary_preserves_other_programs() {
+        assert_eq!(
+            build_runtime_deferred_submission(Some("claude"), TermMode::empty()),
+            b"\x1b[C\r"
+        );
+        assert_eq!(
+            build_runtime_deferred_submission(Some("claude"), TermMode::APP_CURSOR),
+            b"\x1bOC\r"
+        );
+        assert_eq!(
+            build_runtime_deferred_submission(Some("claude"), TermMode::DISAMBIGUATE_ESC_CODES),
+            b"\x1b[C\x1b[13u"
+        );
+        for program in [None, Some("bash"), Some("opencode")] {
+            assert_eq!(build_runtime_deferred_submission(program, TermMode::empty()), b"\r");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn runtime_submission_claude_native_boundary_has_one_enter_press() {
+        let bytes = build_runtime_deferred_submission(Some("claude"), TermMode::WIN32_INPUT_MODE);
+        let sequence = String::from_utf8(bytes).unwrap();
+        let records: Vec<_> = sequence.split_inclusive('_').collect();
+        assert_eq!(records.len(), 4, "Right press/release then Enter press/release");
+        assert!(records[0].starts_with("\x1b[39;"));
+        assert!(records[1].starts_with("\x1b[39;"));
+        assert!(records[2].starts_with("\x1b[13;"));
+        assert!(records[3].starts_with("\x1b[13;"));
     }
 
     #[test]

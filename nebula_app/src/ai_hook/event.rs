@@ -1,6 +1,7 @@
 //! Normalized provider facts. No terminal scanning, I/O or pane mutation.
 
 use super::payload::{MESSAGE_MAX_CHARS, truncate};
+use super::protocol::claude_style;
 
 /// What a lifecycle event means for the pane's turn state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,11 +104,20 @@ pub fn capabilities_for(source: &str) -> AiHookCapabilities {
             bridge_sequence: false,
             serialized_delivery: false,
         },
-        "cursor" => AiHookCapabilities {
+        // Claude Code's lifecycle and attention contract without its background-task payload.
+        source if claude_style(source) => AiHookCapabilities {
+            lifecycle: true,
+            attention_events: true,
+            attention_context: true,
+            background_tasks: false,
+            bridge_sequence: false,
+            serialized_delivery: false,
+        },
+        "cursor" | "antigravity" => AiHookCapabilities {
             lifecycle: true,
             attention_events: false,
             attention_context: false,
-            background_tasks: false,
+            background_tasks: source == "antigravity",
             bridge_sequence: false,
             serialized_delivery: false,
         },
@@ -139,6 +149,8 @@ pub enum AiPermissionMode {
     BypassPermissions,
     /// 只读规划，不落盘。
     Plan,
+    Auto,
+    DontAsk,
 }
 
 impl AiPermissionMode {
@@ -152,14 +164,27 @@ impl AiPermissionMode {
             "acceptEdits" | "accept_edits" => Some(Self::AcceptEdits),
             "bypassPermissions" | "bypass_permissions" => Some(Self::BypassPermissions),
             "plan" => Some(Self::Plan),
+            "auto" => Some(Self::Auto),
+            "dontAsk" => Some(Self::DontAsk),
             _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::BypassPermissions => "bypassPermissions",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+            Self::DontAsk => "dontAsk",
         }
     }
 
     /// 这一档会不会产生权限请求。用来判断一个没有明确类型的通知该不该被解释
     /// 成「等你批准」。
     pub fn can_ask_for_permission(self) -> bool {
-        !matches!(self, Self::BypassPermissions)
+        !matches!(self, Self::BypassPermissions | Self::DontAsk)
     }
 }
 
@@ -255,6 +280,8 @@ pub struct AiHookEvent {
     /// Identity supplied by our bridge on an authenticated SSH channel. Kept
     /// separate from local kernel PIDs; never used for host process queries.
     pub(crate) remote_process: Option<String>,
+    /// Authenticated remote pane/foreground/connection scope, never provider JSON.
+    pub(crate) remote_context: Option<String>,
     pub(crate) turn_id: Option<String>,
     /// Compaction starts hooks inside an existing turn; it is not an idle edge.
     pub(crate) session_compacted: bool,

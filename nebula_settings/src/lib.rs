@@ -15,6 +15,9 @@
 
 use std::collections::HashMap;
 
+mod command_history;
+mod config_defaults;
+pub use config_defaults::{UiValueKind, install_config_defaults, ui_value_kind};
 mod agent_hooks;
 pub use agent_hooks::AgentHook;
 mod app_icon;
@@ -27,6 +30,10 @@ mod terminal_effects;
 pub use terminal_effects::{EffectAnimation, TerminalEffects};
 mod completion;
 pub use completion::{CompletionStyleName, DEFAULT_AI_COMPLETION};
+mod shader_parameters;
+pub use shader_parameters::ShaderTiming;
+mod tab_bar_material;
+pub use tab_bar_material::TabBarMaterial;
 mod cursor_motion;
 mod custom_theme;
 pub use cursor_motion::CursorMotion;
@@ -38,14 +45,20 @@ pub use custom_theme::{
 mod language;
 mod ligatures;
 pub use ligatures::Ligatures;
+mod text_antialiasing;
+pub use text_antialiasing::TextAntialiasing;
 mod notifications;
 pub use notifications::NotificationDuration;
+mod prompt_suggestions;
+pub use prompt_suggestions::PromptSuggestions;
 mod quick_terminal;
 mod scrolling;
 pub use scrolling::{
     DEFAULT_SCROLL_SPEED, DEFAULT_SCROLLBACK_LINES, MAX_SCROLL_SPEED, MIN_SCROLL_SPEED,
     SCROLL_SPEED_STEP, SCROLLBACK_VALUES, ScrollbarVisibility, normalize_scroll_speed,
 };
+mod tab_sleep;
+pub use tab_sleep::TabSleep;
 mod themes;
 pub use language::{LanguageInfo, LanguagePref};
 pub use quick_terminal::{QuickTerminalMode, QuickTerminalSize};
@@ -55,27 +68,38 @@ pub use reset::restore_default_settings;
 mod paths;
 pub use paths::{
     canonical_data_file_name, is_migration_artifact, legacy_data_file_name, migrate_legacy_data,
-    settings_dir, settings_path,
+    settings_dir, settings_dir_override, settings_path,
 };
 
 /// `nebula_settings.txt` 的键值视图。行格式 `key=value`；键大小写不敏感，
 /// 值两端修剪；空值视为未设置。
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RawSettings {
     values: HashMap<String, String>,
 }
 
 impl RawSettings {
     pub fn load() -> Self {
-        Self::try_load().unwrap_or_default()
+        Self::try_load().unwrap_or_else(|_| config_defaults::apply(Self::default()))
     }
 
     /// 安装/卸载等授权路径不能把读取失败当成默认开启。
     pub fn try_load() -> std::io::Result<Self> {
-        match std::fs::read_to_string(settings_path()) {
+        let saved = match std::fs::read_to_string(settings_path()) {
             Ok(text) => Ok(Self::from_text(&text)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
+        }?;
+        Ok(config_defaults::apply(saved))
+    }
+
+    /// Already-decoded scalar preferences from the application configuration adapter.
+    pub fn from_values(values: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self {
+            values: values
+                .into_iter()
+                .map(|(key, value)| (key.to_ascii_lowercase(), value))
+                .collect(),
         }
     }
 
@@ -929,6 +953,7 @@ pub struct RuntimeSettings {
     pub ctrl_wheel_font_zoom: bool,
     /// Enabled by default; explicit theme mode follows the selected theme.
     pub ligatures: Ligatures,
+    pub text_antialiasing: TextAntialiasing,
     pub cursor_shape: Option<CursorShapeName>,
     pub cursor_blink: Option<bool>,
     pub cursor_motion: CursorMotion,
@@ -946,6 +971,8 @@ pub struct RuntimeSettings {
     pub multiline_paste_confirm: bool,
     /// 标签页关闭按钮（叉号）是否渲染：关 = 不渲染，仍可用中键关闭。
     pub tab_close_visible: bool,
+    /// Keep the automatic tab title on the local directory or SSH destination.
+    pub static_tab_titles: bool,
     /// 新建本地终端是否把 Windows 系统代理写入代理环境变量。自定义代理地址
     /// 不看这个开关：网络页填了地址就会写入新终端。默认关。已打开的会话不改。
     pub terminal_proxy: bool,
@@ -963,6 +990,7 @@ pub struct RuntimeSettings {
     pub ai_completion: bool,
     pub accept: AcceptKeyName,
     pub completion_style: CompletionStyleName,
+    pub prompt_suggestions: PromptSuggestions,
     /// 全宽字形（CJK 等）bold run 用 Regular 字形（粗体提亮不加粗）。
     pub cjk_bold_regular: bool,
     pub tabs_position: TabsPositionName,
@@ -988,6 +1016,7 @@ pub struct RuntimeSettings {
     /// Optional background package download; never grants install permission.
     pub auto_download_updates: bool,
     pub keep_session: bool,
+    pub tab_sleep: TabSleep,
     /// Start the first window hidden when a system tray is available and enabled.
     pub silent_start: bool,
     pub restore_session: bool,
@@ -996,6 +1025,8 @@ pub struct RuntimeSettings {
     pub tray: bool,
     pub blur: BlurModeName,
     pub opacity: f32,
+    /// File-only overrides shared by sidebar and top tab layouts.
+    pub tab_bar_material: TabBarMaterial,
     /// Whether the corresponding material value was explicitly present in
     /// `nebula_settings.txt`. Theme defaults may fill an absent value, while
     /// an explicit user value (including `none` or `1.0`) remains authoritative.
@@ -1065,6 +1096,7 @@ pub struct ThemeCardGeometry {
 
 /// 旧壳默认快速终端热键。
 pub const DEFAULT_QUICK_TERMINAL_HOTKEY: &str = "ctrl+`";
+pub const DEFAULT_BACKGROUND_IMAGE_OPACITY: f32 = 0.38;
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 230.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = 170.0;
 pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
@@ -1128,6 +1160,10 @@ impl RuntimeSettings {
                 .value("ligatures")
                 .and_then(Ligatures::from_settings)
                 .unwrap_or_default(),
+            text_antialiasing: raw
+                .value(TextAntialiasing::KEY)
+                .and_then(TextAntialiasing::from_settings)
+                .unwrap_or_default(),
             cursor_shape: raw.value("cursor_shape").and_then(CursorShapeName::from_settings),
             cursor_blink: raw.bool_on("cursor_blink"),
             cursor_motion: raw
@@ -1143,6 +1179,7 @@ impl RuntimeSettings {
             dim_inactive_panes: raw.bool_on("dim_inactive_panes").unwrap_or(true),
             multiline_paste_confirm: raw.bool_on("multiline_paste_confirm").unwrap_or(true),
             tab_close_visible: raw.bool_on("tab_close_visible").unwrap_or(true),
+            static_tab_titles: raw.bool_on("static_tab_titles").unwrap_or(false),
             terminal_proxy: raw.bool_on("terminal_proxy").unwrap_or(false),
             refresh_environment: raw.bool_on("refresh_environment").unwrap_or(true),
             powerline: raw.bool_on("powerline").unwrap_or(true),
@@ -1155,6 +1192,7 @@ impl RuntimeSettings {
                 .value("completion_style")
                 .and_then(CompletionStyleName::from_settings)
                 .unwrap_or_default(),
+            prompt_suggestions: PromptSuggestions::from_raw(raw),
             cjk_bold_regular: raw.bool_on("cjk_bold_regular").unwrap_or(true),
             tabs_position: raw
                 .value("tabs_position")
@@ -1191,12 +1229,14 @@ impl RuntimeSettings {
             auto_check_updates: raw.bool_on("auto_check_updates").unwrap_or(true),
             auto_download_updates: raw.bool_on("auto_download_updates").unwrap_or(false),
             keep_session: raw.bool_on("keep_session").unwrap_or(false),
+            tab_sleep: TabSleep::from_raw(raw),
             silent_start: raw.bool_on("silent_start").unwrap_or(false),
             restore_session: raw.bool_on("restore_session").unwrap_or(true),
             resume_ai: raw.bool_on("resume_ai").unwrap_or(true),
             tray: raw.bool_on("tray").unwrap_or(true),
             blur,
             opacity,
+            tab_bar_material: TabBarMaterial::from_raw(raw),
             opacity_explicit,
             blur_explicit,
             background: raw.value("background").and_then(parse_hex_rgb),
@@ -1215,7 +1255,7 @@ impl RuntimeSettings {
             background_image_opacity: raw
                 .f32("background_image_opacity")
                 .map(|o| o.clamp(0.0, 1.0))
-                .unwrap_or(0.38),
+                .unwrap_or(DEFAULT_BACKGROUND_IMAGE_OPACITY),
             background_image_fit: raw.value("background_image_fit").map(str::to_owned),
             background_image_alignment: raw.value("background_image_alignment").map(str::to_owned),
             background_image_cover_chrome: raw
@@ -1447,6 +1487,7 @@ mod tests {
              copy_on_select=1\n\
              multiline_paste_confirm=0\n\
              tab_close_visible=0\n\
+             static_tab_titles=1\n\
              bell=audible\n\
              cjk_bold_regular=1\n\
              tabs_position=top\n\
@@ -1488,6 +1529,7 @@ mod tests {
         assert!(settings.copy_on_select);
         assert!(!settings.multiline_paste_confirm);
         assert!(!settings.tab_close_visible);
+        assert!(settings.static_tab_titles, "static_tab_titles=1 固定标签标题为目录名");
         assert_eq!(settings.bell, BellModeName::Audible);
         assert!(!settings.powerline);
         assert_eq!(settings.shell.as_deref(), Some("pwsh"));
@@ -1532,6 +1574,7 @@ mod tests {
         assert!(!settings.copy_on_select);
         assert!(settings.multiline_paste_confirm, "多行粘贴确认默认开（上游兼容）");
         assert!(settings.tab_close_visible, "标签关闭按钮默认可见（上游兼容）");
+        assert!(!settings.static_tab_titles, "标签标题默认跟随 AI 任务标题（上游行为）");
         assert!(!settings.terminal_proxy, "终端网络代理上游默认关（兼容）");
         assert!(settings.powerline);
         assert!(settings.ghost);

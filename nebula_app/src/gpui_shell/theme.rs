@@ -1,11 +1,13 @@
 mod transition;
 pub(crate) use transition::ThemeTransition;
 
-use gpui::{App, Bounds, Hsla, Pixels, Rgba as GpuiRgba, Window, fill, hsla, point, px, size};
+use gpui::{
+    App, Bounds, Hsla, Pixels, Rgba as GpuiRgba, Styled, Window, fill, hsla, point, px, size,
+};
 use gpui_component::{ActiveTheme as _, Theme, ThemeMode};
 
 use crate::display::color::Rgb;
-use crate::display::ui::theme::NebulaTheme;
+use crate::display::ui::theme::{NebulaTheme, Skin};
 use crate::renderer::ui::Rgba;
 use nebula_settings::ThemeName;
 
@@ -26,7 +28,14 @@ pub(crate) fn code_block_background(cx: &App) -> Hsla {
     let base =
         cx.try_global::<DocumentColors>().map_or(cx.theme().background, |colors| colors.background);
     // Code keeps the document palette, with a distinct surface in either mode.
-    base.blend(cx.theme().foreground.opacity(if cx.theme().is_dark() { 0.08 } else { 0.045 }))
+    base.blend(cx.theme().foreground.opacity(if cx.theme().is_dark() { 0.075 } else { 0.055 }))
+}
+
+pub(crate) fn inline_code_background(cx: &App) -> Hsla {
+    let base =
+        cx.try_global::<DocumentColors>().map_or(cx.theme().background, |colors| colors.background);
+    // 行内标记比大代码块略实，但继续使用文档色系，避免白纸上的生硬方块。
+    base.blend(cx.theme().foreground.opacity(if cx.theme().is_dark() { 0.12 } else { 0.075 }))
 }
 
 pub(crate) fn code_block_foreground(cx: &App) -> Hsla {
@@ -137,10 +146,8 @@ pub(crate) fn faint_ink(cx: &App) -> Hsla {
     ink(resolved_skin(cx).ink_faint)
 }
 
-/// 侧栏运行 spinner 的两端颜色，逐字复用旧壳 `draw_chrome` 的底色裁定：
-/// hairline / ink_dim 先与该 Tab 行的真实不透明底色合成。环由大量相交小圆
-/// 铺成；若直接交给 GPUI 用半透明 hairline 叠画，交叠处会变深，看起来像
-/// 一圈模糊珠子而不是连续圆环。
+/// 运行态圆环的轨道和旋转弧共用语义色；先与 Tab 行底色合成，
+/// 轨道与弧重叠时不会重复积累透明度，深浅主题都保持中性对比。
 pub(crate) fn sidebar_spinner_colors(cx: &App, active: bool) -> (GpuiRgba, GpuiRgba) {
     let palette = resolved_palette(cx);
     let sk = resolved_skin(cx);
@@ -320,15 +327,14 @@ pub fn card_shadow(cx: &App) -> gpui::BoxShadow {
     }
 }
 
-/// 卡内容层底色 = 当前生效的终端背景。终端 tab 之外的卡内容（设置页）
-/// 也用它，让每个 tab 都读作同一张浮在壳上的圆角卡。带窗口透明度
-/// （与终端元素的默认背景同 alpha，透明窗口下整卡一致）。
+/// 终端卡底色使用当前生效的终端背景，并应用窗口背景不透明度。
+/// 设置页通过 `settings_content_bg` 保留主题面板色，复用同一份 alpha。
 pub fn card_content_bg(cx: &App) -> Hsla {
     let mut bg: Hsla = cx
         .try_global::<crate::gpui_shell::config::Settings>()
         .map(|s| s.palette.background.into())
         .unwrap_or_else(|| cx.theme().background);
-    bg.a *= crate::gpui_shell::wallpaper::chrome_surface_opacity(cx);
+    bg.a *= crate::gpui_shell::wallpaper::card_surface_opacity(cx);
     bg
 }
 
@@ -406,9 +412,148 @@ pub fn paint_shell_around_card(
     }
 }
 
-/// 旧壳设置页使用不透明 `Skin.panel`，不让终端壁纸穿透设置内容。
+/// 设置页正文与终端卡共用背景不透明度；背景只由 workspace 卡容器绘制。
+pub(crate) fn settings_content_bg(cx: &App) -> Hsla {
+    let mut bg = settings_panel_bg(cx);
+    bg.a *= crate::gpui_shell::wallpaper::card_surface_opacity(cx);
+    bg
+}
+
+/// 弹窗和控件的实色底，独立于正文不透明度以保持可读性。
 pub fn settings_panel_bg(cx: &App) -> Hsla {
     solid(resolved_skin(cx).panel)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GlassSurface {
+    fill: Hsla,
+    border: Hsla,
+    sheen: Hsla,
+}
+
+impl GlassSurface {
+    fn selection(accent: Hsla) -> Self {
+        let sheen = accent.blend(gpui::white().opacity(0.76)).opacity(0.18);
+        Self { fill: accent.opacity(0.17), border: accent.opacity(0.40), sheen }
+    }
+
+    pub(super) fn apply<E: Styled>(self, element: E) -> E {
+        element.border_1().border_color(self.border).bg(self.background(0.045))
+    }
+
+    pub(super) fn reserve<E: Styled>(self, element: E) -> E {
+        element.border_1().border_color(gpui::transparent_black())
+    }
+
+    fn background(self, edge: f32) -> gpui::Background {
+        gpui::linear_gradient(
+            180.0,
+            gpui::linear_color_stop(glass_over(self.fill, self.sheen), 0.0),
+            gpui::linear_color_stop(self.fill, edge),
+        )
+    }
+}
+
+fn glass_over(base: Hsla, sheen: Hsla) -> Hsla {
+    let mut base = GpuiRgba::from(base);
+    let sheen = GpuiRgba::from(sheen);
+    let alpha = base.a * (1.0 - sheen.a) + sheen.a;
+    let mix = |a, b| (a * base.a * (1.0 - sheen.a) + b * sheen.a) / alpha;
+    base = GpuiRgba {
+        r: mix(base.r, sheen.r),
+        g: mix(base.g, sheen.g),
+        b: mix(base.b, sheen.b),
+        a: alpha,
+    };
+    base.into()
+}
+
+pub(super) fn selection_glass(cx: &App) -> Option<GlassSurface> {
+    let theme = cx.theme();
+    theme.is_dark().then(|| GlassSurface::selection(theme.primary))
+}
+
+pub(super) fn selected_glass<E: Styled>(element: E, cx: &App) -> E {
+    if let Some(glass) = selection_glass(cx) { glass.apply(element) } else { element }
+}
+
+pub(super) fn settings_segment_glass(cx: &App) -> Option<GlassSurface> {
+    cx.theme().is_dark().then(|| {
+        let white = gpui::white();
+        GlassSurface {
+            fill: white.opacity(0.13),
+            border: white.opacity(0.10),
+            sheen: white.opacity(0.18),
+        }
+    })
+}
+
+pub(super) fn settings_card(element: gpui::Div, cx: &App) -> gpui::Div {
+    let skin = resolved_skin(cx);
+    if skin.is_light {
+        return element;
+    }
+    let mut fill = solid(skin.panel);
+    let backdrop = crate::gpui_shell::wallpaper::settings_wallpaper_visible(cx);
+    fill.l += (1.0 - fill.l) * 0.035;
+    fill.a = if backdrop { 0.50 } else { 1.0 };
+    let glass = GlassSurface {
+        fill,
+        border: gpui::white().opacity(0.10),
+        sheen: GlassSurface::selection(ink(skin.accent)).sheen,
+    };
+    element.rounded(px(12.0)).border_1().border_color(glass.border).bg(glass.background(0.009))
+}
+
+pub(super) fn settings_surface_colors(cx: &App) -> (Hsla, Hsla) {
+    let skin = resolved_skin(cx);
+    let has_wallpaper = crate::gpui_shell::wallpaper::settings_wallpaper_visible(cx);
+    let (mut sidebar, mut content) =
+        settings_surfaces(solid(skin.panel), skin.is_light, has_wallpaper);
+    if !has_wallpaper {
+        content.a = settings_content_bg(cx).a;
+        sidebar.a = content.a;
+    }
+    (sidebar, content)
+}
+
+fn settings_surfaces(mut content: Hsla, is_light: bool, has_wallpaper: bool) -> (Hsla, Hsla) {
+    // Match the prototype's roughly 8/255 (dark) and 9/255 (light) difference
+    // on Nord while preserving the tint of the active theme, including custom ones.
+    content.l = content.l.max(0.04);
+    let mut sidebar = content;
+    sidebar.l *= if is_light { 0.96 } else { 0.84 };
+    if has_wallpaper {
+        if is_light {
+            // Keep the light sidebar milky and let more of the image show through the body.
+            sidebar.l += (1.0 - sidebar.l) * 0.60;
+            sidebar.a = 0.68;
+            content.a = 0.44;
+        } else {
+            sidebar.l *= 0.68;
+            content.l *= 0.78;
+            sidebar.a = 0.28;
+            content.a = 0.0;
+        }
+    }
+    (sidebar, content)
+}
+
+pub(super) fn settings_wallpaper_header_fade(cx: &App) -> gpui::Background {
+    let skin = resolved_skin(cx);
+    let mut tint = solid(skin.panel);
+    if skin.is_light {
+        tint.l += (1.0 - tint.l) * 0.32;
+        tint.a = 0.78;
+    } else {
+        tint.l *= 0.40;
+        tint.a = 0.50;
+    }
+    gpui::linear_gradient(
+        180.0,
+        gpui::linear_color_stop(tint, 0.0),
+        gpui::linear_color_stop(tint.opacity(0.0), 1.0),
+    )
 }
 
 /// Terminal completion colors are derived from the active Nebula skin. The
@@ -471,28 +616,7 @@ pub(crate) fn completion_colors(cx: &App, _term_bg: GpuiRgba) -> CompletionColor
     }
 }
 
-/// 设置页悬停/选中水洗与旧壳 `settings_skin` 同源：使用当前主题 accent，
-/// 深浅主题分别控制透明度。通用 chrome hover 仍保持中性，两种语义不混用。
-/// 设置页"这一项我改过"的标记色。
-///
-/// 不复用 accent：那是给按钮和选中底用的，饱和度是按"要被点"调的。这里只
-/// 需要在一条 2px 的细线上被扫到，高饱和的紫在深底上会发光振动，细元素尤其
-/// 明显——那就是"刺眼"的来源。所以**降饱和、保亮度**：可辨来自亮度差，刺眼
-/// 来自饱和度，两者可以拆开。
-pub fn settings_mark(cx: &App) -> Hsla {
-    if resolved_skin(cx).is_light {
-        // 浅色底上要更暗才看得见，同样压饱和。
-        hsla(250.0 / 360.0, 0.40, 0.47, 1.0)
-    } else {
-        hsla(250.0 / 360.0, 0.36, 0.71, 1.0)
-    }
-}
-
-/// 设置页的结构分割线（导航↔内容、页头↔正文）。
-///
-/// 比行左侧轨道更淡：轨道在说"这几行是一组"，是内容的一部分；这条线只是
-/// 在说"这是两个区"，属于容器。两者同色同粗的话，画面上就出现两条同等分量
-/// 的线在争同一件事的解释权。
+/// 设置页导航与分组卡内的细分隔线。
 pub fn settings_hairline(cx: &App) -> Hsla {
     let sk = resolved_skin(cx);
     // 浅色底上黑线比深色底上白线更"重"（同 alpha 视觉对比更高），所以浅色
@@ -506,10 +630,24 @@ pub fn settings_hairline(cx: &App) -> Hsla {
 /// a dark outline makes the control look stuck. Keyboard navigation keeps the
 /// accent ring; pointer interaction folds the ring into the normal input line.
 pub fn sync_component_focus_ring(window: &Window, cx: &mut App) {
-    let ring = if window.last_input_was_keyboard() { cx.theme().link } else { cx.theme().input };
+    sync_component_focus_ring_for_input(window.last_input_was_keyboard(), cx);
+}
+
+fn sync_component_focus_ring_for_input(last_input_was_keyboard: bool, cx: &mut App) {
+    let ring = if last_input_was_keyboard { cx.theme().link } else { cx.theme().input };
+    // GPUI 的 global_mut 即使写回相同颜色也会通知观察者；动画帧不应重复广播主题变化。
+    if cx.theme().ring == ring {
+        return;
+    }
     Theme::global_mut(cx).ring = ring;
 }
 
+/// 中性悬停色用于次要操作，强调色留给选中、开启和焦点。
+pub(super) fn neutral_hover(cx: &App) -> Hsla {
+    ink(resolved_skin(cx).ink).opacity(0.05)
+}
+
+/// 设置页悬停与选中使用当前主题的强调色。
 pub fn settings_hover_bg(cx: &App, strong: bool) -> Hsla {
     let sk = resolved_skin(cx);
     let (hover_alpha, strong_alpha) = if sk.is_light { (10, 18) } else { (30, 46) };
@@ -517,11 +655,149 @@ pub fn settings_hover_bg(cx: &App, strong: bool) -> Hsla {
     wash(Rgba::new(sk.accent.r, sk.accent.g, sk.accent.b, alpha))
 }
 
+// ── 表面层级 ────────────────────────────────────────────────────────────
+//
+// 选中行与设置分组卡各有自己的表面层；设置导航与正文共用底色。
+// 深色只用明度阶梯区分表面；浅色的选中行、分组卡和浮层使用轻阴影。
+
+/// 浮起面，用于选中项等小面积表面。
+pub fn raised_fill(cx: &App) -> Hsla {
+    raised_fill_for_skin(resolved_skin(cx))
+}
+
+fn raised_fill_for_skin(sk: Skin) -> Hsla {
+    let base = solid(sk.panel);
+    base.blend(hsla(0.0, 0.0, 1.0, if sk.is_light { 0.86 } else { 0.065 }))
+}
+
+/// 设置卡片借用当前主题的中性色阶，独立于选中与焦点色。
+pub(super) fn settings_card_fill(cx: &App) -> Hsla {
+    settings_card_fill_for_theme(&resolved_theme(cx))
+}
+
+fn settings_card_fill_for_theme(theme: &ResolvedTheme) -> Hsla {
+    let sk = theme.skin();
+    if sk.is_light {
+        return raised_fill_for_skin(sk);
+    }
+
+    let panel = sk.panel;
+    let card = sk.card;
+    // The built-in opaque picker fills are the next step in each neutral ramp.
+    if !theme.is_custom()
+        && card.a == 255
+        && luma(card.r, card.g, card.b) > luma(panel.r, panel.g, panel.b)
+    {
+        return solid(crate::display::ui::surface::over(Rgba { a: 128, ..card }, panel));
+    }
+
+    // Custom cards describe the shell; translucent picker fills describe selection.
+    // Lift the panel in its own hue when there is no suitable raised swatch.
+    let base = solid(panel);
+    Hsla { l: (base.l + 7.0 / 255.0).min(1.0), ..base }
+}
+
+fn ring_and_drop(cx: &App, drop_alpha: f32, drop_y: f32, drop_blur: f32) -> Vec<gpui::BoxShadow> {
+    let light = resolved_skin(cx).is_light;
+    let shadow = |color: Hsla, y: f32, blur: f32, spread: f32, inset: bool| gpui::BoxShadow {
+        color,
+        offset: point(px(0.0), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset,
+    };
+    if light {
+        vec![
+            shadow(hsla(220.0 / 360.0, 0.4, 0.14, 0.06), 0.0, 0.0, 1.0, false),
+            shadow(hsla(220.0 / 360.0, 0.4, 0.14, drop_alpha), drop_y, drop_blur, 0.0, false),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+/// 选中行浮起：与内容板同材质，读作“它就是右边那块”。
+pub fn raised_shadow(cx: &App) -> Vec<gpui::BoxShadow> {
+    ring_and_drop(cx, 0.07, 1.0, 2.0)
+}
+
+/// 设置分组卡。比选中行多一层柔和的远投影。
+pub(super) fn settings_card_shadow(cx: &App) -> Vec<gpui::BoxShadow> {
+    ring_and_drop(cx, 0.08, 4.0, 12.0)
+}
+
+/// 浮层（弹窗、菜单）：环线 + 近处投影 + 远处大投影，比分组卡再高一级。
+pub fn float_shadow(cx: &App) -> Vec<gpui::BoxShadow> {
+    let light = resolved_skin(cx).is_light;
+    let shadow = |color: Hsla, y: f32, blur: f32, spread: f32| gpui::BoxShadow {
+        color,
+        offset: point(px(0.0), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset: false,
+    };
+    if light {
+        vec![
+            shadow(hsla(220.0 / 360.0, 0.4, 0.14, 0.08), 0.0, 0.0, 1.0),
+            shadow(hsla(220.0 / 360.0, 0.4, 0.14, 0.06), 2.0, 6.0, 0.0),
+            shadow(hsla(220.0 / 360.0, 0.4, 0.14, 0.16), 18.0, 40.0, -8.0),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+/// 浅色主题的选中卡片外圈；深色保留卡片本身的描边。选中时内容不位移。
+pub fn selected_halo(cx: &App) -> Vec<gpui::BoxShadow> {
+    if !resolved_skin(cx).is_light {
+        return Vec::new();
+    }
+    vec![gpui::BoxShadow {
+        color: cx.theme().primary.opacity(0.20),
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(0.0),
+        spread_radius: px(3.0),
+        inset: false,
+    }]
+}
+
+/// 设置导航铺在内容板上的压暗层：导航读作窗框，正文读作板。
+pub fn settings_nav_tint(cx: &App) -> Hsla {
+    if resolved_skin(cx).is_light {
+        hsla(220.0 / 360.0, 0.3, 0.2, 0.045)
+    } else {
+        hsla(0.0, 0.0, 0.0, 0.18)
+    }
+}
+
+/// Title, inactive title and metadata use the prototype's three ink strengths.
+pub(super) fn tab_text_colors(cx: &App) -> (Hsla, Hsla, Hsla) {
+    let skin = resolved_skin(cx);
+    let foreground = ink(skin.ink);
+    let background = solid(skin.panel);
+    let (inactive, metadata) = if skin.is_light { (0.80, 0.36) } else { (0.82, 0.33) };
+    (
+        foreground,
+        background.blend(foreground.opacity(inactive)),
+        background.blend(foreground.opacity(metadata)),
+    )
+}
+
+/// 设置正文的下沉层：浅色微微压暗，让白卡浮起；深色保持板色，卡片自己提亮。
+pub(super) fn settings_canvas_tint(cx: &App) -> Hsla {
+    if resolved_skin(cx).is_light {
+        hsla(220.0 / 360.0, 0.3, 0.2, 0.022)
+    } else {
+        hsla(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
 /// 按运行时主题重建窗口 chrome：先切组件库深浅模式垫底（未映射的长尾
 /// token 落在正确的底色系上），再用旧壳 [`Skin`] 覆写全部关键 token——
 /// 所有主题（含 Nord / Nord Light / Warm Sand）共用同一条 token 应用路径。启动、设置变更、系统外观变化
 /// 都走这里；主题名先经 [`effective_theme_name`] 折算 follow_system。
 pub fn apply_chrome_theme(cx: &mut App) {
+    super::font_loading::ensure_selected(cx);
     // 视效（模糊/透明度/壁纸）与主题同一时机刷新：设置热应用、系统外观
     // 变化都会走到这里，窗口级效果与 token 保持同帧一致。
     crate::gpui_shell::wallpaper::refresh(cx);
@@ -591,6 +867,15 @@ fn apply_shell_opacity(chrome: &ResolvedTheme, cx: &mut App) {
     theme.tokens.title_bar_border = shell.into();
 }
 
+/// Shared tab surface for sidebar and top layouts. Text/icons keep their alpha.
+pub(super) fn tab_bar_background(cx: &App) -> Hsla {
+    // The prepared shell token already contains the resolved theme color.
+    // Replace its alpha, avoiding both a second multiplication and render-time I/O.
+    let mut color = cx.theme().background;
+    color.a = crate::gpui_shell::wallpaper::tab_bar_surface_opacity(cx);
+    color
+}
+
 /// 旧壳 [`Skin`] → gpui-component 全局 token。改全局而不是逐组件覆样式：
 /// 后续直接引入的组件自然进入 Nebula 视觉系统，上游升级时差异集中在一处。
 ///
@@ -639,13 +924,13 @@ fn apply_skin_tokens(chrome: &ResolvedTheme, cx: &mut App) {
 
     // 悬停 / 选中水洗。
     let hover = wash(sk.hover);
-    let selected = wash(sk.accent_soft);
-    let list_selected = selected;
+    let glass = GlassSurface::selection(ink(sk.accent));
+    let selected = if sk.is_light { wash(sk.accent_soft) } else { glass.fill };
     theme.accent = hover;
     theme.accent_foreground = ink(sk.ink_strong);
     theme.list_hover = ink(sk.ink).opacity(if sk.is_light { 0.06 } else { 0.08 });
-    theme.list_active = ink(sk.accent).opacity(0.08);
-    theme.list_active_border = transparent;
+    theme.list_active = if sk.is_light { ink(sk.accent).opacity(0.08) } else { glass.fill };
+    theme.list_active_border = if sk.is_light { transparent } else { glass.border };
     theme.sidebar_foreground = ink(sk.ink);
     theme.sidebar_accent = selected;
     theme.sidebar_accent_foreground = ink(sk.ink_strong);
@@ -672,7 +957,7 @@ fn apply_skin_tokens(chrome: &ResolvedTheme, cx: &mut App) {
     ));
     theme.secondary = wash(sk.surface);
     theme.secondary_hover = hover;
-    theme.secondary_active = list_selected;
+    theme.secondary_active = selected;
     theme.secondary_foreground = ink(sk.ink);
 
     // 语义三色。
@@ -783,16 +1068,9 @@ fn apply_skin_tokens(chrome: &ResolvedTheme, cx: &mut App) {
     // 我们是终端，所以等宽在这里是**语义标记**而不是全局字体：路径、键帽、
     // 命令、数值这类"机器读、要逐字符对齐、要能整段复制"的东西显式走 mono；
     // 标题和说明是给人读的，走 sans。
-    let default_ui_font =
-        if crate::platform::Platform::current() == crate::platform::Platform::Windows {
-            // UI 中的等宽语义也必须稳定。终端字体由 TerminalView 单独读取；
-            // 若把用户字体组写进全局 theme，tab、标题和代码字面量的字宽都会
-            // 随终端主字体变化，进而破坏 chrome 的既定间距。
-            theme.mono_font_family = crate::font_install::REQUIRED_FONT_FAMILY.into();
-            "Microsoft YaHei UI"
-        } else {
-            ".SystemUIFont"
-        };
+    // 元数据用系统等宽字体，不能因界面显示路径而隐式加载完整中文字体。
+    theme.mono_font_family = crate::font_install::SYSTEM_MONO_FONT_FAMILY.into();
+    let default_ui_font = super::typography::UI_FONT_FAMILY;
     theme.font_family = ui_font_family.unwrap_or_else(|| default_ui_font.to_owned()).into();
     theme.radius = px(6.0);
     theme.radius_lg = px(12.0);
@@ -808,6 +1086,82 @@ fn apply_skin_tokens(chrome: &ResolvedTheme, cx: &mut App) {
 mod tests {
     use super::{PaneCardStyle, resolve_theme_name, theme_card_persist_updates};
     use nebula_settings::{RawSettings, RuntimeSettings, ThemeName};
+
+    #[test]
+    fn settings_surfaces_follow_the_reference_across_builtin_themes() {
+        use super::settings_surfaces;
+        use gpui::{Hsla, Rgba, black, white};
+
+        for theme in ThemeName::BUILTIN {
+            let palette = theme.fresh_palette().unwrap();
+            let [r, g, b] = palette.surface;
+            let panel: Hsla = gpui::rgb(u32::from_be_bytes([0, r, g, b])).into();
+            let (sidebar, content) = settings_surfaces(panel, palette.is_light, false);
+            assert!(sidebar.l < content.l, "{theme:?}");
+            assert_eq!((sidebar.a, content.a), (1.0, 1.0));
+
+            let (sidebar, content) = settings_surfaces(panel, palette.is_light, true);
+            let (veil, alpha) = if palette.is_light { (black(), 0.42) } else { (white(), 0.56) };
+            let backdrop = panel.blend(veil.opacity(alpha));
+            let luma = |color| {
+                let color: Rgba = backdrop.blend(color).into();
+                0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+            };
+            if palette.is_light {
+                assert!(luma(sidebar) > luma(content), "{theme:?}");
+            } else {
+                assert!(luma(sidebar) < luma(content), "{theme:?}");
+            }
+            assert_eq!(
+                (sidebar.a, content.a),
+                if palette.is_light { (0.68, 0.44) } else { (0.28, 0.0) }
+            );
+        }
+    }
+
+    #[cfg(feature = "gpui-test-support")]
+    #[gpui::test]
+    fn repeated_focus_ring_sync_does_not_notify_theme_observers(cx: &mut gpui::TestAppContext) {
+        use gpui_component::Theme;
+        use std::{cell::Cell, rc::Rc};
+
+        cx.update(|cx| {
+            let mut theme = Theme::default();
+            theme.input = gpui::rgb(0x303744).into();
+            theme.link = gpui::rgb(0x88c0d0).into();
+            theme.ring = theme.input;
+            cx.set_global(theme);
+        });
+        let notifications = Rc::new(Cell::new(0));
+        let observed = notifications.clone();
+        let _subscription =
+            cx.update(|cx| cx.observe_global::<Theme>(move |_| observed.set(observed.get() + 1)));
+
+        for _ in 0..24 {
+            cx.update(|cx| super::sync_component_focus_ring_for_input(false, cx));
+        }
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), 0, "unchanged animation frames must not rebroadcast Theme");
+
+        cx.update(|cx| {
+            super::sync_component_focus_ring_for_input(true, cx);
+            assert_eq!(Theme::global(cx).ring, Theme::global(cx).link);
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), 1, "keyboard focus still updates the visible ring");
+        for _ in 0..24 {
+            cx.update(|cx| super::sync_component_focus_ring_for_input(true, cx));
+        }
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), 1);
+
+        cx.update(|cx| {
+            super::sync_component_focus_ring_for_input(false, cx);
+            assert_eq!(Theme::global(cx).ring, Theme::global(cx).input);
+        });
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), 2, "pointer input restores the neutral ring once");
+    }
 
     #[test]
     fn square_panes_fill_the_column_despite_saved_card_spacing_and_shadow() {

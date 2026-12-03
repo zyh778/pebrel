@@ -1,6 +1,22 @@
 //! Native host and drive observations used when resolving local file links.
 //! URI parsing and the decision to open a link remain in the file-link layer.
 
+/// Canonical native path with Windows extended prefixes normalized for identities.
+pub(crate) fn canonical(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let path = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return Ok(std::path::PathBuf::from(format!(r"\\{unc}")));
+        }
+        if let Some(local) = text.strip_prefix(r"\\?\") {
+            return Ok(std::path::PathBuf::from(local));
+        }
+    }
+    Ok(path)
+}
+
 pub(crate) fn completion_case_sensitive() -> bool {
     !cfg!(windows)
 }
@@ -70,6 +86,39 @@ fn hostname_from_buffer(buffer: &[u8]) -> Option<&str> {
     let end = buffer.iter().position(|&byte| byte == 0)?;
     let name = std::str::from_utf8(&buffer[..end]).ok()?;
     (!name.is_empty()).then_some(name)
+}
+
+/// Synthetic filesystem alias creation for tests; permission policy stays in
+/// the test caller so a Windows runner cannot silently hide other failures.
+#[cfg(test)]
+pub(crate) fn symlink_file_for_test(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
+/// Directory aliases use a distinct Windows API from file aliases.
+#[cfg(test)]
+pub(crate) fn symlink_directory_for_test(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(target, link)
+    }
 }
 
 #[cfg(test)]

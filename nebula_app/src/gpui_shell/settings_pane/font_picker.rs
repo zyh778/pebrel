@@ -4,7 +4,10 @@ use crate::font_install::{FontSource, REQUIRED_FONT_FAMILY};
 
 const FONT_PICKER_LIST_PREFERRED_HEIGHT: f32 = 220.0;
 const FONT_PICKER_PANEL_WIDTH: f32 = 360.0;
-const FONT_PICKER_PANEL_CHROME_HEIGHT: f32 = 74.0;
+/// 面板除候选列表外的高度：上下内边距 24 + 标题 + 说明 + 两处 gap。说明在 360
+/// 宽里会折成两行，实测 103.5（2026-11-08）。原值 74 只算了一行，触发框恰好落在
+/// 下方剩余 294–324 之间时会判定“下方放得下”，面板随后被贴边逻辑推上来盖住输入框。
+const FONT_PICKER_PANEL_CHROME_HEIGHT: f32 = 104.0;
 const FONT_PICKER_OFFSET_Y: f32 = 6.0;
 const FONT_PICKER_WINDOW_MARGIN: f32 = 8.0;
 
@@ -22,7 +25,7 @@ impl SettingsPane {
         let language = crate::gpui_shell::config::ui_language(cx);
         cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(language.pick("输入字体名称", "Enter a font family"))
+                .placeholder(language.text(crate::i18n::Message::SettingsFontEnterAFontFamily))
                 .default_value(initial)
         })
     }
@@ -48,7 +51,7 @@ impl SettingsPane {
 
     fn picker_font_chain(&self, cx: &App) -> String {
         if self.font_picker_cjk {
-            self.runtime.font_family_cjk.clone().unwrap_or_else(|| REQUIRED_FONT_FAMILY.to_owned())
+            self.runtime.font_family_cjk.clone().unwrap_or_else(|| self.current_font_chain(cx))
         } else {
             self.current_font_chain(cx)
         }
@@ -181,7 +184,7 @@ impl SettingsPane {
         let normalized = crate::font_install::normalize_font_family_chain(&raw);
         // 空链无法提供主字体；恢复当前生效值，而不是写入一个随后被忽略的空项。
         let next = if normalized.is_empty() {
-            if self.font_picker_cjk { REQUIRED_FONT_FAMILY.to_owned() } else { current.clone() }
+            if self.font_picker_cjk { self.current_font_chain(cx) } else { current.clone() }
         } else {
             normalized
         };
@@ -244,7 +247,7 @@ impl SettingsPane {
         }
     }
 
-    /// 与标准 Select 共用 220px 控件列。Input 自己负责长文本的单行滚动，
+    /// 与标准 Select 共用控件列。Input 自己负责长文本的单行滚动，
     /// 逗号链再长也只能在字段内部移动，不能反向撑开设置行。
     fn font_picker_row(
         &self,
@@ -262,7 +265,7 @@ impl SettingsPane {
         let edge = cx.theme().muted_foreground.opacity(0.65);
         let control = div()
             .id(if cjk { "font-family-cjk-input-shell" } else { "font-family-input-shell" })
-            .rounded(px(6.0))
+            .rounded(px(8.0))
             .border_1()
             .border_color(if focused { cx.theme().ring } else { cx.theme().border })
             .hover(move |frame| {
@@ -272,16 +275,17 @@ impl SettingsPane {
             .relative()
             .w(px(SETTINGS_SELECT_WIDTH))
             .min_w_0()
-            .h(px(36.0))
+            .h(crate::gpui_shell::widgets::settings_select_height(cx))
+            .flex()
+            .items_center()
             .debug_selector(move || field_id.to_owned())
             .flex_shrink_0()
             .overflow_hidden()
             .child(
-                Input::new(input)
+                gpui::Styled::h_full(Input::new(input))
                     .appearance(false)
                     .focus_bordered(false)
                     .w_full()
-                    .h_full()
                     .cleanable(false)
                     .suffix(Button::new(chevron_id)
                             .debug_selector(move || chevron_id.to_owned()).ghost().xsmall()
@@ -361,6 +365,7 @@ impl SettingsPane {
         let muted = cx.theme().muted_foreground;
         let hover_bg = cx.theme().list_hover;
         let selected_bg = cx.theme().list_active;
+        let glass = crate::gpui_shell::theme::selection_glass(cx);
         let warning = cx.theme().warning;
         let border = cx.theme().border;
         let families = self.configured_font_families(cx);
@@ -410,6 +415,7 @@ impl SettingsPane {
                     .items_center()
                     .rounded_md()
                     .bg(selected_bg)
+                    .when_some(glass, |row, glass| glass.apply(row))
                     .child(
                         div()
                             .w(px(16.0))
@@ -432,11 +438,16 @@ impl SettingsPane {
                             })
                             .child(display_name),
                     )
-                    .when(index == 0, |row| row.child(badge(language.pick("主", "Primary"), muted)))
+                    .when(index == 0, |row| {
+                        row.child(badge(
+                            language.text(crate::i18n::Message::SettingsFontPrimary),
+                            muted,
+                        ))
+                    })
                     .child(Self::chain_action(
                         SharedString::from(format!("font-chain-up-{index}")),
                         IconName::ArrowUp,
-                        language.pick("上移", "Move up"),
+                        language.text(crate::i18n::Message::SettingsFontMoveUp),
                         index == 0,
                         move |this, window, cx| {
                             this.move_font_family(index, -1, window, cx);
@@ -446,7 +457,7 @@ impl SettingsPane {
                     .child(Self::chain_action(
                         SharedString::from(format!("font-chain-down-{index}")),
                         IconName::ArrowDown,
-                        language.pick("下移", "Move down"),
+                        language.text(crate::i18n::Message::SettingsFontMoveDown),
                         index + 1 == family_count,
                         move |this, window, cx| {
                             this.move_font_family(index, 1, window, cx);
@@ -456,7 +467,7 @@ impl SettingsPane {
                     .child(Self::chain_action(
                         SharedString::from(format!("font-chain-delete-{index}")),
                         IconName::Delete,
-                        language.pick("移出字体组", "Remove from font group"),
+                        language.text(crate::i18n::Message::SettingsFontRemoveFromFontGroup),
                         family_count == 1,
                         move |this, window, cx| this.remove_font_family(index, window, cx),
                         cx,
@@ -502,19 +513,32 @@ impl SettingsPane {
                             })
                             .child(display_name),
                     )
-                    .when(bundled, |row| row.child(badge(language.pick("内置", "Bundled"), muted)))
+                    .when(bundled, |row| {
+                        row.child(badge(
+                            language.text(crate::i18n::Message::SettingsFontBundled),
+                            muted,
+                        ))
+                    })
                     .when(entry.source == FontSource::Imported, |row| {
-                        row.child(badge(language.pick("导入", "Imported"), muted))
+                        row.child(badge(
+                            language.text(crate::i18n::Message::SettingsFontImported),
+                            muted,
+                        ))
                     })
                     .when(!entry.monospaced, |row| {
-                        row.child(badge(language.pick("比例", "Proportional"), warning))
+                        row.child(badge(
+                            language.text(crate::i18n::Message::SettingsFontProportional),
+                            warning,
+                        ))
                     })
                     .child(
                         Button::new(SharedString::from(format!("font-add-{index}")))
                             .icon(IconName::Plus)
                             .ghost()
                             .xsmall()
-                            .tooltip(language.pick("加入字体组", "Add to font group"))
+                            .tooltip(
+                                language.text(crate::i18n::Message::SettingsFontAddToFontGroup),
+                            )
                             .disabled(already_selected)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -543,7 +567,7 @@ impl SettingsPane {
                 div()
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(language.pick("字体组", "Font group")),
+                    .child(language.text(crate::i18n::Message::SettingsFontFontGroup)),
             )
             .child(
                 div()
@@ -579,7 +603,7 @@ impl SettingsPane {
                                 .px_1()
                                 .text_xs()
                                 .text_color(muted)
-                                .child(language.pick("当前顺序", "Current order")),
+                                .child(language.text(crate::i18n::Message::SettingsFontCurrentOrder)),
                         )
                         .children(selected_rows)
                         .child(
@@ -591,7 +615,7 @@ impl SettingsPane {
                                 .px_1()
                                 .text_xs()
                                 .text_color(muted)
-                                .child(language.pick("可用字体", "Available fonts")),
+                                .child(language.text(crate::i18n::Message::SettingsFontAvailableFonts)),
                         )
                         .children(available_rows)
                         .when(available_empty, |list| {
@@ -786,6 +810,7 @@ mod interaction_tests {
         let english = cx.debug_bounds("font-family-input").expect("English field is visible");
         let chinese = cx.debug_bounds("font-family-cjk-input").expect("Chinese field is visible");
         assert_eq!(english.size.width, px(SETTINGS_SELECT_WIDTH));
+        assert_eq!(english.size.height, px(30.0), "closed font trigger matches the prototype");
         assert_eq!(english.size, chinese.size, "both font fields share the same dimensions");
         assert_eq!(
             english.origin.x, chinese.origin.x,

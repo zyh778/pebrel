@@ -30,7 +30,41 @@ impl AiLogo {
         Self::Kimi,
     ];
 
-    /// One source catalog for both shells. Official color assets are embedded unchanged.
+    /// 每种标志只嵌入一个无损压缩的矢量源，两个壳按当前 DPI 共用它。
+    pub(crate) fn svg(self) -> &'static [u8] {
+        match self {
+            Self::Claude => include_bytes!("../../../extra/logo/ai_claude.svgz"),
+            Self::OpenAi => include_bytes!("../../assets/icons/nebula-agent-openai.svgz"),
+            Self::OpenCode => include_bytes!("../../assets/icons/nebula-agent-opencode.svgz"),
+            Self::Pi => include_bytes!("../../assets/icons/nebula-agent-pi.svgz"),
+            Self::Grok => include_bytes!("../../assets/icons/nebula-agent-grok.svgz"),
+            Self::Antigravity => include_bytes!("../../../extra/logo/ai_antigravity.svgz"),
+            Self::Trae => include_bytes!("../../../extra/logo/ai_trae.svgz"),
+            Self::OhMyPi => include_bytes!("../../../extra/logo/ai_omp.svgz"),
+            Self::CodeBuddy => include_bytes!("../../../extra/logo/ai_codebuddy.svgz"),
+            Self::Kimi => include_bytes!("../../../extra/logo/ai_kimi.svgz"),
+        }
+    }
+
+    pub(crate) fn render(self, ink: [u8; 3], size: u32) -> Option<(Vec<u8>, u32, u32)> {
+        let source_ink = if matches!(self, Self::OpenCode) { [255; 3] } else { ink };
+        let (mut rgba, width, height) = render_identity_svg(self.svg(), source_ink, size)?;
+        self.tint_pixels(&mut rgba, ink);
+        Some((rgba, width, height))
+    }
+
+    pub(crate) fn render_brand(svg: &[u8], ink: [u8; 3], size: u32) -> Option<(Vec<u8>, u32, u32)> {
+        let size = size.clamp(1, 512);
+        let tree = parse_svg(svg, ink)?;
+        let scale = (size * 4) as f32 / tree.size().width().max(tree.size().height());
+        let mut pixels =
+            rasterize_svg(&tree, size * 4, resvg::tiny_skia::Transform::from_scale(scale, scale))?;
+        unpremultiply(&mut pixels);
+        Some(prepare_ai_logo_texture(&pixels, size * 4, size * 4, size))
+    }
+
+    /// 历史原图只留在测试中核对来源，产品不再嵌入 PNG。
+    #[cfg(test)]
     pub(crate) fn png(self, light_ink: bool) -> &'static [u8] {
         match self {
             Self::Claude => include_bytes!("../../../extra/logo/ai_claude.png"),
@@ -66,7 +100,10 @@ impl AiLogo {
 
     /// Reuse a prepared texture only when neither its source nor tint depends on theme.
     pub(crate) fn shares_theme_texture(self) -> bool {
-        self.tint_preserves_luma().is_none() && std::ptr::eq(self.png(false), self.png(true))
+        matches!(
+            self,
+            Self::Claude | Self::Antigravity | Self::Trae | Self::OhMyPi | Self::CodeBuddy
+        )
     }
 
     pub(crate) fn tint_pixels(self, pixels: &mut [u8], ink: [u8; 3]) {
@@ -78,6 +115,134 @@ impl AiLogo {
             }
         }
     }
+}
+
+/// Use one foreground for the entire silhouette, including marks with baked-in colors.
+pub(crate) fn render_shell_artwork(
+    artwork: crate::shell_detect::ShellArtwork,
+    ink: [u8; 3],
+    size: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    use crate::shell_detect::ShellArtwork;
+
+    let (mut rgba, width, height) = render_identity_svg(artwork.svg(), ink, size)?;
+    if matches!(artwork, ShellArtwork::Monochrome(_)) {
+        for pixel in rgba.chunks_exact_mut(4).filter(|pixel| pixel[3] != 0) {
+            pixel[..3].copy_from_slice(&ink);
+        }
+    }
+    Some((rgba, width, height))
+}
+
+fn parse_svg(svg: &[u8], ink: [u8; 3]) -> Option<resvg::usvg::Tree> {
+    let options = resvg::usvg::Options {
+        default_size: resvg::usvg::Size::from_wh(24.0, 24.0)?,
+        style_sheet: Some(format!("svg {{ color: rgb({}, {}, {}); }}", ink[0], ink[1], ink[2])),
+        ..Default::default()
+    };
+    resvg::usvg::Tree::from_data(svg, &options).ok()
+}
+
+fn rasterize_svg(
+    tree: &resvg::usvg::Tree,
+    size: u32,
+    transform: resvg::tiny_skia::Transform,
+) -> Option<Vec<u8>> {
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    resvg::render(tree, transform, &mut pixmap.as_mut());
+    Some(pixmap.take())
+}
+
+fn unpremultiply(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3]);
+        if alpha > 0 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+}
+
+pub(crate) fn identity_icon_scale(width: f32, height: f32) -> f32 {
+    let longest = width.max(height);
+    // Compensate for squat or narrow marks without stretching their artwork.
+    let optical_span = (longest + (width * height).sqrt()) * 0.5;
+    (0.86 / optical_span).min(0.94 / longest)
+}
+
+/// Measure the visible ink once at a fixed resolution, then render the vector
+/// at the destination DPI. SVG view boxes and clipped layers can contain padding.
+fn render_identity_svg(svg: &[u8], ink: [u8; 3], size: u32) -> Option<(Vec<u8>, u32, u32)> {
+    use resvg::tiny_skia::Transform;
+
+    const SAMPLE: u32 = 96;
+    let tree = parse_svg(svg, ink)?;
+    let bounds = tree.root().abs_layer_bounding_box();
+    let probe_scale = (SAMPLE - 4) as f32 / bounds.width().max(bounds.height());
+    let probe_x = (SAMPLE as f32 - bounds.width() * probe_scale) * 0.5 - bounds.x() * probe_scale;
+    let probe_y = (SAMPLE as f32 - bounds.height() * probe_scale) * 0.5 - bounds.y() * probe_scale;
+    let probe = rasterize_svg(
+        &tree,
+        SAMPLE,
+        Transform::from_row(probe_scale, 0.0, 0.0, probe_scale, probe_x, probe_y),
+    )?;
+    let (mut left, mut top, mut right, mut bottom) = (SAMPLE, SAMPLE, 0, 0);
+    let (mut mass, mut weighted_x, mut weighted_y) = (0.0, 0.0, 0.0);
+    for (i, pixel) in probe.chunks_exact(4).enumerate() {
+        if pixel[3] < 16 {
+            continue;
+        }
+        let (x, y) = (i as u32 % SAMPLE, i as u32 / SAMPLE);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + 1);
+        bottom = bottom.max(y + 1);
+        let alpha = f32::from(pixel[3]);
+        mass += alpha;
+        weighted_x += (x as f32 + 0.5) * alpha;
+        weighted_y += (y as f32 + 0.5) * alpha;
+    }
+    if mass == 0.0 {
+        return None;
+    }
+    let size = size.clamp(1, 512);
+    let oversampled = size * 4;
+    let canvas = oversampled as f32;
+    let width = (right - left) as f32;
+    let height = (bottom - top) as f32;
+    // Leave room for the antialiasing filter at the smallest tab size as well.
+    let edge = (canvas * 0.045).max(4.0).min(canvas * 0.2);
+    let scale = (canvas * identity_icon_scale(width, height))
+        .min((canvas - 2.0 * edge) / width.max(height));
+    let position = |min: u32, max: u32, centroid: f32| {
+        let middle = (min + max) as f32 * 0.5;
+        // A lopsided logo gets a nudge toward its visual mass while the
+        // outline keeps breathing room on both sides.
+        let center = middle + (centroid - middle) * 0.55;
+        let min_offset = edge - min as f32 * scale;
+        (canvas * 0.5 - center * scale)
+            .clamp(min_offset, (canvas - edge - max as f32 * scale).max(min_offset))
+    };
+    let final_scale = probe_scale * scale;
+    let pixels = rasterize_svg(
+        &tree,
+        oversampled,
+        Transform::from_row(
+            final_scale,
+            0.0,
+            0.0,
+            final_scale,
+            probe_x * scale + position(left, right, weighted_x / mass),
+            probe_y * scale + position(top, bottom, weighted_y / mass),
+        ),
+    )?;
+    let image = image::RgbaImage::from_raw(oversampled, oversampled, pixels)?;
+    let mut rgba =
+        image::imageops::resize(&image, size, size, image::imageops::FilterType::Lanczos3)
+            .into_raw();
+    unpremultiply(&mut rgba);
+    Some((rgba, size, size))
 }
 
 pub(crate) fn prepare_ai_logo_texture(
@@ -160,7 +325,11 @@ pub(crate) fn ai_logo(program: &str) -> Option<AiLogo> {
 }
 
 pub(crate) fn program_icon(program: &str) -> &'static str {
-    match program {
+    recognized_program_icon(program).unwrap_or("\u{f04b}")
+}
+
+pub(crate) fn recognized_program_icon(program: &str) -> Option<&'static str> {
+    Some(match program {
         "claude" => "\u{f0ce5}",
         "codex" => "\u{f02d8}",
         "gemini" => "\u{f0ce6}",
@@ -178,13 +347,114 @@ pub(crate) fn program_icon(program: &str) -> &'static str {
         "node" | "npm" | "pnpm" | "yarn" | "bun" | "deno" => "\u{e718}",
         "python" | "python3" | "pip" | "uv" => "\u{e73c}",
         "docker" | "podman" => "\u{e7b0}",
-        _ => "\u{f04b}",
-    }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_brand_artwork_renders_from_vectors_at_each_scale() {
+        use crate::shell_detect::{ShellArtwork, shell_artwork};
+
+        let ids = [
+            "pwsh",
+            "powershell",
+            "cmd",
+            "git-bash",
+            "bash",
+            "fish",
+            "zsh",
+            "nu",
+            "wsl",
+            "wsl:Ubuntu",
+            "wsl:Debian",
+            "wsl:Kali",
+            "wsl:Alpine",
+            "wsl:SUSE",
+            "wsl:Alma",
+            "wsl:Oracle",
+            "wsl:Euler",
+            "wsl:archlinux",
+            "wsl:FedoraLinux-42",
+            "wsl:RockyLinux",
+            "wsl:SomeImportedDistro",
+        ];
+        let dark_ink = [39, 47, 57];
+        let light_ink = [220, 226, 236];
+        for id in ids {
+            let artwork = shell_artwork(id).expect(id);
+            let colored = matches!(id, "pwsh" | "powershell" | "cmd");
+            assert_eq!(colored, matches!(artwork, ShellArtwork::Color(_)));
+            for target in [15, 22, 23, 33, 44] {
+                let (rgba, width, height) = render_shell_artwork(artwork, dark_ink, target)
+                    .unwrap_or_else(|| panic!("{id} rendered blank at {target}px"));
+                let (inverted, ..) = render_shell_artwork(artwork, light_ink, target).unwrap();
+                assert_eq!((width, height), (target, target), "{id}");
+                let visible = rgba
+                    .chunks_exact(4)
+                    .enumerate()
+                    .filter_map(|(i, p)| (p[3] >= 96).then_some(i as u32))
+                    .collect::<Vec<_>>();
+                assert!(!visible.is_empty(), "{id} is blank at {target}px");
+                let span = |axis: fn(u32, u32) -> u32| {
+                    let range = visible.iter().map(|&i| axis(i, width));
+                    let lo = range.clone().min().unwrap();
+                    let hi = range.max().unwrap();
+                    assert!(lo > 0 && hi + 1 < width, "{id} reaches the edge at {target}px");
+                    assert!(
+                        (lo + hi + 1).abs_diff(width) <= (width / 5).max(2),
+                        "{id} drifts off center at {target}px"
+                    );
+                    hi + 1 - lo
+                };
+                let longest = span(|i, w| i % w).max(span(|i, w| i / w));
+                assert!(
+                    (longest + 1) * 100 >= target * 77,
+                    "{id} is undersized at {target}px: {longest}"
+                );
+                if colored {
+                    assert_eq!(rgba, inverted, "{id} must keep its original color");
+                    assert!(visible.iter().any(|i| {
+                        let p = &rgba[*i as usize * 4..][..4];
+                        p[0].abs_diff(p[2]) > 20
+                    }));
+                } else {
+                    for (dark, light) in rgba.chunks_exact(4).zip(inverted.chunks_exact(4)) {
+                        assert_eq!(dark[3], light[3]);
+                        if dark[3] != 0 {
+                            assert_eq!(dark[..3], dark_ink);
+                            assert_eq!(light[..3], light_ink);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_vectors_render_at_physical_sizes_on_both_themes() {
+        for logo in AiLogo::ALL {
+            let svg = resvg::usvg::decompress_svgz(logo.svg()).unwrap();
+            assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
+            for ink in [[236, 239, 245], [35, 40, 50]] {
+                for size in [16, 18, 24, 27, 36, 48] {
+                    let (pixels, width, height) = logo.render(ink, size).unwrap();
+                    assert_eq!(
+                        (width, height, pixels.len()),
+                        (size, size, (size * size * 4) as usize)
+                    );
+                    assert!(pixels.chunks_exact(4).any(|p| p[3] > 128), "{logo:?} {size}");
+                    assert!(
+                        pixels.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255),
+                        "{logo:?} {size}"
+                    );
+                }
+            }
+        }
+    }
 
     fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
         let image = image::load_from_memory(bytes).unwrap().into_rgba8();
@@ -216,39 +486,40 @@ mod tests {
     }
 
     #[test]
-    fn official_png_logos_are_embedded_unchanged_and_decodable() {
+    fn official_png_logos_preserve_original_pixels_and_dimensions() {
         use sha2::{Digest, Sha256};
 
+        // RGBA hashes come from the original assets, before lossless recompression.
         let assets = [
             (
                 AiLogo::Grok.png(false),
                 [
-                    0x37, 0xdd, 0xbc, 0xb6, 0xe2, 0xa7, 0xf2, 0xe4, 0xb3, 0xbe, 0x78, 0xa7, 0xd4,
-                    0x12, 0x96, 0xa3, 0xbc, 0x7e, 0xdf, 0x69, 0x26, 0x36, 0x24, 0x34, 0xef, 0xc0,
-                    0x0d, 0xf5, 0xa5, 0x6a, 0x35, 0x86,
+                    0x24, 0x43, 0x83, 0x65, 0x70, 0x1b, 0x58, 0xb6, 0x7b, 0x8c, 0x76, 0x55, 0x8a,
+                    0x23, 0xc9, 0xf9, 0x53, 0x50, 0xe1, 0xea, 0x8e, 0x98, 0x23, 0xd9, 0x8e, 0xef,
+                    0xec, 0xb0, 0xd9, 0xa8, 0xf1, 0x1a,
                 ],
             ),
             (
                 AiLogo::Grok.png(true),
                 [
-                    0x35, 0x90, 0x56, 0xee, 0x89, 0x83, 0xcf, 0xa0, 0xba, 0x7e, 0x72, 0x79, 0x50,
-                    0x78, 0xc7, 0xc0, 0xdd, 0xf6, 0xc5, 0xd7, 0xa1, 0x87, 0x04, 0x01, 0xab, 0x96,
-                    0x0e, 0xd4, 0xf9, 0xdf, 0x9e, 0x53,
+                    0x7e, 0x98, 0xa2, 0x1c, 0xf5, 0x0f, 0x61, 0x57, 0x9d, 0x91, 0xe6, 0xd1, 0xde,
+                    0x7b, 0x1c, 0x4e, 0xf5, 0x13, 0x9b, 0xef, 0x8f, 0x0f, 0xda, 0xf3, 0x5b, 0x47,
+                    0x02, 0xd0, 0xf7, 0x57, 0x25, 0x76,
                 ],
             ),
             (
                 AiLogo::Kimi.png(false),
                 [
-                    0xfc, 0x3f, 0x90, 0x5a, 0xdc, 0x68, 0xdf, 0xe9, 0xe1, 0x4a, 0xd2, 0x3b, 0x12,
-                    0x3f, 0x55, 0xab, 0x71, 0xd3, 0x2b, 0xf0, 0xd8, 0x55, 0xa2, 0xcf, 0x65, 0x80,
-                    0xf6, 0xb5, 0xcf, 0xf0, 0xbe, 0x99,
+                    0x63, 0xcf, 0x88, 0x24, 0x8f, 0x3b, 0x30, 0x32, 0x1c, 0xb7, 0x19, 0x9e, 0xcf,
+                    0x8b, 0x30, 0x7c, 0x01, 0x08, 0x94, 0x21, 0xb6, 0x47, 0xc5, 0x42, 0x04, 0xe8,
+                    0x0b, 0xde, 0xb9, 0x6d, 0x92, 0x01,
                 ],
             ),
         ];
 
         for (png, expected_sha256) in assets {
-            assert_eq!(Sha256::digest(png).as_slice(), expected_sha256);
             let (width, height, rgba) = decode_png(png);
+            assert_eq!(Sha256::digest(&rgba).as_slice(), expected_sha256);
             assert_eq!((width, height), (1024, 1024));
             assert!(rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
         }
@@ -301,20 +572,21 @@ mod tests {
     }
 
     #[test]
-    fn official_antigravity_logo_keeps_its_bytes_and_colors_on_both_themes() {
+    fn official_antigravity_logo_keeps_its_pixels_and_colors_on_both_themes() {
         use sha2::{Digest, Sha256};
 
         let png = AiLogo::Antigravity.png(false);
         assert_eq!(png, AiLogo::Antigravity.png(true));
+        let (width, height, source) = decode_png(png);
+        // Hash the original decoded RGBA, including colors beneath zero alpha.
         assert_eq!(
-            Sha256::digest(png).as_slice(),
+            Sha256::digest(&source).as_slice(),
             [
-                0xe0, 0xcd, 0x08, 0xcc, 0xd1, 0x0c, 0xd8, 0xd0, 0x8c, 0xcf, 0x0b, 0xa4, 0x49, 0x82,
-                0x3e, 0xe8, 0x84, 0x95, 0x82, 0x5c, 0x08, 0x41, 0x61, 0x96, 0x18, 0x10, 0x0d, 0x3a,
-                0xb0, 0x89, 0xf5, 0x1e,
+                0x9b, 0x57, 0x4d, 0x4a, 0xe9, 0x4a, 0x38, 0x65, 0xca, 0x94, 0x18, 0xfd, 0x6c, 0x7e,
+                0x1f, 0x5f, 0xc4, 0xb7, 0x6e, 0x81, 0xf3, 0x0d, 0x78, 0x6d, 0x10, 0x5e, 0x71, 0x1f,
+                0xa0, 0x4a, 0x25, 0x52
             ]
         );
-        let (width, height, source) = decode_png(png);
         assert_eq!((width, height), (540, 540));
         assert!(source.chunks_exact(4).any(|pixel| pixel[3] == 0));
         assert!(source.chunks_exact(4).any(|pixel| pixel[3] == 255));

@@ -1,6 +1,8 @@
 use gpui::{App, AppContext as _, Context, Entity, Focusable as _, Window};
 use nebula_settings::TabsPositionName;
 
+use crate::gpui_shell::prelude::IconName;
+
 use super::{
     NebulaWorkspace, SettingsPane, SettingsPaneEvent, SidebarActivity, TabPresentation,
     tab_reveal_instant,
@@ -33,7 +35,9 @@ impl NebulaWorkspace {
     ) {
         match event {
             SettingsPaneEvent::Close => self.close_settings(window, cx),
+            SettingsPaneEvent::WallpaperPreview => cx.notify(),
             SettingsPaneEvent::Changed | SettingsPaneEvent::BackupRestored => {
+                crate::prompt_suggestions::service::invalidate_config();
                 self.apply_runtime_settings(cx);
                 // 键位编辑器可能改了 keybind= 表：注入/撤销随之热更新。
                 self.apply_custom_keybinds(cx);
@@ -45,6 +49,18 @@ impl NebulaWorkspace {
             SettingsPaneEvent::TerminalProfilesChanged => self.refresh_shell_if_open(window, cx),
             SettingsPaneEvent::LaunchSsh(host) => {
                 self.add_ssh_terminal(host.clone(), window, cx);
+            },
+            SettingsPaneEvent::InstallAgent(agent) => {
+                if let Some((launch, command)) = crate::ai_providers::install::launch(*agent) {
+                    // 显式本机 shell，绝不沿用焦点 pane 的 SSH/WSL 身份执行安装。
+                    self.add_terminal_with(
+                        launch,
+                        crate::platform::dirs::home_dir(),
+                        Some(command),
+                        window,
+                        cx,
+                    );
+                }
             },
         }
     }
@@ -86,6 +102,10 @@ impl NebulaWorkspace {
         }
 
         if let Some((view, _)) = self.settings_surface.as_ref() {
+            view.update(cx, |view, cx| {
+                view.refresh_provider_installations(cx);
+                view.refresh_detected_ssh_icons(cx);
+            });
             let focus = view.read(cx).focus_handle(cx);
             window.defer(cx, move |window, cx| window.focus(&focus, cx));
         }
@@ -98,7 +118,7 @@ impl NebulaWorkspace {
         }
         self.settings_tab_open = false;
         self.leave_settings(window, cx);
-        self.reveal_active_tab();
+        self.reveal_active_tab(cx);
         cx.notify();
         if self.tabs.is_empty() {
             self.close_empty_workspace(window, cx);
@@ -141,6 +161,9 @@ impl NebulaWorkspace {
             return;
         }
         self.settings_open = false;
+        if let Some((view, _)) = &self.settings_surface {
+            view.update(cx, |pane, cx| pane.set_wallpaper_peek(false, cx));
+        }
         self.sync_settings_layout(tab_reveal_instant(cx));
         let restore_panel = std::mem::take(&mut self.settings_restore_side_panel_open);
         if restore_panel && !self.side_panel.open {
@@ -168,11 +191,8 @@ impl NebulaWorkspace {
                 .text(crate::i18n::Message::CommonSettings)
                 .into(),
             tooltip: None,
-            is_settings: true,
             activity: SidebarActivity::Idle,
-            logo_image: None,
-            logo_pending: false,
-            program_glyph: None,
+            icon: super::tab_presentation::TabIcon::Symbol(IconName::Settings),
             shell_tag: None,
             color: None,
             renaming: None,

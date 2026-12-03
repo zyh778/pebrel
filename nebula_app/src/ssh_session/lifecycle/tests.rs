@@ -17,10 +17,17 @@ struct Events {
     stages: Arc<Mutex<Vec<SshStage>>>,
     replies: Option<mpsc::UnboundedSender<Msg>>,
     hooks: Arc<Mutex<Vec<Vec<u8>>>>,
+    wakeups: Option<mpsc::UnboundedSender<()>>,
+    icons: Option<mpsc::UnboundedSender<Option<String>>>,
 }
 
 impl EventListener for Events {
     fn send_event(&self, event: TerminalEvent) {
+        if matches!(event, TerminalEvent::Wakeup)
+            && let Some(sender) = &self.wakeups
+        {
+            let _ = sender.send(());
+        }
         if let TerminalEvent::AiHookEnvelope(envelope) = &event {
             self.hooks.lock().unwrap().push(envelope.clone());
         }
@@ -36,6 +43,12 @@ impl EventListener for Events {
 }
 
 impl SshEventHost for Events {
+    fn ssh_host_icon(&self, icon: Option<String>) {
+        if let Some(icons) = &self.icons {
+            let _ = icons.send(icon);
+        }
+    }
+
     fn ssh_stage(&self, stage: SshStage) {
         self.stages.lock().unwrap().push(stage);
     }
@@ -60,6 +73,8 @@ fn check(future: impl Future<Output = ()>) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Open,
+    EchoOutput,
+    BackpressuredEcho,
     TerminalQuery,
     RejectPty,
     RejectShell,
@@ -77,16 +92,28 @@ enum Mode {
     WindowsMonitorFlaky,
     WindowsMonitorCancelled,
     LinuxMonitor,
+    BrokenPosixQuoting,
+    NoAssetExecTty,
+    SingleSessionGateway,
+    DisconnectOnExec,
+    RejectSftp,
+    HangSftp,
+    AcceptSftp,
+    BusyFirstSftpChannel,
+    BusyFirstSftpTransport,
 }
 
 struct Loopback {
     mode: Mode,
     hang: bool,
+    channel_gate: Arc<tokio::sync::Semaphore>,
+    reject_channel: bool,
     data: mpsc::UnboundedSender<Vec<u8>>,
     window_changes: mpsc::UnboundedSender<WindowSize>,
     channels: Vec<Channel<server::Msg>>,
     scripts: std::collections::HashMap<ChannelId, Vec<u8>>,
     monitor_queries: usize,
+    last_pty: Option<ChannelId>,
 }
 
 impl server::Handler for Loopback {
@@ -173,6 +200,50 @@ impl server::Handler for Loopback {
             }
             return Ok(());
         }
+        if command == b"sh -c 'printf PEBREL_POSIX_1'" {
+            if self.mode == Mode::BrokenPosixQuoting {
+                session.channel_success(channel)?;
+                session.data(channel, "PEBREL_POSIX_1")?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                return session.close(channel);
+            }
+            return session.channel_failure(channel);
+        }
+        if self.mode == Mode::DisconnectOnExec {
+            let _ = self.data.send(b"forbidden-exec".to_vec());
+            return session.disconnect(
+                russh::Disconnect::ByApplication,
+                "interactive shell only",
+                "",
+            );
+        }
+        if command == resume::probe_command().as_bytes() {
+            if self.mode == Mode::NoAssetExecTty {
+                assert_eq!(self.last_pty, Some(channel), "probe must use its own accepted PTY");
+                session.channel_success(channel)?;
+                session.exit_status_request(channel, 1)?;
+                session.eof(channel)?;
+                return session.close(channel);
+            }
+            if matches!(self.mode, Mode::Integration | Mode::RejectIntegration) {
+                session.channel_success(channel)?;
+                session.data(channel, resume::PROBE_REPLY)?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                return session.close(channel);
+            }
+            return session.channel_failure(channel);
+        }
+        if self.mode == Mode::BrokenPosixQuoting && command.starts_with(b"sh -c ") {
+            // Windows OpenSSH can accept exec, then the outer shell corrupts
+            // the nested command. Exec success is not shell startup success.
+            session.channel_success(channel)?;
+            session.data(channel, "unexpected EOF while looking for matching quote")?;
+            session.exit_status_request(channel, 2)?;
+            session.eof(channel)?;
+            return session.close(channel);
+        }
         if self.mode == Mode::CompletionMetadata {
             if command == b"python3 -I -S -" {
                 self.scripts.insert(channel, Vec::new());
@@ -195,6 +266,12 @@ impl server::Handler for Loopback {
             session.eof(channel)?;
             return Ok(());
         }
+        if command == b"exec sh"
+            && matches!(self.mode, Mode::BrokenPosixQuoting | Mode::RejectIntegration)
+        {
+            self.scripts.insert(channel, Vec::new());
+            return session.channel_success(channel);
+        }
         if command == b"python3 -" {
             if matches!(self.mode, Mode::Integration | Mode::RejectIntegration) {
                 self.scripts.insert(channel, Vec::new());
@@ -202,7 +279,7 @@ impl server::Handler for Loopback {
             }
             return session.channel_failure(channel);
         }
-        if command.starts_with(b"exec ")
+        if command.starts_with(b"sh -c ")
             && matches!(self.mode, Mode::Integration | Mode::RejectIntegration)
         {
             self.data.send(b"bootstrap".to_vec()).unwrap();
@@ -238,10 +315,39 @@ impl server::Handler for Loopback {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.channels.retain(|value| value.id() != channel);
-        if matches!(self.mode, Mode::ExecEof | Mode::ExecHang | Mode::CompletionMetadata) {
+        if matches!(
+            self.mode,
+            Mode::ExecEof
+                | Mode::ExecHang
+                | Mode::CompletionMetadata
+                | Mode::RejectSftp
+                | Mode::HangSftp
+                | Mode::AcceptSftp
+        ) {
             let _ = self.data.send(b"closed".to_vec());
         }
         Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(name, "sftp");
+        let _ = self.data.send(b"sftp-request".to_vec());
+        match self.mode {
+            Mode::HangSftp => Ok(()),
+            Mode::AcceptSftp | Mode::BusyFirstSftpChannel | Mode::BusyFirstSftpTransport => {
+                session.channel_success(channel)?;
+                let index = self.channels.iter().position(|c| c.id() == channel).unwrap();
+                let stream = self.channels.remove(index).into_stream();
+                tokio::spawn(russh_sftp::server::run(stream, sftp::Peer));
+                Ok(())
+            },
+            _ => session.channel_failure(channel),
+        }
     }
 
     async fn channel_open_session(
@@ -251,10 +357,32 @@ impl server::Handler for Loopback {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         if self.hang {
-            std::future::pending::<()>().await;
+            let _ = self.data.send(b"channel-pending".to_vec());
+            let permit = self.channel_gate.acquire().await.unwrap();
+            permit.forget();
+            self.hang = false;
+        }
+        if self.reject_channel {
+            self.reject_channel =
+                matches!(self.mode, Mode::BusyFirstSftpTransport | Mode::SingleSessionGateway);
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        }
+        if self.mode == Mode::SingleSessionGateway {
+            self.reject_channel = true;
         }
         reply.accept().await;
-        self.channels.push(channel);
+        if self.mode == Mode::BackpressuredEcho {
+            // Consume the fixture's channel queue as a real shell would. The
+            // backpressure under test belongs to the client's receive queue.
+            let (mut reader, writer) = channel.split();
+            tokio::spawn(async move {
+                while reader.wait().await.is_some() {}
+                drop(writer);
+            });
+        } else {
+            self.channels.push(channel);
+        }
         Ok(())
     }
 
@@ -269,6 +397,7 @@ impl server::Handler for Loopback {
         _modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.last_pty = Some(channel);
         if self.mode == Mode::RejectPty {
             session.channel_failure(channel)
         } else {
@@ -330,13 +459,29 @@ impl server::Handler for Loopback {
         &mut self,
         channel: ChannelId,
         data: &[u8],
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
         if let Some(script) = self.scripts.get_mut(&channel) {
             script.extend_from_slice(data);
             return Ok(());
         }
         let _ = self.data.send(data.to_vec());
+        if matches!(
+            self.mode,
+            Mode::EchoOutput
+                | Mode::BackpressuredEcho
+                | Mode::SingleSessionGateway
+                | Mode::DisconnectOnExec
+        ) {
+            match data {
+                b"\x04" => {
+                    session.eof(channel)?;
+                    session.exit_status_request(channel, 0)?;
+                },
+                b"\x03" => session.close(channel)?,
+                _ => session.data(channel, data.to_vec())?,
+            }
+        }
         Ok(())
     }
 
@@ -346,6 +491,12 @@ impl server::Handler for Loopback {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let Some(script) = self.scripts.remove(&channel) else { return Ok(()) };
+        if script.starts_with(b"uname -s ") {
+            session.data(channel, &b"Linux\n\x1e\nID=debian\n"[..])?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            return session.close(channel);
+        }
         if self.mode == Mode::CompletionMetadata {
             use base64::Engine as _;
             let script = std::str::from_utf8(&script).unwrap();
@@ -393,6 +544,7 @@ impl server::Handler for Loopback {
                 "disabled",
                 "pebrel-hook",
                 "bridge.py",
+                "remote_tmux.py",
                 "shell.py",
                 "bashrc",
                 ".zshenv",
@@ -490,20 +642,20 @@ fn ssh_first_capability_query_receives_reply_and_input_keeps_flowing() {
         let (sender, mut input) = mpsc::unbounded_channel();
         let events = Events { replies: Some(sender.clone()), ..Events::default() };
         let options = super::super::terminal_config(nebula_terminal::term::Config {
-            suppress_bringup_da1: true,
             conpty_resize: true,
-            kitty_keyboard: true,
+            kitty_keyboard: false,
             ..Default::default()
         });
         assert!(!options.conpty_resize);
         let terminal = Arc::new(FairMutex::new(Term::new(options, &size(), events.clone())));
-        let (mut channel, token) = open_shell(&acquired, size(), None, &events).await.unwrap();
+        let (mut channel, token) =
+            open_shell(&acquired, size(), None, None, &events).await.unwrap();
         let exchange = async {
             let mut replies = Vec::new();
-            while !replies.ends_with(b"\x1b[?6c") {
+            while !replies.ends_with(b"\x1b[?62;4c") {
                 replies.extend(fixture.data.recv().await.unwrap());
             }
-            assert_eq!(replies, b"\x1b[?0u\x1b[?6c");
+            assert_eq!(replies, b"\x1b[?0u\x1b[?62;4c");
             let keys = b"\x1b[A\x1b[B\x03\x1a";
             sender.send(Msg::Input(keys.to_vec().into())).unwrap();
             let mut received = Vec::new();
@@ -528,7 +680,6 @@ fn ssh_terminal_options_preserve_preferences_but_disable_conpty_only_behavior() 
     use nebula_terminal::vte::ansi::{CursorShape, CursorStyle};
 
     let local = Config {
-        suppress_bringup_da1: true,
         conpty_resize: true,
         kitty_keyboard: true,
         scrolling_history: 42,
@@ -538,23 +689,12 @@ fn ssh_terminal_options_preserve_preferences_but_disable_conpty_only_behavior() 
         ..Default::default()
     };
     let remote = super::super::terminal_config(local.clone());
-    assert!(!remote.suppress_bringup_da1);
     assert!(!remote.conpty_resize);
     assert_eq!(remote.kitty_keyboard, local.kitty_keyboard);
     assert_eq!(remote.scrolling_history, local.scrolling_history);
     assert_eq!(remote.semantic_escape_chars, local.semantic_escape_chars);
     assert_eq!(remote.osc52, local.osc52);
     assert_eq!(remote.default_cursor_style, local.default_cursor_style);
-
-    let (sender, mut input) = mpsc::unbounded_channel();
-    let events = Events { replies: Some(sender), ..Default::default() };
-    let mut terminal = Term::new(local, &size(), events);
-    let mut parser: nebula_terminal::vte::ansi::Processor =
-        nebula_terminal::vte::ansi::Processor::new();
-    parser.advance(&mut terminal, b"\x1b[c");
-    assert!(input.try_recv().is_err(), "the pre-primed local handshake is still suppressed");
-    parser.advance(&mut terminal, b"\x1b[c");
-    assert!(matches!(input.try_recv(), Ok(Msg::Input(reply)) if reply.as_ref() == b"\x1b[?6c"));
 }
 
 #[test]
@@ -580,6 +720,7 @@ struct Fixture {
     data: mpsc::UnboundedReceiver<Vec<u8>>,
     window_changes: mpsc::UnboundedReceiver<WindowSize>,
     task: tokio::task::JoinHandle<()>,
+    channel_gate: Arc<tokio::sync::Semaphore>,
     _directory: tempfile::TempDir,
 }
 
@@ -605,12 +746,16 @@ impl Fixture {
         .unwrap();
         let config = Arc::new(server::Config {
             keys: vec![key],
+            window_size: if mode == Mode::BackpressuredEcho { 4096 } else { 2097152 },
+            maximum_packet_size: if mode == Mode::BackpressuredEcho { 512 } else { 32768 },
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             ..Default::default()
         });
         let (data_tx, data) = mpsc::unbounded_channel();
         let (window_changes_tx, window_changes) = mpsc::unbounded_channel();
+        let channel_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = channel_gate.clone();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             let mut first = true;
@@ -619,7 +764,14 @@ impl Fixture {
                 stream.set_nodelay(true).unwrap();
                 let handler = Loopback {
                     mode,
+                    last_pty: None,
                     hang: first && mode == Mode::HangFirstConnection,
+                    channel_gate: gate.clone(),
+                    reject_channel: first
+                        && matches!(
+                            mode,
+                            Mode::BusyFirstSftpChannel | Mode::BusyFirstSftpTransport
+                        ),
                     data: data_tx.clone(),
                     window_changes: window_changes_tx.clone(),
                     channels: Vec::new(),
@@ -642,7 +794,7 @@ impl Fixture {
             transport: RouteTransport::Direct,
             known_hosts_path: Some(known_hosts),
         };
-        Self { route, data, window_changes, task, _directory: directory }
+        Self { route, data, window_changes, task, channel_gate, _directory: directory }
     }
 
     async fn connect(&self) -> AcquiredSession {
@@ -661,7 +813,8 @@ fn integration_exec_routes_only_the_current_channel_token_without_accept_env() {
         let acquired = fixture.connect().await;
         let events = Events::default();
         let terminal = terminal(&events);
-        let (mut channel, token) = open_shell(&acquired, size(), None, &events).await.unwrap();
+        let (mut channel, token) =
+            open_shell(&acquired, size(), None, None, &events).await.unwrap();
         for expected in [b"snapshot".as_slice(), b"apply", b"bootstrap"] {
             assert_eq!(fixture.data.recv().await.unwrap(), expected);
         }
@@ -683,12 +836,46 @@ fn rejected_integration_exec_falls_back_to_a_fresh_ordinary_shell_channel() {
         let mut fixture = Fixture::new(Mode::RejectIntegration).await;
         let acquired = fixture.connect().await;
         let (channel, _) =
-            open_shell(&acquired, size(), Some("/requested"), &Events::default()).await.unwrap();
+            open_shell(&acquired, size(), Some("/requested"), None, &Events::default())
+                .await
+                .unwrap();
         for expected in [b"snapshot".as_slice(), b"apply", b"bootstrap", b"cd '/requested'\r"] {
             assert_eq!(fixture.data.recv().await.unwrap(), expected);
         }
         assert!(channel.pending.iter().any(
             |message| matches!(message, ChannelMsg::Data{data} if data.starts_with(b"welcome"))
+        ));
+        drop(channel);
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+#[test]
+fn a_host_with_sh_but_incompatible_exec_quoting_opens_its_ordinary_shell() {
+    check(async {
+        let fixture = Fixture::new(Mode::BrokenPosixQuoting).await;
+        let acquired = fixture.connect().await;
+        let (channel, _) =
+            open_shell(&acquired, size(), None, None, &Events::default()).await.unwrap();
+        assert!(channel.identity_input.is_none(), "unsupported startup must not run POSIX code");
+        assert!(channel.pending.iter().any(
+            |message| matches!(message, ChannelMsg::Data { data } if data.starts_with(b"welcome"))
+        ));
+        drop(channel);
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+#[test]
+fn gateway_with_a_frontend_pty_and_piped_asset_exec_opens_an_interactive_shell() {
+    check(async {
+        let fixture = Fixture::new(Mode::NoAssetExecTty).await;
+        let acquired = fixture.connect().await;
+        let (channel, _) =
+            open_shell(&acquired, size(), None, None, &Events::default()).await.unwrap();
+        assert!(channel.identity_input.is_none());
+        assert!(channel.pending.iter().any(
+            |message| matches!(message, ChannelMsg::Data { data } if data.starts_with(b"welcome"))
         ));
         drop(channel);
         fixture.forget(&acquired.session).await;
@@ -751,7 +938,7 @@ fn rejected_pty_and_shell_do_not_become_ready() {
             let fixture = Fixture::new(mode).await;
             let acquired = fixture.connect().await;
             let events = Events::default();
-            let result = open_shell(&acquired, size(), None, &events).await;
+            let result = open_shell(&acquired, size(), None, None, &events).await;
             assert!(result.is_err());
             assert!(
                 !events.stages.lock().unwrap().iter().any(|stage| matches!(stage, SshStage::Ready))
@@ -767,7 +954,7 @@ fn shell_confirmation_preserves_early_output_and_remote_directory() {
         let mut fixture = Fixture::new(Mode::Open).await;
         let acquired = fixture.connect().await;
         let (channel, _) =
-            open_shell(&acquired, size(), Some("/srv/Team's App "), &Events::default())
+            open_shell(&acquired, size(), Some("/srv/Team's App "), None, &Events::default())
                 .await
                 .unwrap();
         assert!(channel.pending.iter().any(
@@ -787,7 +974,7 @@ fn windows_ssh_shell_bootstrap_installs_cwd_reporting() {
         let mut fixture = Fixture::new(Mode::WindowsShell).await;
         let acquired = fixture.connect().await;
         let (channel, _) =
-            open_shell(&acquired, size(), Some("/C:/Users/Team's App"), &Events::default())
+            open_shell(&acquired, size(), Some("/C:/Users/Team's App"), None, &Events::default())
                 .await
                 .unwrap();
         let command = fixture.data.recv().await.unwrap();
@@ -808,7 +995,8 @@ fn ssh_resize_updates_grid_and_remote_pty() {
         let acquired = fixture.connect().await;
         let events = Events::default();
         let terminal = terminal(&events);
-        let (mut channel, token) = open_shell(&acquired, size(), None, &events).await.unwrap();
+        let (mut channel, token) =
+            open_shell(&acquired, size(), None, None, &events).await.unwrap();
         let (input_tx, mut input) = mpsc::unbounded_channel();
         let pump_terminal = Arc::clone(&terminal);
         let pump_events = events.clone();
@@ -856,6 +1044,185 @@ fn ssh_resize_updates_grid_and_remote_pty() {
 }
 
 #[test]
+fn ssh_delayed_synchronized_redraw_keeps_the_complete_screen_visible() {
+    check(async {
+        let mut fixture = Fixture::new(Mode::EchoOutput).await;
+        let acquired = fixture.connect().await;
+        let (wake_tx, mut wakes) = mpsc::unbounded_channel();
+        let events = Events { wakeups: Some(wake_tx), ..Default::default() };
+        let terminal = terminal(&events);
+        let (mut channel, token) =
+            open_shell(&acquired, size(), None, None, &events).await.unwrap();
+        let (input_tx, mut input) = mpsc::unbounded_channel();
+        let pump_terminal = Arc::clone(&terminal);
+        let pump_events = events.clone();
+        let running = tokio::spawn(async move {
+            pump(&mut channel, token, size(), &pump_terminal, &pump_events, &mut input).await
+        });
+        wakes.recv().await.unwrap(); // Initial shell output.
+
+        for bytes in [b"\x1b[2J\x1b[HCOMPLETE".as_slice(), b"\x1b[?2026h\x1b[HEARLY HISTORY"] {
+            input_tx.send(Msg::Input(bytes.to_vec().into())).unwrap();
+            assert_eq!(fixture.data.recv().await.unwrap(), bytes);
+            wakes.recv().await.unwrap();
+        }
+        // Longer than the parser's local-PTY default, but a realistic network gap.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let first_row = || {
+            use nebula_terminal::index::{Column, Line};
+            let terminal = terminal.lock();
+            (0..terminal.columns())
+                .map(|column| terminal.grid()[Line(0)][Column(column)].c)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+        assert_eq!(first_row(), "COMPLETE", "an incomplete remote redraw became visible");
+
+        // Holding a display frame must not hold keyboard input behind it.
+        input_tx.send(Msg::Input(b"key".to_vec().into())).unwrap();
+        assert_eq!(fixture.data.recv().await.unwrap(), b"key");
+        wakes.recv().await.unwrap();
+        assert_eq!(first_row(), "COMPLETE");
+
+        let final_frame = b"\x1b[2J\x1b[HLATEST\x1b[?2026l";
+        input_tx.send(Msg::Input(final_frame.to_vec().into())).unwrap();
+        assert_eq!(fixture.data.recv().await.unwrap(), final_frame);
+        wakes.recv().await.unwrap();
+        assert_eq!(first_row(), "LATEST");
+
+        input_tx.send(Msg::Input(b"\x1b[?2026h\x1b[2J\x1b[HRECOVERED".to_vec().into())).unwrap();
+        fixture.data.recv().await.unwrap();
+        wakes.recv().await.unwrap();
+        assert_eq!(first_row(), "LATEST");
+        // A silent peer that omits the end marker cannot freeze the pane.
+        tokio::time::timeout(Duration::from_secs(2), wakes.recv()).await.unwrap().unwrap();
+        assert_eq!(first_row(), "RECOVERED");
+        input_tx.send(Msg::Shutdown).unwrap();
+        assert!(running.await.unwrap().is_ok());
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+#[test]
+fn ssh_unfinished_synchronized_output_is_preserved_on_exit_disconnect_and_shutdown() {
+    check(async {
+        for ending in [Some(b'\x04'), Some(b'\x03'), None] {
+            let mut fixture = Fixture::new(Mode::EchoOutput).await;
+            let acquired = fixture.connect().await;
+            let (wake_tx, mut wakes) = mpsc::unbounded_channel();
+            let events = Events { wakeups: Some(wake_tx), ..Default::default() };
+            let terminal = terminal(&events);
+            let (mut channel, token) =
+                open_shell(&acquired, size(), None, None, &events).await.unwrap();
+            let (input_tx, mut input) = mpsc::unbounded_channel();
+            let pump_terminal = Arc::clone(&terminal);
+            let pump_events = events.clone();
+            let running = tokio::spawn(async move {
+                pump(&mut channel, token, size(), &pump_terminal, &pump_events, &mut input).await
+            });
+            wakes.recv().await.unwrap();
+            input_tx
+                .send(Msg::Input(b"\x1b[?2026h\x1b[2J\x1b[HFINAL OUTPUT".to_vec().into()))
+                .unwrap();
+            fixture.data.recv().await.unwrap();
+            wakes.recv().await.unwrap();
+            input_tx
+                .send(ending.map_or(Msg::Shutdown, |byte| Msg::Input(vec![byte].into())))
+                .unwrap();
+            let result = running.await.unwrap();
+            assert_eq!(result.is_ok(), ending != Some(b'\x03'));
+            let terminal = terminal.lock();
+            use nebula_terminal::index::{Column, Line};
+            let row: String = (0..terminal.columns())
+                .map(|column| terminal.grid()[Line(0)][Column(column)].c)
+                .collect();
+            assert_eq!(row.trim_end(), "FINAL OUTPUT");
+            drop(terminal);
+            fixture.forget(&acquired.session).await;
+        }
+    });
+}
+
+#[test]
+fn ssh_queued_unmarked_redraw_publishes_once_and_preserves_split_text() {
+    check(async {
+        let fixture = Fixture::new(Mode::Open).await;
+        let acquired = fixture.connect().await;
+        let (wake_tx, mut wakes) = mpsc::unbounded_channel();
+        let events = Events { wakeups: Some(wake_tx), ..Default::default() };
+        let terminal = terminal(&events);
+        let (mut channel, token) =
+            open_shell(&acquired, size(), None, None, &events).await.unwrap();
+        channel.pending.clear();
+        // An already received redraw has no frame markers. Packet boundaries
+        // must not each trigger a separate display update or alter UTF-8/VT order.
+        for row in 0..100 {
+            channel.pending.push_back(ChannelMsg::Data {
+                data: format!("\r\nEARLY HISTORY {row:03}").into_bytes().into(),
+            });
+        }
+        let final_frame = "\x1b[2J\x1b[HLATEST 中文".as_bytes();
+        for bytes in final_frame.chunks(3) {
+            channel.pending.push_back(ChannelMsg::ExtendedData { data: bytes.into(), ext: 1 });
+        }
+        let (input_tx, mut input) = mpsc::unbounded_channel();
+        input_tx.send(Msg::Shutdown).unwrap();
+        pump(&mut channel, token, size(), &terminal, &events, &mut input).await.unwrap();
+        let mut wakeups = 0;
+        while wakes.try_recv().is_ok() {
+            wakeups += 1;
+        }
+        assert_eq!(wakeups, 1, "one queued redraw produced {wakeups} display updates");
+        use nebula_terminal::index::{Column, Line};
+        let terminal = terminal.lock();
+        let row: String = (0..terminal.columns())
+            .map(|column| terminal.grid()[Line(0)][Column(column)].c)
+            .collect();
+        assert!(row.starts_with("LATEST 中 文"), "{row:?}");
+        drop(terminal);
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+#[test]
+fn ssh_output_batches_yield_at_control_messages_and_work_limits() {
+    check(async {
+        let fixture = Fixture::new(Mode::Open).await;
+        let acquired = fixture.connect().await;
+        let events = Events::default();
+        let terminal = terminal(&events);
+        let (mut channel, _) = open_shell(&acquired, size(), None, None, &events).await.unwrap();
+        let mut stream = StreamProcessor::default();
+
+        for count in [1usize, 127, 128, 256] {
+            channel.pending =
+                (0..count).map(|_| ChannelMsg::Data { data: b"x".as_slice().into() }).collect();
+            channel.pending.push_back(ChannelMsg::Eof);
+            channel.pending.push_back(ChannelMsg::ExitStatus { exit_status: 0 });
+            let first = channel.pending.pop_front().unwrap();
+            feed_ready_output(&mut channel, first, &mut stream, &terminal, &events);
+            let remaining_data = count.saturating_sub(128);
+            assert_eq!(channel.pending.len(), remaining_data + 2);
+            if remaining_data == 0 {
+                assert!(matches!(channel.next_message().await, Some(ChannelMsg::Eof)));
+                assert!(matches!(
+                    channel.next_message().await,
+                    Some(ChannelMsg::ExitStatus { .. })
+                ));
+            }
+        }
+
+        channel.pending =
+            (0..8).map(|_| ChannelMsg::Data { data: vec![b'\r'; 32 * 1024].into() }).collect();
+        let first = channel.pending.pop_front().unwrap();
+        feed_ready_output(&mut channel, first, &mut stream, &terminal, &events);
+        assert_eq!(channel.pending.len(), 6, "large packets must yield at the byte budget");
+        fixture.forget(&acquired.session).await;
+    });
+}
+
+#[test]
 fn unexpected_disconnect_preserves_pane_but_explicit_exit_closes_it() {
     check(async {
         for mode in [Mode::DropWithoutStatus, Mode::ExitAfterEof] {
@@ -863,7 +1230,8 @@ fn unexpected_disconnect_preserves_pane_but_explicit_exit_closes_it() {
             let acquired = fixture.connect().await;
             let events = Events::default();
             let terminal = terminal(&events);
-            let (mut channel, token) = open_shell(&acquired, size(), None, &events).await.unwrap();
+            let (mut channel, token) =
+                open_shell(&acquired, size(), None, None, &events).await.unwrap();
             let (_input_tx, mut input) = mpsc::unbounded_channel();
             let result = pump(&mut channel, token, size(), &terminal, &events, &mut input).await;
             assert_eq!(result.is_ok(), mode == Mode::ExitAfterEof);
@@ -892,8 +1260,15 @@ fn hung_channel_does_not_lock_reuse_and_fresh_connection_can_retry() {
         let fixture = Fixture::new(Mode::HangFirstConnection).await;
         let acquired = fixture.connect().await;
         let events = Events::default();
-        let opening =
-            open_shell_with_budget(&acquired, size(), None, &events, Duration::from_millis(100));
+        let opening = open_shell_with_budget(
+            &acquired,
+            size(),
+            None,
+            None,
+            &events,
+            Duration::from_millis(100),
+            true,
+        );
         let reuse = async {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let reused = fixture.connect().await;
@@ -904,7 +1279,7 @@ fn hung_channel_does_not_lock_reuse_and_fresh_connection_can_retry() {
         fixture.forget(&acquired.session).await;
         let replacement = fixture.connect().await;
         assert!(!Arc::ptr_eq(&replacement.session, &acquired.session));
-        let (channel, _) = open_shell(&replacement, size(), None, &events).await.unwrap();
+        let (channel, _) = open_shell(&replacement, size(), None, None, &events).await.unwrap();
         assert!(!super::super::evict_pooled_session(&replacement.key, &acquired.session).await);
         let reused = fixture.connect().await;
         assert!(Arc::ptr_eq(&reused.session, &replacement.session));
@@ -1132,196 +1507,122 @@ fn completion_real_ssh_git_and_project_scripts_end_to_end() {
     });
 }
 
-/// 已认证的监控直接复用传输；原标识无需可再次解析，超时仅关闭查询通道。
 #[test]
-fn connected_monitor_probe_skips_resolution_and_keeps_the_terminal_connection() {
+fn ssh_echo_keeps_draining_while_a_large_input_waits_for_window_space() {
     check(async {
-        let fixture = Fixture::new(Mode::CompletionMetadata).await;
-        let destination = format!("monitor <connected {}>", fixture.route.destination.port);
-        let budget = Duration::from_secs(1);
-        assert!(
-            super::super::exec_capture_connected(&destination, "probe", &[], budget, 1024)
-                .await
-                .is_err()
-        );
+        let mut fixture = Fixture::new(Mode::BackpressuredEcho).await;
         let acquired = fixture.connect().await;
-        {
-            let mut pool = super::super::connection_pool().lock().await;
-            pool.get_mut(&fixture.route.pool_key()).unwrap().destination = destination.clone();
-        }
-        assert!(
-            SshDestination::parse(&destination).is_err(),
-            "this fixture cannot use the address resolution path"
+        let (sender, mut input) = mpsc::unbounded_channel();
+        let events = Events::default();
+        let terminal = terminal(&events);
+        let (mut channel, token) =
+            open_shell(&acquired, size(), None, None, &events).await.unwrap();
+        let bytes = b"echo remains responsive\r\n".repeat(20_000);
+        sender.send(Msg::Input(bytes.clone().into())).unwrap();
+        let exchange = async {
+            let mut received = Vec::with_capacity(bytes.len());
+            while received.len() < bytes.len() {
+                received.extend(fixture.data.recv().await.unwrap());
+            }
+            assert_eq!(received, bytes);
+            sender.send(Msg::Input(vec![4].into())).unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            pump(&mut channel, token, size(), &terminal, &events, &mut input),
+            exchange,
         );
-        // 真实接口必须能跨 GPUI/SSH 执行器，不能只在当前线程的测试运行时通过。
-        fn assert_send<T: Send>(_: &T) {}
-        let first_query =
-            super::super::exec_capture_connected(&destination, "probe", &[], budget, 1024);
-        assert_send(&first_query);
-        let first = first_query.await.unwrap();
-        assert!(first.starts_with("refs/heads/"));
-        assert!(
-            super::super::exec_capture_connected(&destination, "probe", &[], budget, 4)
-                .await
-                .is_err()
-        );
-        assert!(
-            super::super::exec_capture_connected(
-                &destination,
-                "hang",
-                &[],
-                Duration::from_millis(40),
-                1024
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            !acquired.session.is_closed(),
-            "query failure must not close the interactive transport"
-        );
-        assert_eq!(
-            super::super::exec_capture_connected(&destination, "probe", &[], budget, 1024)
-                .await
-                .unwrap(),
-            first
-        );
-        let duplicate = format!("monitor-duplicate-{}", fixture.route.destination.port);
-        {
-            let mut pool = super::super::connection_pool().lock().await;
-            pool.insert(
-                duplicate.clone(),
-                super::super::PooledSession::new(acquired.session.clone(), destination.clone()),
-            );
-        }
-        let ambiguous =
-            super::super::exec_capture_connected(&destination, "probe", &[], budget, 1024).await;
-        super::super::connection_pool().lock().await.remove(&duplicate);
-        assert!(ambiguous.is_err(), "multiple active routes must not be guessed");
+        result.unwrap();
         fixture.forget(&acquired.session).await;
     });
 }
 
-/// Windows SSH 没有 sh 时，资源采集仍须复用已认证连接，并缓存已验证的采集方式。
-#[test]
-fn windows_ssh_resource_monitor_reads_without_posix_shell() {
-    check(async {
-        let mut fixture = Fixture::new(Mode::WindowsMonitor).await;
-        let acquired = fixture.connect().await;
-        let destination = fixture.route.destination.original.clone();
-        let mut sampler = crate::resource_monitor::RemoteSampler::default();
-        let snapshot = sampler
-            .read(&destination)
-            .await
-            .expect("Windows SSH resource monitoring must not require sh or /proc");
-        assert_eq!(snapshot.cpu_percent, Some(25.0));
-        assert_eq!(snapshot.memory.used, 4096);
-        sampler.read(&destination).await.unwrap();
-        let commands: Vec<_> = std::iter::from_fn(|| fixture.data.try_recv().ok()).collect();
-        assert_eq!(commands.len(), 3, "the second sample must not retry the missing sh");
-        assert_eq!(commands[0], b"sh -s");
-        assert!(!acquired.session.is_closed());
-        fixture.forget(&acquired.session).await;
-    });
-}
+mod keepalive;
+mod monitor;
+mod sftp;
 
-/// Windows SSH 的 GPU 查询须使用 Windows 可执行程序，不依赖 sh 的 PATH 和语法。
 #[test]
-fn windows_ssh_gpu_monitor_reads_without_posix_shell() {
+fn shell_only_gateways_receive_terminal_input_on_their_first_channel() {
     check(async {
-        let mut fixture = Fixture::new(Mode::WindowsMonitor).await;
-        let acquired = fixture.connect().await;
-        let destination = fixture.route.destination.original.clone();
-        let mut sampler = crate::resource_monitor::gpu::RemoteSampler::default();
-        let devices = sampler
-            .read(&destination)
-            .await
-            .expect("Windows SSH GPU monitoring must not require sh");
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].utilization, Some(36.0));
-        sampler.read(&destination).await.unwrap();
-        let commands: Vec<_> = std::iter::from_fn(|| fixture.data.try_recv().ok()).collect();
-        assert_eq!(commands.len(), 3, "the second GPU sample must use the known Windows query");
-        assert_eq!(commands[0], b"sh -s");
-        assert!(!acquired.session.is_closed());
-        fixture.forget(&acquired.session).await;
-    });
-}
-
-/// Windows CIM 冷启动及常规采样可以超过旧三秒限时，仍受各自的明确预算约束。
-#[test]
-fn windows_ssh_monitor_has_distinct_cold_and_warm_budgets() {
-    check(async {
-        let fixture = Fixture::new(Mode::WindowsMonitorSlow).await;
-        let acquired = fixture.connect().await;
-        let mut sampler = crate::resource_monitor::RemoteSampler::default();
-        for _ in 0..2 {
-            assert!(sampler.read(&fixture.route.destination.original).await.is_ok());
-        }
-        fixture.forget(&acquired.session).await;
-    });
-}
-
-/// 查询失败后重新识别环境，不能让失效缓存把后续采样永久困在错误命令上。
-#[test]
-fn windows_ssh_monitor_retries_detection_after_a_failed_query() {
-    check(async {
-        let mut fixture = Fixture::new(Mode::WindowsMonitorFlaky).await;
-        let acquired = fixture.connect().await;
-        let mut sampler = crate::resource_monitor::RemoteSampler::default();
-        let destination = &fixture.route.destination.original;
-        assert!(sampler.read(destination).await.is_ok());
-        assert!(sampler.read(destination).await.is_err());
-        assert!(sampler.read(destination).await.is_ok());
-        let commands: Vec<_> = std::iter::from_fn(|| fixture.data.try_recv().ok()).collect();
-        assert_eq!(commands.len(), 5);
-        assert_eq!(commands[3], b"sh -s");
-        assert!(!acquired.session.is_closed());
-        fixture.forget(&acquired.session).await;
-    });
-}
-
-/// 关闭面板可取消 Windows 冷查询，之后仍能在原认证传输上继续采样。
-#[test]
-fn windows_ssh_monitor_cancellation_keeps_the_authenticated_transport() {
-    check(async {
-        let mut fixture = Fixture::new(Mode::WindowsMonitorCancelled).await;
-        let acquired = fixture.connect().await;
-        let mut sampler = crate::resource_monitor::RemoteSampler::default();
-        let destination = fixture.route.destination.original.clone();
-        {
-            let query = sampler.read(&destination);
-            tokio::pin!(query);
+        for mode in [Mode::SingleSessionGateway, Mode::DisconnectOnExec] {
+            let mut fixture = Fixture::new(mode).await;
+            let (acquired, mut shell, _) =
+                connect_shell(&fixture.route, size(), None, None, &Events::default())
+                    .await
+                    .unwrap();
+            assert!(shell.identity_input.is_none());
+            assert!(!shell.allows_auxiliary_channels);
+            assert!(super::super::pool::cached(&acquired.key).await.is_none());
+            if mode == Mode::DisconnectOnExec {
+                assert_eq!(fixture.data.recv().await.unwrap(), b"forbidden-exec");
+            }
+            shell.data_bytes(b"pwd\r".to_vec()).await.unwrap();
+            assert_eq!(fixture.data.recv().await.unwrap(), b"pwd\r");
             loop {
-                tokio::select! {
-                    result = &mut query => panic!("query must remain pending before cancellation: {result:?}"),
-                    command = fixture.data.recv() => {
-                        if command.unwrap().starts_with(b"powershell.exe ") { break; }
-                    },
+                let message = shell.next_message().await.expect("gateway closed the shell");
+                if matches!(message, ChannelMsg::Data { data } if &data[..] == b"pwd\r") {
+                    break;
                 }
             }
+            shell.finish().await.unwrap();
+            fixture.forget(&acquired.session).await;
         }
-        assert!(sampler.read(&destination).await.is_ok());
-        assert!(!acquired.session.is_closed());
-        fixture.forget(&acquired.session).await;
     });
 }
 
-/// Linux 正常响应不新增 Windows 探测或额外查询，保持原有低成本采样路径。
 #[test]
-fn linux_ssh_monitor_keeps_one_exec_per_sample() {
+fn ordinary_shells_with_an_extra_channel_still_learn_the_host_icon() {
     check(async {
-        let mut fixture = Fixture::new(Mode::LinuxMonitor).await;
-        let acquired = fixture.connect().await;
-        let mut sampler = crate::resource_monitor::RemoteSampler::default();
-        for _ in 0..2 {
-            let snapshot = sampler.read(&fixture.route.destination.original).await.unwrap();
-            assert_eq!(snapshot.memory.total, 1024 * 1024);
+        for mode in [Mode::BrokenPosixQuoting, Mode::RejectIntegration] {
+            let fixture = Fixture::new(mode).await;
+            let (icons, mut received) = mpsc::unbounded_channel();
+            let events = Events { icons: Some(icons), ..Default::default() };
+            let (acquired, mut shell, _) =
+                connect_shell(&fixture.route, size(), None, None, &events).await.unwrap();
+            assert!(shell.identity_input.is_none());
+            assert!(Arc::ptr_eq(&fixture.connect().await.session, &acquired.session));
+            let profiles = fixture._directory.path().join("ssh_profiles.json");
+            let probe = super::super::remote_os::learn_while_connected(
+                &profiles,
+                &fixture.route.destination.original,
+                &acquired.session,
+                shell.allows_auxiliary_channels,
+                &events,
+            );
+            tokio::select! {
+                never = probe => match never {},
+                icon = received.recv() => assert_eq!(icon, Some(Some("debian".to_owned()))),
+            }
+            shell.finish().await.unwrap();
+            fixture.forget(&acquired.session).await;
         }
-        let commands: Vec<_> = std::iter::from_fn(|| fixture.data.try_recv().ok())
-            .filter_map(|data| data.strip_prefix(b"MONITOR_EXEC:").map(|command| command.to_vec()))
-            .collect();
-        assert_eq!(commands, vec![b"sh -s".to_vec(), b"sh -s".to_vec()]);
-        fixture.forget(&acquired.session).await;
+    });
+}
+
+#[test]
+fn concurrent_cold_panes_keep_their_channels_and_publish_only_a_ready_transport() {
+    check(async {
+        let mut fixture = Fixture::new(Mode::HangFirstConnection).await;
+        let events = Events::default();
+        let mut opening = Box::pin(connect_shell(&fixture.route, size(), None, None, &events));
+        tokio::select! {
+            _ = &mut opening => panic!("first PTY is still pending"),
+            event = fixture.data.recv() => assert_eq!(event.unwrap(), b"channel-pending"),
+        }
+        let key = fixture.route.pool_key();
+        assert!(super::super::pool::cached(&key).await.is_none());
+        let (second, mut second_shell, _) =
+            connect_shell(&fixture.route, size(), None, None, &events).await.unwrap();
+        assert!(Arc::ptr_eq(&fixture.connect().await.session, &second.session));
+        fixture.channel_gate.add_permits(1);
+        let (first, mut first_shell, _) = opening.await.unwrap();
+        assert!(!Arc::ptr_eq(&first.session, &second.session));
+        assert!(Arc::ptr_eq(&fixture.connect().await.session, &second.session));
+        first_shell.data_bytes(b"first".to_vec()).await.unwrap();
+        assert_eq!(fixture.data.recv().await.unwrap(), b"first");
+        second_shell.data_bytes(b"second".to_vec()).await.unwrap();
+        assert_eq!(fixture.data.recv().await.unwrap(), b"second");
+        first_shell.finish().await.unwrap();
+        second_shell.finish().await.unwrap();
+        fixture.forget(&second.session).await;
     });
 }

@@ -2,10 +2,19 @@ use super::*;
 
 impl SettingsPane {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_activation(window, |pane, window, cx| {
+            if !window.is_window_active() {
+                pane.set_wallpaper_peek(false, cx);
+            }
+        })
+        .detach();
         let runtime = RuntimeSettings::load();
         let language = crate::gpui_shell::config::ui_language(cx);
         let mut selects: Vec<(&'static str, SharedSelect, &'static [&'static str])> = Vec::new();
-        let mut subscriptions = Vec::new();
+        let mut subscriptions =
+            vec![cx.observe_global::<crate::gpui_shell::completion_history::ClearState>(
+                |_, cx| cx.notify(),
+            )];
 
         let mut add_select = |key: &'static str,
                               values: &'static [&'static str],
@@ -148,6 +157,13 @@ impl SettingsPane {
             cx,
         );
         add_select(
+            "tab_sleep_minutes",
+            nebula_settings::TabSleep::VALUES,
+            runtime.tab_sleep.settings_value(),
+            window,
+            cx,
+        );
+        add_select(
             "vcs_display",
             &["auto", "git", "svn"],
             runtime.vcs_display.settings_value(),
@@ -269,11 +285,8 @@ impl SettingsPane {
 
         // 与旧壳的默认 Shell 菜单共用检测层：不能在设置页另维护一份两项
         // 白名单，否则 CMD/Nushell/WSL 会出现在新建终端菜单，却无法设为默认。
-        // 选项 = 彩色品牌 PNG（extra/shell-icons，与旧壳设置页/命令面板同
-        // 一批资产）+ 名称，闭态与下拉同源（SelectItem::display_title/render）。
-        let shell_icon_scale = window.scale_factor().max(0.5);
-        let (shell_items, shell_index) =
-            shell_select_items(&shell_current, shell_icon_scale, language);
+        crate::shell_detect::refresh_detection();
+        let (shell_items, shell_index) = shell_select_items(&shell_current, language);
         let shell_select = cx.new(|cx| {
             SelectState::new(shell_items, Some(IndexPath::default().row(shell_index)), window, cx)
         });
@@ -370,7 +383,13 @@ impl SettingsPane {
             .unwrap_or(0);
         let proxy_protocol_select = cx.new(|cx| {
             SelectState::new(
-                vec![SharedString::from("SOCKS5"), SharedString::from("HTTP")],
+                crate::display::MANUAL_PROXY_PROTOCOL_OPTIONS
+                    .iter()
+                    .copied()
+                    .map(|protocol| {
+                        SharedString::from(crate::display::manual_proxy_protocol_label(protocol))
+                    })
+                    .collect::<Vec<_>>(),
                 Some(IndexPath::default().row(proxy_protocol_ix)),
                 window,
                 cx,
@@ -421,10 +440,9 @@ impl SettingsPane {
             active_provider.website_url,
             active_provider.base_url,
             active_provider.model,
-            active_provider.models.join(", "),
         ];
         let provider_placeholders = provider_input_placeholders(language);
-        let provider_inputs = provider_values
+        let provider_inputs: Vec<Entity<InputState>> = provider_values
             .into_iter()
             .zip(provider_placeholders)
             .map(|(value, placeholder)| {
@@ -433,6 +451,9 @@ impl SettingsPane {
                 })
             })
             .collect();
+
+        let provider_ui = super::providers::ProviderUi::new(window, cx);
+        subscriptions.extend(provider_ui.subscribe(&provider_inputs, window, cx));
 
         // 远端备份的非密文槽位输入（容量按最多槽位的协议 S3 = 4）；值在
         // 构造体内按当前协议回填。
@@ -534,10 +555,9 @@ impl SettingsPane {
 
         let font_family_cjk_input = cx.new(|cx| {
             InputState::new(window, cx).default_value(
-                runtime
-                    .font_family_cjk
-                    .clone()
-                    .unwrap_or_else(|| crate::font_install::REQUIRED_FONT_FAMILY.to_owned()),
+                runtime.font_family_cjk.clone().unwrap_or_else(|| {
+                    cx.global::<crate::gpui_shell::config::Settings>().font_family.clone()
+                }),
             )
         });
         subscriptions.push(cx.subscribe_in(
@@ -545,6 +565,36 @@ impl SettingsPane {
             window,
             |this: &mut Self, _, event: &InputEvent, window, cx| {
                 this.on_cjk_font_family_input_event(event, window, cx);
+            },
+        ));
+
+        let ui_font_family_input =
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(localized_input_placeholder("font_family", language))
+                    .default_value(runtime.ui_font_family.clone().unwrap_or_else(|| {
+                        crate::gpui_shell::typography::UI_FONT_FAMILY.to_owned()
+                    }))
+            });
+        subscriptions.push(cx.subscribe_in(
+            &ui_font_family_input,
+            window,
+            |this: &mut Self, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let default = crate::gpui_shell::typography::UI_FONT_FAMILY;
+                    let entered = input.read(cx).value().trim().to_owned();
+                    // 默认字体显示真实名称，但不把占位默认值变成用户覆盖设置。
+                    let value =
+                        if entered.eq_ignore_ascii_case(default) { String::new() } else { entered };
+                    if value != this.runtime.ui_font_family.as_deref().unwrap_or_default() {
+                        this.persist(&[("ui_font_family", value)], cx);
+                    }
+                    let displayed =
+                        this.runtime.ui_font_family.as_deref().unwrap_or(default).to_owned();
+                    if input.read(cx).value().as_ref() != displayed {
+                        input.update(cx, |state, cx| state.set_value(displayed, window, cx));
+                    }
+                }
             },
         ));
 
@@ -633,8 +683,11 @@ impl SettingsPane {
             runtime,
             launch_at_login: crate::platform::startup::launch_at_login(),
             active_section: 1,
+            active_nav_child: None,
+            nav_scroll: gpui::ScrollHandle::new(),
             agents: agents::AgentSettingsState::new(cx),
             mobile: mobile::MobileState::new(window, cx),
+            plugins: plugins::PluginsState::new(),
             appearance_picker: None,
             appearance_picker_seq: 0,
             shader_picker: None,
@@ -674,6 +727,9 @@ impl SettingsPane {
             theme_foreground_picker: theme_foreground::ThemeForegroundState::new(cx),
             opacity_slider,
             wallpaper_opacity_slider,
+            wallpaper_peek: false,
+            wallpaper_peek_changed: false,
+            collapsed_nav_section: None,
             scroll_speed_slider,
             scroll_speed_focus,
             proxy_url_input,
@@ -681,6 +737,7 @@ impl SettingsPane {
             proxy_test_seq: 0,
             proxy_test_status: crate::display::ProxyTestStatus::Idle,
             provider_store,
+            provider_ui,
             provider_inputs,
             provider_status: None,
             provider_test_seq: 0,
@@ -689,6 +746,7 @@ impl SettingsPane {
             provider_codex_confirm: None,
             ssh_library,
             ssh_hosts: crate::gpui_shell::ssh_hosts::SshHostLists::load(),
+            ssh_icon_refresh: None,
             ssh_username_input,
             ssh_destination_input,
             ssh_port_input,
@@ -721,6 +779,7 @@ impl SettingsPane {
             font_imported: Vec::new(),
             font_family_input,
             font_family_cjk_input,
+            ui_font_family_input,
             font_size_input,
             font_size_editing: None,
             font_picker_trigger_bounds: None,

@@ -5,6 +5,53 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[gpui::test]
+fn runtime_submission_reencodes_enter_after_keyboard_mode_changes(cx: &mut TestAppContext) {
+    let (view, window, receiver) = open(cx);
+    view.update(window, |view, cx| {
+        view.session.as_ref().unwrap().term.lock().set_options(nebula_terminal::term::Config {
+            kitty_keyboard: true,
+            ..Default::default()
+        });
+        view.running_program = Some("claude".into());
+        view.runtime_prompt("cold start".into(), true, cx).unwrap();
+        assert!(matches!(receiver.try_recv().unwrap(), Msg::Input(bytes)
+            if bytes.as_ref() == b"cold start"));
+        // A cold CLI can negotiate the CSI u protocol after accepting its initial text.
+        feed(view, b"\x1b[>1u\r\n> cold start");
+        assert!(view.term_mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        view.flush_pending_runtime_submit(cx);
+        assert!(matches!(receiver.try_recv().unwrap(), Msg::Input(bytes)
+            if bytes.as_ref() == b"\x1b[C\x1b[13u"));
+        view.process_event(TermEvent::Wakeup, cx);
+        assert!(receiver.try_recv().is_err(), "submit Enter exactly once");
+    });
+}
+
+#[gpui::test]
+fn runtime_submission_reencodes_enter_when_keyboard_mode_returns_to_legacy(
+    cx: &mut TestAppContext,
+) {
+    let (view, window, receiver) = open(cx);
+    view.update(window, |view, cx| {
+        view.session.as_ref().unwrap().term.lock().set_options(nebula_terminal::term::Config {
+            kitty_keyboard: true,
+            ..Default::default()
+        });
+        view.running_program = Some("claude".into());
+        feed(view, b"\x1b[>1u");
+        assert!(view.term_mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        view.runtime_prompt("legacy echo".into(), true, cx).unwrap();
+        assert!(matches!(receiver.try_recv().unwrap(), Msg::Input(bytes)
+            if bytes.as_ref() == b"legacy echo"));
+        feed(view, b"\x1b[<u\r\n> legacy echo");
+        view.flush_pending_runtime_submit(cx);
+        assert!(matches!(receiver.try_recv().unwrap(), Msg::Input(bytes)
+            if bytes.as_ref() == b"\x1b[C\r"));
+        assert!(view.pending_runtime_submit.is_none());
+    });
+}
+
+#[gpui::test]
 fn runtime_submission_codex_prompt_does_not_depend_on_a_repaint(cx: &mut TestAppContext) {
     let (view, window, receiver) = open(cx);
     view.update(window, |view, cx| {
@@ -201,4 +248,41 @@ fn ssh_exit_and_failure_cancel_pending_forward_and_hide_remote_actions(cx: &mut 
             assert!(view.ready_ssh_destination().is_none());
         });
     }
+}
+
+/// Issue #806: a remote `rz` left the pane in ZMODEM raw mode with no way out.
+#[gpui::test]
+fn remote_zmodem_offer_is_cancelled_on_the_pty_and_reported_once(cx: &mut TestAppContext) {
+    let (view, window, _) = open(cx);
+    let reported = Rc::new(Cell::new(0));
+    let _subscription = window.update(|_, cx| {
+        let reported = reported.clone();
+        cx.subscribe(&view, move |_, event, _| {
+            if matches!(event, TerminalViewEvent::ZmodemCancelled) {
+                reported.set(reported.get() + 1);
+            }
+        })
+    });
+    view.update(window, |view, cx| {
+        let (session, writes, mut events, proxy) =
+            crate::gpui_shell::terminal::session::test_session_with_events();
+        view.session = Some(session);
+        let mut stream = nebula_terminal::event_loop::StreamProcessor::default();
+        let wire = b"rz waiting to receive.**\x18B0100000023be50\r\x8a\x11";
+        for chunk in wire.chunks(7) {
+            stream.feed(&mut view.session.as_ref().unwrap().term.lock(), &proxy, chunk);
+        }
+        while let Ok(event) = events.try_recv() {
+            view.process_event(event, cx);
+        }
+        let written: Vec<u8> = writes
+            .try_iter()
+            .flat_map(|msg| match msg {
+                Msg::Input(bytes) => bytes.into_owned(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(written, nebula_terminal::zmodem::ABORT_SEQUENCE.as_bytes());
+    });
+    assert_eq!(reported.get(), 1);
 }

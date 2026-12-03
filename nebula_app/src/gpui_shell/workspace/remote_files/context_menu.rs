@@ -30,7 +30,7 @@ impl NebulaWorkspace {
         if entry.is_parent {
             return;
         }
-        self.remote_browser.selected = Some(entry.path.clone());
+        self.remote_action_selection(&entry);
         let language = crate::gpui_shell::config::ui_language(cx);
         let busy = self.remote_transfer_working();
         let clipboard = self.remote_browser.clipboard.is_some();
@@ -105,7 +105,7 @@ impl NebulaWorkspace {
         if !self.remote_transfer_target_matches(target) {
             return;
         }
-        self.remote_browser.selected = Some(entry.path.clone());
+        self.remote_action_selection(&entry);
         match action {
             RemoteFileAction::Open => self.remote_activate(entry, true, window, cx),
             RemoteFileAction::Terminal => {
@@ -139,56 +139,9 @@ impl NebulaWorkspace {
                 }
             },
             RemoteFileAction::Reload => self.remote_refresh(cx),
-            RemoteFileAction::Delete => {
-                self.request_remote_delete(entry, target.clone(), window, cx)
-            },
+            // 删除沿用多选确认与批量回收流程，菜单项只决定作用对象。
+            RemoteFileAction::Delete => self.request_remote_deletion(window, cx),
         }
         cx.notify();
-    }
-
-    /// 远端没有回收站：显示真实主机和路径，确认后再复用 SFTP 控制器删除。
-    fn request_remote_delete(
-        &mut self,
-        entry: SftpEntry,
-        target: RemoteTransferTarget,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let title: SharedString =
-            language.format(Message::FilesDeleteTitle, &[("name", &entry.name)]).into();
-        let body: SharedString = language
-            .format(
-                Message::RemoteDeleteBody,
-                &[("host", &target.destination), ("path", &entry.path)],
-            )
-            .into();
-        let owner = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _| {
-            let owner = owner.clone();
-            let target = target.clone();
-            let entry = entry.clone();
-            confirm_dialog(
-                dialog,
-                window,
-                title.clone(),
-                body.clone(),
-                language.text(Message::CommonDelete),
-                language.text(Message::CommonCancel),
-                gpui_component::button::ButtonVariant::Danger,
-            )
-            .on_ok(move |_, _, cx| {
-                let _ = owner.update(cx, |workspace, cx| {
-                    if workspace.remote_transfer_target_matches(&target) {
-                        match workspace.remote_transfer_controller(&target, cx) {
-                            Ok(controller) => controller.delete(entry.clone()),
-                            Err(error) => workspace.remote_browser.error = Some(error),
-                        }
-                        cx.notify();
-                    }
-                });
-                true
-            })
-        });
     }
 }

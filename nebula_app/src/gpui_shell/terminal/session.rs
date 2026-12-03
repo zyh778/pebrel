@@ -17,6 +17,11 @@ use nebula_terminal::term::Config;
 use nebula_terminal::tty;
 use nebula_terminal::tty::EventedPty as _;
 
+pub(super) enum SshPresentation {
+    Stage(crate::ssh_session::SshStage),
+    HostIcon(Option<String>),
+}
+
 /// 把 PTY/SSH 线程发出的终端事件转投到 GPUI 前台的异步通道。本地与 SSH
 /// 会话共用同一形状：`stages` 只有 SSH 业务层会写（连接阶段横幅的数据
 /// 源），本地会话的这条通道保持沉默——统一类型让 `Term<EventProxy>` 在
@@ -24,24 +29,61 @@ use nebula_terminal::tty::EventedPty as _;
 #[derive(Clone)]
 pub struct EventProxy {
     events: super::event_mailbox::EventSender,
-    stages: UnboundedSender<crate::ssh_session::SshStage>,
-    remote_reader: Arc<std::sync::Mutex<Option<crate::ssh_session::TranscriptReader>>>,
+    stages: UnboundedSender<SshPresentation>,
+    remote_connection: Arc<std::sync::Mutex<Option<crate::ssh_session::PaneConnection>>>,
+    resume_target: Arc<std::sync::Mutex<Option<crate::ssh_session::ResumeTarget>>>,
+    tmux_activity: Arc<std::sync::Mutex<Option<crate::ssh_session::TmuxActivity>>>,
+    multiplexer_client: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         self.events.send(event);
     }
+
+    fn command_view(
+        &self,
+        shell: &str,
+        command: &str,
+    ) -> Option<nebula_terminal::inline_content::CommandView> {
+        crate::command_lenses::classify(shell, command)
+    }
 }
 
 impl crate::ssh_session::SshEventHost for EventProxy {
-    fn ssh_transcript_reader(&self, reader: Option<crate::ssh_session::TranscriptReader>) {
-        if let Ok(mut current) = self.remote_reader.lock() {
-            *current = reader;
+    fn ssh_pane_connection(&self, connection: Option<crate::ssh_session::PaneConnection>) {
+        if let Ok(mut current) = self.remote_connection.lock() {
+            *current = connection;
+        }
+    }
+    fn ssh_resume_target(&self, target: Option<crate::ssh_session::ResumeTarget>) {
+        if let Ok(mut current) = self.resume_target.lock() {
+            if *current != target {
+                self.ssh_tmux_activity(None);
+            }
+            *current = target;
+        }
+    }
+    fn ssh_tmux_activity(&self, activity: Option<crate::ssh_session::TmuxActivity>) {
+        if let Ok(mut current) = self.tmux_activity.lock() {
+            if current.is_none() && activity.is_none() {
+                return;
+            }
+            *current = activity;
+        }
+        self.send_event(Event::Wakeup);
+    }
+    fn ssh_multiplexer_client(&self, present: bool) {
+        if self.multiplexer_client.swap(present, std::sync::atomic::Ordering::Relaxed) != present {
+            self.send_event(Event::Wakeup);
         }
     }
     fn ssh_stage(&self, stage: crate::ssh_session::SshStage) {
-        let _ = self.stages.unbounded_send(stage);
+        let _ = self.stages.unbounded_send(SshPresentation::Stage(stage));
+    }
+
+    fn ssh_host_icon(&self, icon: Option<String>) {
+        let _ = self.stages.unbounded_send(SshPresentation::HostIcon(icon));
     }
 }
 
@@ -73,7 +115,11 @@ pub struct TerminalSession {
     /// PTY 直系 shell PID；关闭确认沿用旧壳 `busy_child(shell_pid)` 判据。
     /// SSH 没有本地 shell 进程，固定为 0。
     pub shell_pid: u32,
-    pub(super) remote_reader: Arc<std::sync::Mutex<Option<crate::ssh_session::TranscriptReader>>>,
+    pub(super) remote_connection: Arc<std::sync::Mutex<Option<crate::ssh_session::PaneConnection>>>,
+    pub(crate) resume_target: Arc<std::sync::Mutex<Option<crate::ssh_session::ResumeTarget>>>,
+    pub(super) tmux_activity: Arc<std::sync::Mutex<Option<crate::ssh_session::TmuxActivity>>>,
+    /// The SSH PTY is owned by a terminal multiplexer client (remote process evidence).
+    pub(super) multiplexer_client: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(all(test, feature = "gpui-test-support"))]
@@ -92,7 +138,14 @@ pub(super) fn test_session_with_events() -> (
 ) {
     let (events, event_rx) = super::event_mailbox::channel();
     let (stages, _) = unbounded();
-    let proxy = EventProxy { events, stages, remote_reader: Default::default() };
+    let proxy = EventProxy {
+        events,
+        stages,
+        remote_connection: Default::default(),
+        resume_target: Default::default(),
+        tmux_activity: Default::default(),
+        multiplexer_client: Default::default(),
+    };
     let term =
         Term::new(Config::default(), &GridSize { columns: 80, screen_lines: 24 }, proxy.clone());
     let (sender, receiver) = nebula_terminal::event_loop::EventLoopSender::standalone().unwrap();
@@ -102,7 +155,10 @@ pub(super) fn test_session_with_events() -> (
             notifier: Notifier(sender),
             native_prompt: proxy.events.native_prompt.clone(),
             shell_pid: 0,
-            remote_reader: proxy.remote_reader.clone(),
+            remote_connection: proxy.remote_connection.clone(),
+            resume_target: proxy.resume_target.clone(),
+            tmux_activity: proxy.tmux_activity.clone(),
+            multiplexer_client: proxy.multiplexer_client.clone(),
         },
         receiver,
         event_rx,
@@ -112,11 +168,8 @@ pub(super) fn test_session_with_events() -> (
 
 /// 一次会话 spawn 的完整出口：会话句柄 + 终端事件流 + SSH 阶段流
 /// （本地会话的阶段流永远安静，接收端可以直接丢弃）。
-pub type SpawnedSession = (
-    TerminalSession,
-    super::event_mailbox::EventReceiver,
-    UnboundedReceiver<crate::ssh_session::SshStage>,
-);
+pub type SpawnedSession =
+    (TerminalSession, super::event_mailbox::EventReceiver, UnboundedReceiver<SshPresentation>);
 
 /// 启动一个本地 shell 会话。尺寸随后由首帧 prepaint 按真实布局重设；
 /// `term_config` 携带运行时设置（默认光标形状/闪烁等）。
@@ -136,6 +189,7 @@ pub(super) fn local_options(
         log::warn!("Could not prepare shell integration: {error}");
     }
     crate::platform::environment::prepare_local_pty(&mut options);
+    options.env.insert("PEBREL_NATIVE_RESULTS".into(), "1".into());
     // WSL tab 的命令边界（OSC 133;D/A）与 cwd（OSC 7）：来宾登录 shell 默认
     // 不发，Agent 生命周期、目录树与 Git 视图都会失去来宾侧事实。只对
     // `wsl.exe` 启动生效，见 [`crate::shell_detect::wsl_cwd_report_env`]。
@@ -174,9 +228,25 @@ pub fn spawn(
     term_config: Config,
     options: tty::Options,
 ) -> std::io::Result<SpawnedSession> {
+    spawn_with_scrollback(window_size, term_config, options, None)
+}
+
+pub(super) fn spawn_with_scrollback(
+    window_size: WindowSize,
+    term_config: Config,
+    options: tty::Options,
+    scrollback: Option<&mut Option<nebula_terminal::term::grid_content::Scrollback>>,
+) -> std::io::Result<SpawnedSession> {
     let (tx, rx) = super::event_mailbox::channel();
     let (stage_tx, stage_rx) = unbounded();
-    let proxy = EventProxy { events: tx, stages: stage_tx, remote_reader: Default::default() };
+    let proxy = EventProxy {
+        events: tx,
+        stages: stage_tx,
+        remote_connection: Default::default(),
+        resume_target: Default::default(),
+        tmux_activity: Default::default(),
+        multiplexer_client: Default::default(),
+    };
 
     let grid = GridSize {
         columns: window_size.num_cols as usize,
@@ -185,23 +255,88 @@ pub fn spawn(
     let term = Arc::new(FairMutex::new(Term::new(term_config, &grid, proxy.clone())));
 
     tty::setup_env();
-    let pty = tty::new(&options, window_size, 0)?;
+    let pty = if scrollback.is_some() {
+        tty::new_with_required_directory(&options, window_size, 0)?
+    } else {
+        tty::new(&options, window_size, 0)?
+    };
     let shell_pid = pty.child_pid().unwrap_or(0);
 
     // NEBULA_PTY_RECORD=1 复用 ref_test 的 conout 录制（./nebula.recording），
     // 用于 resize 锚定问题的字节级取证。
     let record = std::env::var_os("NEBULA_PTY_RECORD").is_some();
     let native_prompt = proxy.events.native_prompt.clone();
-    let remote_reader = proxy.remote_reader.clone();
+    let remote_connection = proxy.remote_connection.clone();
     let mut event_loop =
         EventLoop::new(Arc::clone(&term), proxy, pty, options.drain_on_exit, record)?;
+    if let Some(scrollback) = scrollback.and_then(Option::take) {
+        term.lock().seed_scrollback(scrollback);
+    }
     if let Some(token) = options.env.get(crate::ai_hook::remote::TOKEN_ENV) {
         event_loop.set_remote_hook_token(token.clone());
     }
-    let notifier = Notifier(event_loop.channel());
+    let mut notifier = Notifier(event_loop.channel());
+    // Seed the stream with the geometry used to open the PTY before any child output is read.
+    notifier.on_cell_metrics(window_size);
     let _io_thread = event_loop.spawn();
 
-    Ok((TerminalSession { term, notifier, native_prompt, shell_pid, remote_reader }, rx, stage_rx))
+    Ok((
+        TerminalSession {
+            term,
+            notifier,
+            native_prompt,
+            shell_pid,
+            remote_connection,
+            resume_target: Default::default(),
+            tmux_activity: Default::default(),
+            multiplexer_client: Default::default(),
+        },
+        rx,
+        stage_rx,
+    ))
+}
+
+/// 启动一个串口会话：无 PTY，字节流直接进入 grid。端口打开失败由调用方展示。
+pub fn spawn_serial(
+    destination: &str,
+    window_size: WindowSize,
+    term_config: Config,
+) -> std::io::Result<SpawnedSession> {
+    let term_config = crate::ssh_session::terminal_config(term_config);
+    let (tx, rx) = super::event_mailbox::channel();
+    let (stage_tx, stage_rx) = unbounded();
+    let proxy = EventProxy {
+        events: tx,
+        stages: stage_tx,
+        remote_connection: Default::default(),
+        resume_target: Default::default(),
+        tmux_activity: Default::default(),
+        multiplexer_client: Default::default(),
+    };
+
+    let grid = GridSize {
+        columns: window_size.num_cols as usize,
+        screen_lines: window_size.num_lines as usize,
+    };
+    let term = Arc::new(FairMutex::new(Term::new(term_config, &grid, proxy.clone())));
+    let native_prompt = proxy.events.native_prompt.clone();
+    let remote_connection = proxy.remote_connection.clone();
+    let sender = crate::serial_session::spawn_session(destination, Arc::clone(&term), proxy)?;
+
+    Ok((
+        TerminalSession {
+            term,
+            notifier: Notifier(sender),
+            native_prompt,
+            shell_pid: 0,
+            remote_connection,
+            resume_target: Default::default(),
+            tmux_activity: Default::default(),
+            multiplexer_client: Default::default(),
+        },
+        rx,
+        stage_rx,
+    ))
 }
 
 /// 启动一个 SSH 直连会话（russh，与旧壳 `create_ssh_pane` 同一业务层）：
@@ -210,13 +345,21 @@ pub fn spawn(
 pub fn spawn_ssh(
     destination: String,
     initial_remote_cwd: Option<String>,
+    resume_target: Option<crate::ssh_session::ResumeTarget>,
     window_size: WindowSize,
     term_config: Config,
 ) -> std::io::Result<SpawnedSession> {
     let term_config = crate::ssh_session::terminal_config(term_config);
     let (tx, rx) = super::event_mailbox::channel();
     let (stage_tx, stage_rx) = unbounded();
-    let proxy = EventProxy { events: tx, stages: stage_tx, remote_reader: Default::default() };
+    let proxy = EventProxy {
+        events: tx,
+        stages: stage_tx,
+        remote_connection: Default::default(),
+        resume_target: Default::default(),
+        tmux_activity: Default::default(),
+        multiplexer_client: Default::default(),
+    };
 
     let grid = GridSize {
         columns: window_size.num_cols as usize,
@@ -224,10 +367,15 @@ pub fn spawn_ssh(
     };
     let term = Arc::new(FairMutex::new(Term::new(term_config, &grid, proxy.clone())));
     let native_prompt = proxy.events.native_prompt.clone();
-    let remote_reader = proxy.remote_reader.clone();
-    let sender = crate::ssh_session::spawn_session_at(
+    let remote_connection = proxy.remote_connection.clone();
+    *proxy.resume_target.lock().unwrap() = resume_target.clone();
+    let resume_state = proxy.resume_target.clone();
+    let tmux_activity = proxy.tmux_activity.clone();
+    let multiplexer_client = proxy.multiplexer_client.clone();
+    let sender = crate::ssh_session::spawn_session_resuming(
         destination,
         initial_remote_cwd,
+        resume_target,
         window_size,
         Arc::clone(&term),
         proxy,
@@ -239,7 +387,10 @@ pub fn spawn_ssh(
             notifier: Notifier(sender),
             native_prompt,
             shell_pid: 0,
-            remote_reader,
+            remote_connection,
+            resume_target: resume_state,
+            tmux_activity,
+            multiplexer_client,
         },
         rx,
         stage_rx,

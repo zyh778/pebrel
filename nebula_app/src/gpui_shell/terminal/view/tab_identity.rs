@@ -2,12 +2,51 @@
 
 use super::{TerminalView, last_path_component};
 
+/// Resolve once at launch so later changes to the default shell cannot relabel a live pane.
+pub(super) fn shell_artwork(
+    context: &crate::runtime_exec::PaneExecContext,
+    shell_name: Option<&str>,
+) -> Option<crate::shell_detect::ShellArtwork> {
+    use crate::shell_detect::shell_artwork;
+
+    if let Some(distro) = context.wsl_distribution() {
+        return match distro {
+            Some(distro) => shell_artwork(&format!("wsl:{distro}")),
+            None => shell_artwork("wsl"),
+        };
+    }
+    let id = match context.shell_program() {
+        Some(program) => {
+            let filename = program.rsplit(['/', '\\']).next().unwrap_or(program);
+            std::borrow::Cow::Borrowed(std::path::Path::new(filename).file_stem()?.to_str()?)
+        },
+        None => std::borrow::Cow::Owned(crate::platform::shell::default_shell_id()),
+    };
+    shell_artwork(&id).or_else(|| shell_name.and_then(shell_artwork))
+}
+
 fn ssh_label(destination: Option<&str>, directory: &std::path::Path) -> Option<String> {
     let destination = destination?;
     let profiles = crate::ssh_profiles::SshProfiles::load(&directory.join("ssh_profiles.json"))
         .map_err(|error| log::warn!("Could not load SSH tab names: {error}"))
         .ok()?;
     profiles.labels().remove(destination)
+}
+
+/// Resolve a tab title without looking up the directory if a title is already known.
+fn resolve_label<'a>(
+    static_titles: bool,
+    ai_task: impl FnOnce() -> Option<&'a str>,
+    ssh: Option<(&str, Option<&str>)>,
+    directory: impl FnOnce() -> Option<String>,
+) -> String {
+    if !static_titles && let Some(task) = ai_task() {
+        return task.to_owned();
+    }
+    if let Some((destination, saved)) = ssh {
+        return saved.unwrap_or(destination).to_owned();
+    }
+    directory().unwrap_or_else(|| ".".to_owned())
 }
 
 impl TerminalView {
@@ -54,19 +93,47 @@ impl TerminalView {
             ssh_label(self.ssh_destination.as_deref(), &crate::display::nebula_data_dir());
     }
 
-    /// A remote directory or OSC title must never replace a saved host name.
-    /// Local tabs continue to use their working directory, not program titles.
-    pub fn tab_label(&self) -> String {
-        if let Some(destination) = &self.ssh_destination {
-            return self.ssh_label.as_ref().unwrap_or(destination).clone();
+    /// Follow the current AI task unless the user keeps the directory or SSH
+    /// name. Workspace manual names take precedence over either mode.
+    pub fn tab_label(&self, cx: &gpui::App) -> String {
+        let static_titles = crate::gpui_shell::config::static_tab_titles(cx);
+        resolve_label(
+            static_titles,
+            || self.reported_ai_task(),
+            self.ssh_destination
+                .as_deref()
+                .map(|destination| (destination, self.ssh_label.as_deref())),
+            || {
+                last_path_component(&self.cwd).or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|path| last_path_component(&path.to_string_lossy()))
+                })
+            },
+        )
+    }
+
+    fn reported_ai_task(&self) -> Option<&str> {
+        if self.exited.is_some()
+            || matches!(self.ssh_stage, Some(crate::ssh_session::SshStage::Failed(_)))
+        {
+            return None;
         }
-        last_path_component(&self.cwd)
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .and_then(|path| last_path_component(&path.to_string_lossy()))
-            })
-            .unwrap_or_else(|| ".".to_owned())
+        let program = self
+            .running_program
+            .as_deref()
+            .or_else(|| self.ai_session.as_ref().map(|session| session.source.as_str()))?;
+        let agent = crate::ai_agents::AgentKind::parse(program)?;
+        let title = crate::ai_agents::native_title::task_name(agent, &self.title);
+        (!title.is_empty()
+            && title != "shell"
+            && title != program
+            && title != agent.label()
+            && title != agent.display_name()
+            && title != self.cwd
+            && Some(title) != self.ssh_destination.as_deref()
+            && !title.starts_with("NEBULA|"))
+        .then_some(title)
     }
 
     /// Hover uses only already observed state: no filesystem scans, SSH calls,
@@ -94,18 +161,9 @@ impl TerminalView {
                 .as_deref()
                 .or_else(|| self.ai_session.as_ref().map(|session| session.source.as_str()));
             if let Some(program) = program {
-                let agent = crate::ai_agents::AgentKind::parse(program);
-                let name = agent.map_or(program, |agent| agent.label());
-                let title = self.title.trim();
-                let task = (!title.is_empty()
-                    && title != "shell"
-                    && title != program
-                    && title != name
-                    && title != self.cwd
-                    && Some(title) != self.ssh_destination.as_deref()
-                    && !title.starts_with("NEBULA|"))
-                .then_some(title);
-                let detail = match task.filter(|_| agent.is_some()) {
+                let name = crate::ai_agents::AgentKind::parse(program)
+                    .map_or(program, |agent| agent.label());
+                let detail = match self.reported_ai_task() {
                     Some(task) => format!("{name} · {task}"),
                     None => name.to_owned(),
                 };
@@ -139,6 +197,31 @@ mod tests {
         assert_eq!(
             ssh_label(Some("root@192.0.2.10:2222"), &directory.path().join("isolated")),
             None
+        );
+    }
+
+    #[test]
+    fn static_titles_keep_the_directory_and_following_mode_prefers_the_ai_task() {
+        let local = || Some("pebrel".into());
+        assert_eq!(
+            resolve_label(true, || panic!("fixed titles do not read the task"), None, local),
+            "pebrel"
+        );
+        for static_titles in [false, true] {
+            assert_eq!(resolve_label(static_titles, || None, None, local), "pebrel");
+            assert_eq!(resolve_label(static_titles, || None, None, || None), ".");
+        }
+    }
+
+    #[test]
+    fn task_and_ssh_labels_do_not_resolve_the_directory() {
+        let unused = || panic!("the directory is only needed for a local fallback");
+        let host = Some(("deploy@host", Some("prod")));
+        assert_eq!(resolve_label(false, || Some("Build fix"), host, unused), "Build fix");
+        assert_eq!(resolve_label(true, || Some("Build fix"), host, unused), "prod");
+        assert_eq!(
+            resolve_label(false, || None, Some(("deploy@host", None)), unused),
+            "deploy@host"
         );
     }
 }

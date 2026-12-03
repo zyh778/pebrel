@@ -27,7 +27,7 @@ pub use event::{
 pub use ordering::GateVerdict;
 pub(crate) use ordering::{accept_for_pane, reorder_batch};
 use protocol::parse_envelope;
-pub(crate) use protocol::parse_remote_envelope;
+pub(crate) use protocol::{next_receive_sequence, parse_remote_envelope};
 
 #[cfg(test)]
 mod native_tests;
@@ -116,15 +116,15 @@ const CLAUDE_EVENTS: [&str; 10] = [
 ];
 
 pub use local::{setup_ai_cli, spawn_config_guard};
-#[cfg(windows)]
-pub use windows::spawn_gpui_server;
 #[cfg(all(windows, feature = "legacy-shell"))]
 pub use windows::spawn_server;
+#[cfg(windows)]
+pub(crate) use windows::{shutdown, spawn_gpui_server};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::spawn_gpui_server;
+pub(crate) use unix::{shutdown, spawn_gpui_server};
 
 mod local;
 #[cfg(windows)]
@@ -135,9 +135,4 @@ pub(crate) fn apply_child_environment(env: &mut std::collections::HashMap<String
     unix::apply_child_environment(env);
     #[cfg(not(unix))]
     let _ = env;
-}
-
-pub(crate) fn shutdown() {
-    #[cfg(unix)]
-    unix::shutdown();
 }

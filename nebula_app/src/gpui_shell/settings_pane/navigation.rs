@@ -8,7 +8,8 @@ pub(super) const BUG_REPORT_TEMPLATE: &str = "bug_report.yml";
 
 /// 稳定路由只追加；视觉顺序独立放在 NAV_GROUPS，避免旧入口指向另一页。
 pub(super) const MOBILE_SECTION: usize = 11;
-pub(super) const SECTION_IDS: [&str; 12] = [
+pub(super) const PLUGINS_SECTION: usize = 12;
+pub(super) const SECTION_IDS: [&str; 13] = [
     "application",
     "appearance",
     "profiles",
@@ -21,33 +22,31 @@ pub(super) const SECTION_IDS: [&str; 12] = [
     "backup",
     "agents",
     "mobile",
+    "plugins",
 ];
 
-/// Bilingual search aliases for the stable section routes. Search is a route
-/// finder, so a query such as "font", "opacity", or "更新" lands on the
-/// section that owns the control instead of merely filtering the current page.
-pub(super) const SECTION_SEARCH_TERMS: [&str; 12] = [
-    "application app 应用 update 更新 version 版本 github support 支持",
-    "appearance ligatures 连字 外观 theme 主题 custom 自定义 template 模板 import 导入 export 导出 font 字体 opacity 透明度 background 背景 shader wgsl terminal effects effect 终端效果 着色器 video 视频 gif 动图 cursor 光标 smooth motion 平滑 动画 icon 图标 dim inactive panes 调暗非活动窗格 分屏变暗 scrollback scrolling speed history 回滚 滚动 速度 历史 滚轮 ctrl wheel zoom 缩放",
-    "profiles 配置文件 shell terminal 终端 completion 补全 prediction 预测 预测补全 ai命令补全 startup 启动 environment refresh path 环境变量 刷新 ai message notifications toast alerts bell 提醒 通知 弹窗 消息 右下角 ai消息通知 ai 消息通知 ai消息弹窗 ai 消息弹窗 铃声 duration timeout persistent auto-dismiss 时长 秒 常驻 自动关闭",
-    "providers provider ai 供应商 模型 api",
-    "ssh host 主机 remote 远程 connection 连接",
-    "network 网络 proxy 代理 connectivity 连接",
-    "interaction 交互 copy 复制 paste 粘贴 tab 标签 panel 面板 focus follows mouse 焦点跟随鼠标 自动聚焦",
-    "keymap key binding shortcut quick terminal 快速终端 独立窗口 已有窗口 按键映射 快捷键",
-    "advanced 高级 session 会话 tray 托盘 restore 恢复 startup autostart login silent 自启动 静默启动 开机 登录",
-    "backup cloud sync 云备份 云同步 云存储 备份 export 导出 restore 恢复 webdav s3 sftp 坚果云 123 123云盘 nextcloud synology 群晖 nas r2 minio snapshots 快照",
-    "agents agent hook hooks 智能体 钩子 接入 claude codex opencode cursor kimi pi omp copilot grok",
-    "mobile phone android ios remote pairing qr lan relay 手机 远程 配对 二维码 局域网 中转 网卡 只看 手机通知",
+/// Catalog search aliases for each stable section route. English and Chinese
+/// remain searchable in every locale alongside the current language.
+pub(super) const SECTION_SEARCH_TERMS: [crate::i18n::Message; 13] = [
+    crate::i18n::Message::SettingsSearchTermsApplication,
+    crate::i18n::Message::SettingsSearchTermsAppearance,
+    crate::i18n::Message::SettingsSearchTermsProfiles,
+    crate::i18n::Message::SettingsSearchTermsProviders,
+    crate::i18n::Message::SettingsSearchTermsSsh,
+    crate::i18n::Message::SettingsSearchTermsNetwork,
+    crate::i18n::Message::SettingsSearchTermsInteraction,
+    crate::i18n::Message::SettingsSearchTermsKeymap,
+    crate::i18n::Message::SettingsSearchTermsAdvanced,
+    crate::i18n::Message::SettingsSearchTermsBackup,
+    crate::i18n::Message::SettingsSearchTermsAgents,
+    crate::i18n::Message::SettingsSearchTermsMobile,
+    crate::i18n::Message::SettingsSearchTermsPlugins,
 ];
 
-// 保持路由编号稳定；所有分区按 NAV_GROUPS 展开展示。
-pub(super) const HIDDEN_NAV_SECTIONS: &[usize] = &[];
-
-/// 保留原来的分组展开顺序，组名不再渲染；数组里仍保存稳定的 [`SECTION_IDS`]
-/// 下标，不复制设置状态或路由。
+/// 导航的视觉分组与顺序；组名由 [`nav_group_label`] 渲染。数组里保存稳定的
+/// [`SECTION_IDS`] 下标，不复制设置状态或路由。
 pub(super) const NAV_GROUPS: [(&str, &[usize]); 3] = [
-    ("workspace", &[0, 1, 2, 10, 6, 7]),
+    ("workspace", &[0, 1, 2, 10, PLUGINS_SECTION, 6, 7]),
     ("connections", &[3, 4, 5, MOBILE_SECTION]),
     ("system", &[8, 9]),
 ];
@@ -66,12 +65,68 @@ pub(super) fn section_label(index: usize, language: crate::display::UiLanguage) 
         Some("backup") => language.tr("settings.sidebar.backup"),
         Some("agents") => language.text(crate::i18n::Message::SettingsSidebarAgents),
         Some("mobile") => language.text(crate::i18n::Message::MobileTitle),
+        Some("plugins") => language.text(crate::i18n::Message::SettingsSidebarPlugins),
         _ => "",
     }
 }
 
+pub(super) fn nav_group_label(key: &str, language: crate::display::UiLanguage) -> &'static str {
+    use crate::i18n::Message;
+    match key {
+        "workspace" => language.text(Message::SettingsNavWorkspace),
+        "connections" => language.text(Message::SettingsNavConnections),
+        _ => language.text(Message::SettingsNavSystem),
+    }
+}
+
+/// 大类在导航里原地展开的子项。子项同时是该页分组的标题与筛选键：
+/// 分组用 [`SettingsPane::nav_group`] 声明自己属于哪一项，标题从这里取，
+/// 不另存一份文字，导航与正文不会各说各的。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum NavChild {
+    Theme,
+    TerminalLook,
+    Cursor,
+    Interface,
+    Background,
+    Startup,
+    Alerts,
+    Completion,
+    Mouse,
+    Tabs,
+}
+
+impl NavChild {
+    pub(super) fn label(self, language: crate::display::UiLanguage) -> &'static str {
+        use crate::i18n::Message;
+        language.text(match self {
+            Self::Theme => Message::CommonTheme,
+            Self::TerminalLook => Message::SettingsAppearanceTerminalAppearance,
+            Self::Cursor => Message::CommonCursor,
+            Self::Interface => Message::ThemeEditorPreviewInterface,
+            Self::Background => Message::SettingsAppearanceCustomBackground,
+            Self::Startup => Message::SettingsNavStartup,
+            Self::Alerts => Message::SettingsNavAlerts,
+            Self::Completion => Message::SettingsNavCompletion,
+            Self::Mouse => Message::SettingsNavMouseSelection,
+            Self::Tabs => Message::SettingsNavTabsWindows,
+        })
+    }
+}
+
+/// 子项顺序与页面内分组的上下顺序一致。只有分组足够多的大类才展开。
+pub(super) fn nav_children(section: usize) -> &'static [NavChild] {
+    use NavChild::*;
+    match SECTION_IDS.get(section).copied() {
+        Some("appearance") => &[Theme, TerminalLook, Cursor, Interface, Background],
+        Some("profiles") => &[Startup, Completion, Alerts],
+        Some("interaction") => &[Mouse, Tabs],
+        _ => &[],
+    }
+}
+
 pub(super) fn is_nav_section_visible(index: usize) -> bool {
-    !HIDDEN_NAV_SECTIONS.contains(&index)
+    index < SECTION_IDS.len()
 }
 
 pub(super) fn visible_nav_sections() -> impl Iterator<Item = usize> {
@@ -82,8 +137,9 @@ pub(super) fn visible_nav_sections() -> impl Iterator<Item = usize> {
 }
 
 // 导航使用组件的小字号，与搜索菜单一致；尺寸是逻辑像素，由窗口统一处理 DPI。
-pub(super) const SETTINGS_NAV_WIDTH: f32 = 248.0;
-pub(super) const SETTINGS_NAV_ROW_HEIGHT: f32 = 34.0;
+pub(crate) const SETTINGS_NAV_WIDTH: f32 = 248.0;
+pub(super) const SETTINGS_NAV_ROW_HEIGHT: f32 = 32.0;
+pub(super) const SETTINGS_NAV_CHILD_HEIGHT: f32 = 28.0;
 pub(super) const SETTINGS_NAV_ICON_SIZE: f32 = 16.0;
 
 // 正文分组与表单继续沿用现有几何节奏。
@@ -93,7 +149,7 @@ pub(super) const SETTINGS_GROUP_TITLE_GAP: f32 = 16.0;
 pub(super) const SETTINGS_ROW_HEIGHT: f32 = 48.0;
 pub(super) const SETTINGS_ROW_GAP: f32 = 8.0;
 /// 标准设置选择器的实际宽度。字体输入与 Select 共用，避免同列控件漂移。
-pub(super) const SETTINGS_SELECT_WIDTH: f32 = 220.0;
+pub(super) const SETTINGS_SELECT_WIDTH: f32 = 180.0;
 
 /// 列表/触发条上的展示名：族名偶尔带着导入文件后缀，界面上剥掉。
 pub(super) fn font_display_name(name: &str) -> String {
@@ -127,6 +183,7 @@ pub(super) fn section_icon(index: usize) -> SharedString {
         9 => crate::gpui_shell::assets::backup::DRIVE.into(),
         10 => IconName::Bot.path(),
         MOBILE_SECTION => crate::gpui_shell::assets::nav::PHONE.into(),
+        PLUGINS_SECTION => crate::gpui_shell::assets::nav::PUZZLE.into(),
         _ => IconName::Inbox.path(),
     }
 }
@@ -155,16 +212,19 @@ pub(super) fn query_component(value: &str) -> String {
     encoded
 }
 
-/// GitHub issue form 预填合同：模板、版本、平台、安装来源
-/// 和诊断摘要都来自当前运行实例，用户只需补充复现步骤与实际表现。
-pub(super) fn issue_url() -> String {
-    let version = env!("CARGO_PKG_VERSION");
-    let platform = match std::env::consts::OS {
+pub(super) fn desktop_platform_name() -> &'static str {
+    match std::env::consts::OS {
         "windows" => "Windows",
         "macos" => "macOS",
         "linux" => "Linux",
         _ => "Other",
-    };
+    }
+}
+
+/// GitHub issue form 预填合同：模板、版本、平台、安装来源
+/// 和诊断摘要都来自当前运行实例，用户只需补充复现步骤与实际表现。
+pub(super) fn issue_url() -> String {
+    let version = env!("CARGO_PKG_VERSION");
     let install_source = if cfg!(debug_assertions) {
         "Built from source (cargo build / cargo run)"
     } else {
@@ -182,7 +242,7 @@ pub(super) fn issue_url() -> String {
         ("template", BUG_REPORT_TEMPLATE),
         ("title", "[Bug] "),
         ("version", version),
-        ("platform", platform),
+        ("platform", desktop_platform_name()),
         ("install_source", install_source),
         ("logs", logs.as_str()),
     ]

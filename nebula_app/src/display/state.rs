@@ -182,13 +182,10 @@ impl NebulaConfirm {
     }
 }
 
-/// One OSC 1337 image anchored to an absolute terminal-grid row.
+/// Decoded pixels for a grid-owned OSC 1337 image.
 #[derive(Debug, Clone)]
 pub struct NebulaInlineImage {
-    pub id: u64,
-    pub abs_line: usize,
-    pub width: f32,
-    pub height: f32,
+    pub placement: nebula_terminal::inline_image::ImagePlacement,
     pub rgba: Arc<Vec<u8>>,
     pub px_w: u32,
     pub px_h: u32,
@@ -198,7 +195,6 @@ pub struct NebulaInlineImage {
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeSubmitBarrier {
     pub(crate) baseline_screen: String,
-    pub(crate) submit_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -234,6 +230,7 @@ pub struct NebulaPaneState {
     pub(crate) completion_suppressed_line: Option<String>,
     pub line_buf: String,
     pub(crate) screen_line: String,
+    pub(crate) completion_mirror_at_end: bool,
     pub(super) completion_pending_input: Option<super::input_state::PendingEcho>,
     /// Shell prompt captured with the command submitted from this pane. It is
     /// retained while an Agent owns the foreground so WSL/SSH sessions without

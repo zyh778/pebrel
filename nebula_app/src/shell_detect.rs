@@ -3,11 +3,13 @@
 //! Third-party provenance for this module and its icon assets is recorded
 //! in THIRD-PARTY-NOTICES at the repository root. The menu lists what's
 //! actually installed, in a stable, familiar order:
-//! PowerShell 7 → Windows PowerShell → CMD → Git Bash → Nushell → WSL distros.
+//! PowerShell 7 → Windows PowerShell → CMD → Git Bash → Zsh → Nushell → WSL distros.
 //!
-//! Detection touches the filesystem and the registry, so callers run it ONCE
-//! per process (at first menu open) and cache the result — see
-//! `Display::nebula_detected_shells`.
+//! Detection touches the filesystem and the registry, so [`detect_shells`]
+//! keeps one process-wide snapshot: repeated callers (startup, session
+//! restore, every new pane) reuse it. Shell pickers call
+//! [`refresh_detection`] when they open, which is also when a shell installed
+//! while Pebrel is running becomes visible.
 //!
 //! Every entry also carries a stable `id` for the "default shell" setting
 //! (`shell=<id>` in nebula_settings.txt): ids re-resolve to fresh paths on
@@ -112,51 +114,70 @@ pub fn icon_for_id(id: &str) -> &'static str {
     }
 }
 
-/// 回落字形相对图标槽边长的字号系数。
-///
-/// 品牌 PNG 是从矢量图按 12% 安全边距栅格化的，可见部分约为自身边长的
-/// 0.77；`icon_for_id` 返回的 codicon terminal 墨迹约 0.88 em。两者乘上这
-/// 个系数之后才在视觉上是同一个尺寸——不乘就会「有的图标大、有的小」。
-pub const FALLBACK_ICON_SCALE: f32 = 0.88;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShellArtwork {
+    Color(&'static [u8]),
+    Monochrome(&'static [u8]),
+}
 
-/// Full-color brand icon (embedded PNG, rasterized from vector artwork with
-/// a 12% safe margin; see THIRD-PARTY-NOTICES) for a shell id — the terminal picker draws this textured
-/// quad instead of the flat Nerd Font glyph. WSL distro ids map by distro
-/// name (`wsl:Ubuntu` → the Ubuntu roundel), falling back to the generic
-/// Tux for unknown distros. `None` = no brand asset; caller keeps the glyph.
-pub fn color_icon_png(id: &str) -> Option<&'static [u8]> {
+impl ShellArtwork {
+    pub(crate) fn svg(self) -> &'static [u8] {
+        match self {
+            Self::Color(svg) | Self::Monochrome(svg) => svg,
+        }
+    }
+}
+
+/// WSL registry names often contain the distribution's release or vendor name.
+/// The same marks are used for an SSH host's canonical distribution id.
+const LINUX_ARTWORK: &[(&str, &[u8])] = &[
+    ("ubuntu", include_bytes!("../../extra/shell-icons/ubuntu.svgz")),
+    ("debian", include_bytes!("../../extra/shell-icons/debian.svgz")),
+    ("kali", include_bytes!("../../extra/shell-icons/kali.svgz")),
+    ("alpine", include_bytes!("../../extra/shell-icons/alpine.svgz")),
+    ("suse", include_bytes!("../../extra/shell-icons/suse.svgz")),
+    ("alma", include_bytes!("../../extra/shell-icons/alma.svgz")),
+    ("oracle", include_bytes!("../../extra/shell-icons/oracle-linux.svgz")),
+    ("euler", include_bytes!("../../extra/shell-icons/open-euler.svgz")),
+    ("arch", include_bytes!("../../extra/shell-icons/arch.svgz")),
+    ("centos", include_bytes!("../../extra/shell-icons/centos.svgz")),
+    ("rhel", include_bytes!("../../extra/shell-icons/rhel.svgz")),
+    ("fedora", include_bytes!("../../extra/shell-icons/fedora.svgz")),
+    ("rocky", include_bytes!("../../extra/shell-icons/rocky.svgz")),
+    ("nixos", include_bytes!("../../extra/shell-icons/nixos.svgz")),
+    ("linux", ICON_LINUX),
+];
+
+pub(crate) fn linux_artwork(id: &str) -> Option<ShellArtwork> {
+    LINUX_ARTWORK
+        .iter()
+        .find(|(family, _)| *family == id)
+        .map(|(_, svg)| ShellArtwork::Monochrome(svg))
+}
+
+/// Only the native Windows shell marks retain their source colors.
+pub(crate) fn shell_artwork(id: &str) -> Option<ShellArtwork> {
+    use ShellArtwork::{Color, Monochrome};
+
     let lower = profile_shell_id(id).unwrap_or(id).to_ascii_lowercase();
     if let Some(distro) = lower.strip_prefix("wsl:") {
-        // Match the distro family in its name (registry names vary:
-        // "Ubuntu-22.04", "kali-linux", "openSUSE-Tumbleweed").
-        let asset = if distro.contains("ubuntu") {
-            ICON_UBUNTU
-        } else if distro.contains("debian") {
-            ICON_DEBIAN
-        } else if distro.contains("kali") {
-            ICON_KALI
-        } else if distro.contains("alpine") {
-            ICON_ALPINE
-        } else if distro.contains("suse") {
-            ICON_SUSE
-        } else if distro.contains("alma") {
-            ICON_ALMA
-        } else if distro.contains("oracle") {
-            ICON_ORACLE
-        } else if distro.contains("euler") {
-            ICON_EULER
-        } else {
-            ICON_LINUX
-        };
-        return Some(asset);
+        let svg = LINUX_ARTWORK
+            .iter()
+            .find(|(family, _)| distro.contains(family))
+            .map_or(ICON_LINUX, |(_, svg)| *svg);
+        return Some(Monochrome(svg));
     }
     Some(match lower.as_str() {
-        "pwsh" => ICON_PWSH,
-        "powershell" => ICON_POWERSHELL,
-        "cmd" => ICON_CMD,
-        "bash" | "git-bash" | "gitbash" => ICON_GIT_BASH,
-        "nu" => ICON_NUSHELL,
-        "wsl" => ICON_LINUX, // legacy id (no distro name)
+        "pwsh" => Color(include_bytes!("../../extra/shell-icons/powershell-core.svgz")),
+        "powershell" | "ps" => Color(include_bytes!("../../extra/shell-icons/powershell.svgz")),
+        "cmd" => Color(include_bytes!("../../extra/shell-icons/cmd.svgz")),
+        "bash" | "git-bash" | "gitbash" => {
+            Monochrome(include_bytes!("../../extra/shell-icons/git-bash.svgz"))
+        },
+        "fish" => Monochrome(include_bytes!("../../extra/shell-icons/fish.svgz")),
+        "zsh" => Monochrome(include_bytes!("../../extra/shell-icons/zsh.svgz")),
+        "nu" | "nushell" => Monochrome(include_bytes!("../../extra/shell-icons/nushell.svgz")),
+        "wsl" => Monochrome(ICON_LINUX),
         _ => return None,
     })
 }
@@ -170,20 +191,7 @@ fn profile_shell_id(id: &str) -> Option<&str> {
         .and_then(|value| value.split_once('|').map(|(shell, _)| shell))
 }
 
-const ICON_PWSH: &[u8] = include_bytes!("../../extra/shell-icons/powershell-core.png");
-const ICON_POWERSHELL: &[u8] = include_bytes!("../../extra/shell-icons/powershell.png");
-const ICON_CMD: &[u8] = include_bytes!("../../extra/shell-icons/cmd.png");
-const ICON_GIT_BASH: &[u8] = include_bytes!("../../extra/shell-icons/git-bash.png");
-const ICON_NUSHELL: &[u8] = include_bytes!("../../extra/shell-icons/nushell.png");
-const ICON_LINUX: &[u8] = include_bytes!("../../extra/shell-icons/linux.png");
-const ICON_UBUNTU: &[u8] = include_bytes!("../../extra/shell-icons/ubuntu.png");
-const ICON_DEBIAN: &[u8] = include_bytes!("../../extra/shell-icons/debian.png");
-const ICON_KALI: &[u8] = include_bytes!("../../extra/shell-icons/kali.png");
-const ICON_ALPINE: &[u8] = include_bytes!("../../extra/shell-icons/alpine.png");
-const ICON_SUSE: &[u8] = include_bytes!("../../extra/shell-icons/suse.png");
-const ICON_ALMA: &[u8] = include_bytes!("../../extra/shell-icons/alma.png");
-const ICON_ORACLE: &[u8] = include_bytes!("../../extra/shell-icons/oracle-linux.png");
-const ICON_EULER: &[u8] = include_bytes!("../../extra/shell-icons/open-euler.png");
+const ICON_LINUX: &[u8] = include_bytes!("../../extra/shell-icons/linux.svgz");
 
 /// Human label for a saved shell id, without touching the filesystem — the
 /// settings row redraws every frame, so it can't afford `detect_shells`.
@@ -216,8 +224,66 @@ fn env_path(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).map(PathBuf::from)
 }
 
+/// Process-wide detection snapshot. The registry and PATH only change when the
+/// user installs or removes a shell, so a reader that finds the snapshot skips
+/// the filesystem walk entirely; [`refresh_detection`] is the explicit boundary
+/// where discovery may run again.
+struct ShellDetection {
+    shells: std::sync::RwLock<Option<Vec<DetectedShell>>>,
+}
+
+impl ShellDetection {
+    const fn new() -> Self {
+        Self { shells: std::sync::RwLock::new(None) }
+    }
+
+    fn snapshot(&self) -> Vec<DetectedShell> {
+        if let Some(shells) = self.read() {
+            return shells;
+        }
+        // Holding the write lock across detection also keeps concurrent first
+        // calls from running the whole scan twice.
+        let mut slot = self.shells.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.get_or_insert_with(detect_uncached).clone()
+    }
+
+    fn replace(&self, shells: Vec<DetectedShell>) {
+        *self.shells.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(shells);
+    }
+
+    fn read(&self) -> Option<Vec<DetectedShell>> {
+        self.shells.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+}
+
+static SHELL_DETECTION: std::sync::OnceLock<ShellDetection> = std::sync::OnceLock::new();
+
+fn detection_cache() -> &'static ShellDetection {
+    SHELL_DETECTION.get_or_init(ShellDetection::new)
+}
+
 /// Detect every installed shell, menu order.
+///
+/// The result is a process-wide snapshot; repeated calls do not touch the
+/// registry or PATH again. Call [`refresh_detection`] at an explicit boundary:
+/// a picker opening, or a shell-id lookup that missed the snapshot.
 pub fn detect_shells() -> Vec<DetectedShell> {
+    detection_cache().snapshot()
+}
+
+/// Re-run discovery, replace the process-wide snapshot and return it, so a
+/// shell installed after startup shows up in the next picker that opens. Only
+/// explicit boundaries call this: a picker opening, or a shell-id lookup that
+/// missed the snapshot.
+pub fn refresh_detection() -> Vec<DetectedShell> {
+    let shells = detect_uncached();
+    detection_cache().replace(shells.clone());
+    shells
+}
+
+fn detect_uncached() -> Vec<DetectedShell> {
+    #[cfg(test)]
+    detection_probe::record();
     #[cfg(windows)]
     {
         detect_windows()
@@ -225,6 +291,33 @@ pub fn detect_shells() -> Vec<DetectedShell> {
     #[cfg(not(windows))]
     {
         detect_unix()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod detection_probe {
+    use std::cell::Cell;
+
+    // Per-thread so parallel tests and their unrelated detection cannot skew
+    // the count. Only [`start`] enables counting, and only on this thread.
+    thread_local! {
+        static DETECTIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn start() {
+        DETECTIONS.with(|count| count.set(Some(0)));
+    }
+
+    pub(crate) fn record() {
+        DETECTIONS.with(|count| {
+            if let Some(value) = count.get() {
+                count.set(Some(value + 1));
+            }
+        });
+    }
+
+    pub(crate) fn stop() -> usize {
+        DETECTIONS.with(|count| count.replace(None).unwrap_or(0))
     }
 }
 
@@ -320,7 +413,18 @@ pub fn resolve_id(id: &str) -> Option<DetectedShell> {
     if crate::platform::shell::uses_legacy_pty_bootstrap(&lower) {
         return None;
     }
-    detect_shells().into_iter().find(|shell| shell.id.eq_ignore_ascii_case(id))
+    detected_id_in_snapshot(id).or_else(|| find_id(refresh_detection(), id))
+}
+
+pub(crate) fn detected_id_in_snapshot(id: &str) -> Option<DetectedShell> {
+    find_id(detect_shells(), id)
+}
+
+fn find_id(shells: Vec<DetectedShell>, id: &str) -> Option<DetectedShell> {
+    shells.into_iter().find(|shell| {
+        let executable = std::path::Path::new(&shell.program);
+        shell.id.eq_ignore_ascii_case(id) && (!executable.is_absolute() || executable.is_file())
+    })
 }
 
 pub fn is_pty_integrated_id(id: &str) -> bool {
@@ -379,6 +483,15 @@ fn detect_windows() -> Vec<DetectedShell> {
         });
     }
 
+    // Prefer PATH, then the standard MSYS2 installs. Other locations can be
+    // imported explicitly; discovery never executes a shell to identify it.
+    let directories: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    shells.extend(find_windows_zsh(
+        directories.into_iter().chain([PathBuf::from(r"C:\msys64"), PathBuf::from(r"C:\msys32")]),
+    ));
+
     // Nushell — installed per-user; only ever listed via fragment files.
     if let Some(program) = find_nushell() {
         shells.push(DetectedShell {
@@ -396,10 +509,35 @@ fn detect_windows() -> Vec<DetectedShell> {
     shells
 }
 
+/// Reuse directory import's executable validation, shell identity and arguments.
+fn find_windows_zsh(directories: impl IntoIterator<Item = PathBuf>) -> Option<DetectedShell> {
+    directories.into_iter().filter(|directory| directory.is_absolute()).find_map(|directory| {
+        let profile = crate::terminal_profiles::scan_directory(&directory)
+            .ok()?
+            .into_iter()
+            .find(|profile| profile.shell_id == "zsh")?;
+        Some(DetectedShell {
+            name: profile.name,
+            id: profile.shell_id,
+            program: profile.command.to_string_lossy().into_owned(),
+            args: profile.args,
+        })
+    })
+}
+
 #[cfg(windows)]
-fn find_pwsh() -> Option<String> {
+pub(crate) fn find_pwsh() -> Option<String> {
     use winreg::RegKey;
     use winreg::enums::HKEY_LOCAL_MACHINE;
+
+    // 便携安装只登记 PATH；尊重用户选择的顺序，并跳过隐式当前目录。
+    if let Some(path) = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .filter(|directory| directory.is_absolute())
+            .find_map(|directory| existing(directory.join("pwsh.exe")))
+    }) {
+        return Some(path);
+    }
 
     let app_paths = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\pwsh.exe")
@@ -527,86 +665,121 @@ pub fn shell_short_tag(name_or_id: &str) -> String {
 /// 旧壳 `window_context::focused_wsl_cwd` 的判定原样固化在这里，两壳共用。
 /// 需要「这个 pane 实际进了哪个发行版」时用 [`wsl_spawn_distro`]。
 pub fn wsl_launch_distro<'a>(program: &str, args: &'a [String]) -> Option<&'a str> {
-    wsl_launch(program, args)?.distro
+    match wsl_launch(program, args)?.distribution {
+        WslDistribution::Name(name) => Some(name),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WslDistribution<'a> {
+    #[default]
+    Default,
+    Name(&'a str),
+    Id(&'a str),
+    System,
 }
 
 /// The parts of `wsl.exe`'s own option region that decide the guest identity.
 #[derive(Default)]
 pub(crate) struct WslOptions<'a> {
-    /// The name from `-d` / `--distribution` / `--distribution=`.
-    pub(crate) distro: Option<&'a str>,
-    /// The user from `-u` / `--user` / `--user=`.
+    pub(crate) distribution: WslDistribution<'a>,
     pub(crate) user: Option<&'a str>,
-    /// Any distribution selector appeared (including `--distribution-id`,
-    /// `--system` and an empty name): this launch does not follow the default.
-    selects_distribution: bool,
     /// The launch picks its own start directory: a leading `~`, `--cd` or `--cd=`.
     pub(crate) chooses_directory: bool,
-    /// The guest command's program (after `--` / `-e` / `--exec`, or the first
-    /// non-option argument); `None` starts the guest's login shell.
+    /// The guest program, or `None` for the guest's default shell.
     pub(crate) command: Option<&'a str>,
 }
 
 impl WslOptions<'_> {
-    /// The distribution this launch **actually enters**: an explicit `-d`, else
-    /// `default` (the registry's, which `wsl.exe` reads at that moment).
-    /// `--distribution-id` and `--system` stay unknown until a GUID maps to a name.
+    /// Resolve names only. An explicit ID or the system guest never uses the default.
     pub(crate) fn spawn_distro(&self, default: impl FnOnce() -> Option<String>) -> Option<String> {
-        if self.selects_distribution { self.distro.map(str::to_owned) } else { default() }
+        match self.distribution {
+            WslDistribution::Default => default(),
+            WslDistribution::Name(name) => Some(name.to_owned()),
+            WslDistribution::Id(_) | WslDistribution::System => None,
+        }
     }
 }
 
-/// A WSL launch's option region; `None` for other programs.
+/// A guest launch; host management commands and malformed options have no guest.
 pub(crate) fn wsl_launch<'a>(program: &str, args: &'a [String]) -> Option<WslOptions<'a>> {
-    is_wsl_launcher(program).then(|| wsl_options(args))
+    if is_wsl_launcher(program) { wsl_options(args, |_| {}) } else { None }
 }
 
-/// Read only `wsl.exe`'s option region: `--`, `-e` / `--exec` or any argument it
-/// does not know hands the rest to the guest command, whose `-d` or `-u` do not
-/// belong to WSL. [`wsl_args_with_directory`] draws the same boundary.
-fn wsl_options(args: &[String]) -> WslOptions<'_> {
-    fn non_empty(value: &str) -> Option<&str> {
-        (!value.is_empty()).then_some(value)
+/// Before ordinary options, WSL also accepts a distribution GUID, then `~`.
+fn legacy_wsl_id(value: &str) -> bool {
+    let value = value.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(value);
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+        })
+}
+
+/// Report the exact spans owned by WSL's directory options so a copied pane can
+/// replace them without examining the guest command or another option's value.
+fn wsl_options(
+    args: &[String],
+    mut directory: impl FnMut(std::ops::Range<usize>),
+) -> Option<WslOptions<'_>> {
+    let mut arguments = args.iter().map(String::as_str).peekable();
+    let mut options = WslOptions::default();
+    if let Some(id) = arguments.next_if(|arg| legacy_wsl_id(arg)) {
+        options.distribution = WslDistribution::Id(id);
     }
-    // A leading `~` means "start in the home directory" and does not end the options.
-    let home = args.first().is_some_and(|arg| arg == "~");
-    let mut options = WslOptions { chooses_directory: home, ..WslOptions::default() };
-    let mut index = usize::from(home);
-    while let Some(arg) = args.get(index) {
-        let value = args.get(index + 1).map(String::as_str).and_then(non_empty);
-        index += 2;
-        match arg.as_str() {
-            "-d" | "--distribution" => {
-                options.distro = value;
-                options.selects_distribution = true;
-            },
-            "-u" | "--user" => options.user = value,
-            "--distribution-id" => options.selects_distribution = true,
-            "--cd" => options.chooses_directory = true,
-            "--shell-type" => {},
-            "--" | "-e" | "--exec" => {
-                options.command = value;
+    if arguments.next_if_eq(&"~").is_some() {
+        options.chooses_directory = true;
+        let end = args.len() - arguments.len();
+        directory(end - 1..end);
+    }
+    let mut system = false;
+    while let Some(arg) = arguments.next() {
+        match arg {
+            "--system" => system = true,
+            "--" => {
+                options.command = arguments.next();
                 break;
             },
-            option => {
-                index -= 1;
-                if option == "--system" || option.starts_with("--distribution-id=") {
-                    options.selects_distribution = true;
-                } else if let Some(distro) = option.strip_prefix("--distribution=") {
-                    options.distro = non_empty(distro);
-                    options.selects_distribution = true;
-                } else if let Some(user) = option.strip_prefix("--user=") {
-                    options.user = non_empty(user);
-                } else if option.starts_with("--cd=") {
-                    options.chooses_directory = true;
-                } else if !option.starts_with("--shell-type=") {
-                    options.command = Some(option);
-                    break;
+            "-e" | "--exec" => {
+                options.command = Some(arguments.next().filter(|arg| !arg.is_empty())?);
+                break;
+            },
+            _ if arg.starts_with('-') => {
+                let start = args.len() - arguments.len() - 1;
+                let (flag, inline) = if arg.starts_with("--") {
+                    arg.split_once('=').map_or((arg, None), |(key, value)| (key, Some(value)))
+                } else {
+                    (arg, None)
+                };
+                let mut value = || inline.or_else(|| arguments.next()).filter(|s| !s.is_empty());
+                match flag {
+                    "-d" | "--distribution" if options.distribution == WslDistribution::Default => {
+                        options.distribution = WslDistribution::Name(value()?);
+                    },
+                    "--distribution-id" => options.distribution = WslDistribution::Id(value()?),
+                    "-u" | "--user" => options.user = Some(value()?),
+                    "--cd" => {
+                        value()?;
+                        options.chooses_directory = true;
+                        directory(start..args.len() - arguments.len());
+                    },
+                    "--shell-type" | "--parent-console" => {
+                        value()?;
+                    },
+                    // Management actions and unrecognized switches never start a guest command.
+                    _ => return None,
                 }
+            },
+            command => {
+                options.command = Some(command);
+                break;
             },
         }
     }
-    options
+    if system {
+        options.distribution = WslDistribution::System;
+    }
+    Some(options)
 }
 
 /// [`WslOptions::spawn_distro`] with the registry default. Call it only at spawn
@@ -649,6 +822,19 @@ pub fn wsl_args_at(program: &str, args: &[String], cwd: &str) -> Option<Vec<Stri
     wsl_args_with_directory(program, args, Some(&wsl_raw_arg(cwd)?))
 }
 
+/// An explicit startup directory may be a guest path, guest home or an already
+/// validated absolute host path. Keep WSL's raw argument quoting in one place.
+pub(crate) fn wsl_args_in_directory(
+    program: &str,
+    args: &[String],
+    cwd: &str,
+) -> Option<Vec<String>> {
+    if cwd.is_empty() || cwd.chars().any(char::is_control) {
+        return None;
+    }
+    wsl_args_with_directory(program, args, Some(&wsl_raw_arg(cwd)?))
+}
+
 /// A value as one raw argument of the command line `wsl.exe` splits itself: a
 /// value with whitespace is quoted whole (see [`wsl_accepts_startup_arg`]).
 fn wsl_raw_arg(value: &str) -> Option<String> {
@@ -671,7 +857,10 @@ pub fn wsl_args_pinned(program: &str, args: &[String], distro: &str) -> Option<V
     if !is_wsl_launcher(program) {
         return None;
     }
-    if wsl_options(args).selects_distribution || distro.is_empty() {
+    if distro.is_empty()
+        || !wsl_options(args, |_| {})
+            .is_some_and(|options| options.distribution == WslDistribution::Default)
+    {
         return Some(args.to_vec());
     }
     // `~` is only valid first, so the distribution goes after it.
@@ -694,41 +883,17 @@ fn wsl_args_with_directory(
     if !is_wsl_launcher(program) {
         return None;
     }
-    // `cwd` is already encoded by `wsl_raw_arg`.
-    let mut result = cwd.map_or_else(Vec::new, |cwd| vec!["--cd".to_owned(), cwd.to_owned()]);
-    let mut arguments = args.iter();
-    // A leading `~` is WSL's "start in the home directory", its own directory
-    // choice like `--cd`: an injected or inherited host directory replaces it.
-    if args.first().is_some_and(|arg| arg == "~") {
-        arguments.next();
+    // WSL consumes a legacy GUID before any options. Keep it before the new cwd.
+    let mut copied = usize::from(args.first().is_some_and(|arg| legacy_wsl_id(arg)));
+    let mut result = args[..copied].to_vec();
+    if let Some(cwd) = cwd {
+        result.extend(["--cd".into(), cwd.to_owned()]);
     }
-    while let Some(arg) = arguments.next() {
-        match arg.as_str() {
-            "--cd" => {
-                arguments.next()?;
-            },
-            arg if arg.starts_with("--cd=") => {},
-            "-d" | "--distribution" | "--distribution-id" | "-u" | "--user" | "--shell-type" => {
-                result.push(arg.clone());
-                result.push(arguments.next()?.clone());
-            },
-            "--system" => result.push(arg.clone()),
-            option
-                if ["--distribution=", "--distribution-id=", "--user=", "--shell-type="]
-                    .iter()
-                    .any(|prefix| option.starts_with(prefix)) =>
-            {
-                result.push(arg.clone());
-            },
-            _ => {
-                // Explicit markers and implicit commands both end WSL's options.
-                // Their remaining arguments belong to the guest program.
-                result.push(arg.clone());
-                result.extend(arguments.cloned());
-                break;
-            },
-        }
-    }
+    wsl_options(args, |directory| {
+        result.extend_from_slice(&args[copied..directory.start]);
+        copied = directory.end;
+    })?;
+    result.extend_from_slice(&args[copied..]);
     Some(result)
 }
 
@@ -1030,6 +1195,50 @@ fn find_wsl_distros() -> Vec<DetectedShell> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn windows_zsh_discovery_preserves_path_precedence_and_launch_arguments() {
+        let temp = tempfile::tempdir().unwrap();
+        let path_directory = temp.path().join("shells with spaces");
+        let msys = temp.path().join("msys64");
+        let msys_bin = msys.join("usr").join("bin");
+        let missing = temp.path().join("missing");
+        assert!(super::find_windows_zsh([missing.clone(), temp.path().to_path_buf()]).is_none());
+
+        // A minimal x86 PE header is accepted on all supported Windows hosts.
+        let mut executable = vec![0_u8; 0x86];
+        executable[..2].copy_from_slice(b"MZ");
+        executable[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        executable[0x80..0x84].copy_from_slice(b"PE\0\0");
+        executable[0x84..0x86].copy_from_slice(&0x014c_u16.to_le_bytes());
+        for directory in [&path_directory, &msys_bin] {
+            std::fs::create_dir_all(directory).unwrap();
+            for name in ["bash.exe", "zsh.exe"] {
+                std::fs::write(directory.join(name), &executable).unwrap();
+            }
+        }
+
+        for (directories, expected) in [
+            (
+                vec![
+                    missing.clone(),
+                    path_directory.join("zsh.exe"),
+                    path_directory.clone(),
+                    msys.clone(),
+                ],
+                path_directory,
+            ),
+            (vec![missing, msys], msys_bin),
+        ] {
+            let detected = super::find_windows_zsh(directories).expect("installed Zsh");
+            let command = expected.join("zsh.exe").canonicalize().unwrap();
+            assert_eq!(detected.id, "zsh");
+            assert_eq!(detected.name, "Zsh");
+            assert_eq!(detected.integration(), super::ShellIntegration::Unsupported);
+            assert_eq!(detected.shell().program(), command.to_str().unwrap());
+            assert_eq!(detected.shell().args(), ["--login", "-i"]);
+        }
+    }
+
+    #[test]
     fn zellij_discovery_requires_an_installed_program_and_preserves_argv() {
         let directory = tempfile::tempdir().unwrap();
         assert!(super::find_zellij([directory.path().to_path_buf()]).is_none());
@@ -1119,7 +1328,7 @@ mod tests {
 
     #[test]
     fn wsl_duplicate_directory_does_not_rewrite_guest_command_arguments() {
-        for marker in [Some("--"), Some("--exec"), Some("--execute"), Some("-e"), None] {
+        for marker in [Some("--"), Some("--exec"), Some("-e"), None] {
             let mut args = vec!["--distribution=Debian".to_owned(), "--user=guest".to_owned()];
             if let Some(marker) = marker {
                 args.push(marker.to_owned());
@@ -1195,11 +1404,47 @@ mod tests {
     }
 
     #[test]
+    fn management_commands_keep_their_original_argv_and_never_select_a_guest() {
+        for args in [
+            &["--shutdown"][..],
+            &["--list", "--verbose"],
+            &["-d", "Dev", "-l"],
+            &["--terminate", "Other"],
+            &["--status"],
+            &["--execute", "zsh", "--cd", "/guest-argument"],
+        ] {
+            let args = owned(args);
+            assert!(super::wsl_launch("wsl.exe", &args).is_none(), "{args:?}");
+            assert_eq!(super::wsl_args_pinned("wsl", &args, "Default").unwrap(), args);
+            assert!(super::wsl_args_at("wsl", &args, "/work").is_none());
+        }
+        let guest = owned(&["--exec", "printf", "--shutdown"]);
+        assert_eq!(
+            super::wsl_args_pinned("wsl", &guest, "Default").unwrap(),
+            ["-d", "Default", "--exec", "printf", "--shutdown"]
+        );
+    }
+
+    #[test]
+    fn legacy_distribution_guid_stays_first_when_a_guest_directory_is_set() {
+        let id = "{e63d9aa1-1234-4fac-8cdb-0123456789ab}";
+        for id in [id, &id[1..id.len() - 1]] {
+            let args = owned(&[id, "~", "-u", "alice", "pwd"]);
+            assert_eq!(super::wsl_args_pinned("wsl", &args, "Default").unwrap(), args);
+            assert_eq!(
+                super::wsl_args_at("wsl", &args, "/work").unwrap(),
+                [id, "--cd", "/work", "-u", "alice", "pwd"]
+            );
+        }
+    }
+
+    #[test]
     fn spawn_snapshot_pins_bare_wsl_launches_only() {
         let pin =
             |args: &[&str]| super::wsl_args_pinned("wsl.exe", &owned(args), "Ubuntu").unwrap();
         let spawn = |args: &[&str]| {
-            super::wsl_launch("wsl", &owned(args)).unwrap().spawn_distro(|| Some("Ubuntu".into()))
+            super::wsl_launch("wsl", &owned(args))
+                .and_then(|options| options.spawn_distro(|| Some("Ubuntu".into())))
         };
         assert_eq!(pin(&[]), ["-d", "Ubuntu"]);
         assert_eq!(pin(&["~", "-u", "dev"]), ["~", "-d", "Ubuntu", "-u", "dev"]);
@@ -1228,14 +1473,14 @@ mod tests {
     #[test]
     fn wsl_identity_reads_only_the_option_region() {
         type Case<'a> = (&'a [&'a str], Option<&'a str>, Option<&'a str>, bool, Option<&'a str>);
-        let cases: [Case; 12] = [
+        let cases: &[Case] = &[
             (&[], None, None, false, None),
             (&["--distribution=Debian"], Some("Debian"), None, false, None),
+            (&["--parent-console", "42", "-d", "Dev"], Some("Dev"), None, false, None),
             (&["~", "-u", "dev", "-d", "Debian"], Some("Debian"), Some("dev"), true, None),
             (&["--cd", "/x", "--shell-type=login", "--user=dev"], None, Some("dev"), true, None),
             (&["--system"], None, None, false, None),
             (&["--distribution-id={0000}"], None, None, false, None),
-            (&["-d", ""], None, None, false, None),
             (&["-e", "zsh", "-l"], None, None, false, Some("zsh")),
             (
                 &["--", "tool", "-d", "x", "-u", "root", "--cd", "/y"],
@@ -1246,16 +1491,23 @@ mod tests {
             ),
             (&["--exec", "fish"], None, None, false, Some("fish")),
             (&["-d", "Ubuntu", "htop", "-d", "1"], Some("Ubuntu"), None, false, Some("htop")),
-            (&["--user"], None, None, false, None),
         ];
-        for (args, distro, user, directory, command) in cases {
+        for &(args, distro, user, directory, command) in cases {
             let args = owned(args);
             let options = super::wsl_launch("wsl", &args).unwrap();
             assert_eq!(
-                (options.distro, options.user, options.chooses_directory, options.command),
+                (
+                    super::wsl_launch_distro("wsl", &args),
+                    options.user,
+                    options.chooses_directory,
+                    options.command
+                ),
                 (distro, user, directory, command),
                 "{args:?}"
             );
+        }
+        for args in [&["--user"][..], &["-d", ""], &["--exec"]] {
+            assert!(super::wsl_launch("wsl", &owned(args)).is_none(), "{args:?}");
         }
         // One detector: an unquoted path with spaces is WSL for every WSL rule.
         let spaced = r"C:\Program Files\WSL\wsl.exe";
@@ -1515,6 +1767,37 @@ test "$token" = "$__pebrel_shell_token" || exit 96
         assert!(!launched.args().iter().any(|arg| arg.eq_ignore_ascii_case("-NoProfile")));
     }
 
+    /// The process snapshot is what production callers pay for: one scan until
+    /// a picker explicitly asks for fresh results.
+    #[test]
+    fn detection_is_cached_until_an_explicit_refresh() {
+        detection_probe::start();
+        refresh_detection();
+        let first = detect_shells();
+        let second = detect_shells();
+        assert_eq!(first, second);
+        assert_eq!(
+            detection_probe::stop(),
+            1,
+            "repeated detect_shells calls must reuse the process snapshot"
+        );
+
+        detection_probe::start();
+        refresh_detection();
+        assert_eq!(detect_shells(), first);
+        assert_eq!(detection_probe::stop(), 1, "refresh must re-run discovery once");
+    }
+
+    /// The cache must not turn an unknown explicit id into the default shell.
+    #[test]
+    fn resolve_id_keeps_unknown_ids_unresolved() {
+        assert_eq!(resolve_id("no-such-shell-is-installed"), None);
+        assert_eq!(resolve_id("  "), None);
+        // An unregistered WSL distro is still unknown here; `resolve_shell_id`
+        // may synthesize a `wsl.exe -d` launch, but `resolve_id` must not.
+        assert_eq!(resolve_id("wsl:definitely-not-registered"), None);
+    }
+
     #[test]
     fn resolve_rejects_pty_integrated_ids() {
         // Only Windows owns the legacy PowerShell/Git Bash bootstrap. Unix
@@ -1546,7 +1829,7 @@ test "$token" = "$__pebrel_shell_token" || exit 96
     fn imported_profile_shell_keys_reuse_brand_assets() {
         let profile_key = "profile:pwsh|pwsh-1234";
         assert_eq!(icon_for_id(profile_key), icon_for_id("pwsh"));
-        assert!(color_icon_png(profile_key).is_some());
+        assert_eq!(shell_artwork(profile_key), shell_artwork("pwsh"));
     }
 
     /// 回归锁：没有品牌贴图的 shell 必须共用同一个字形码位。下拉把它们排在同

@@ -4,23 +4,28 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
+pub(super) const PORTABLE_UPDATE_MESSAGE: &str =
+    "This copy is portable. Use the download page to replace its package.";
+
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 
-pub(crate) fn canonical(path: &Path) -> io::Result<PathBuf> {
-    let path = std::fs::canonicalize(path)?;
-    #[cfg(windows)]
-    {
-        let text = path.to_string_lossy();
-        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-            return Ok(PathBuf::from(format!(r"\\{unc}")));
-        }
-        if let Some(local) = text.strip_prefix(r"\\?\") {
-            return Ok(PathBuf::from(local));
-        }
+/// Privileged downloads and commit/restore records never come from ordinary settings.
+pub(crate) fn state_directory(relative: &Path) -> io::Result<PathBuf> {
+    if relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid update state directory"));
     }
-    Ok(path)
+    #[cfg(windows)]
+    if crate::platform::elevation::is_elevated()? {
+        return super::privileged_storage::directory(
+            super::privileged_storage::Namespace::Updates,
+            relative,
+        );
+    }
+    Ok(nebula_settings::settings_dir().join("updates").join(relative))
 }
+
+pub(crate) use super::local_paths::canonical;
 
 /// Native creation identity prevents a recycled PID from authorizing a handoff.
 pub(crate) fn current_process_created() -> io::Result<u64> {
@@ -51,19 +56,37 @@ pub(crate) fn current_process_created() -> io::Result<u64> {
 pub(crate) fn spawn_helper(helper: &Path, plan: &Path) -> io::Result<Child> {
     #[cfg(windows)]
     {
+        use std::os::windows::ffi::OsStringExt as _;
         use std::os::windows::process::CommandExt as _;
         use std::process::{Command, Stdio};
-        let powershell = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "Windows directory is unavailable")
-            })?
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut directory = vec![0u16; 260];
+        loop {
+            // SAFETY: the API receives the actual live buffer capacity, including its terminator.
+            let length =
+                unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) };
+            if length == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if length < directory.len() as u32 {
+                directory.truncate(length as usize);
+                break;
+            }
+            directory.resize(length as usize, 0);
+        }
+        let powershell = PathBuf::from(std::ffi::OsString::from_wide(&directory))
+            .join("WindowsPowerShell/v1.0/powershell.exe");
+        let temporary = plan
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing update transaction directory"))?;
         Command::new(powershell)
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(helper)
             .arg("-PlanPath")
             .arg(plan)
+            // Add-Type/installer temporary files inherit the same protected transaction directory.
+            .env("TEMP", temporary)
+            .env("TMP", temporary)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -82,14 +105,16 @@ pub(crate) fn installation_directory(executable: &Path) -> Result<PathBuf, Strin
     return macos::bundle(executable);
     #[cfg(not(target_os = "macos"))]
     {
-        let directory = executable.parent().ok_or("Missing application directory")?;
-        if !directory.join("unins000.exe").is_file() {
-            return Err(
-                "This copy is portable. Use the download page to replace its package.".into()
-            );
-        }
-        Ok(directory.to_owned())
+        windows_installation_directory(executable)
+            .map(Path::to_owned)
+            .ok_or_else(|| PORTABLE_UPDATE_MESSAGE.into())
     }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+pub(super) fn windows_installation_directory(executable: &Path) -> Option<&Path> {
+    let directory = executable.parent()?;
+    directory.join("unins000.exe").is_file().then_some(directory)
 }
 
 pub(crate) fn guard_base(executable: &Path) -> PathBuf {

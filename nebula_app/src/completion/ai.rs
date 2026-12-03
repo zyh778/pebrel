@@ -242,7 +242,11 @@ mod tests {
     fn sensitive_lines_are_never_eligible_for_remote_prediction() {
         let mut ollama = AiProvider::preset(ProviderKind::Ollama, "ollama");
         ollama.enabled = true;
-        let store = ProviderStore { active_id: "ollama".into(), providers: vec![ollama] };
+        let store = ProviderStore {
+            active_id: "ollama".into(),
+            providers: vec![ollama],
+            ..ProviderStore::default()
+        };
         let cache = Arc::new(Cache::default());
 
         for secret_line in [
@@ -334,7 +338,11 @@ mod tests {
         ollama.base_url = format!("http://{addr}/v1");
         ollama.model = "qwen3".into();
         ollama.enabled = true;
-        let store = ProviderStore { active_id: "ollama".into(), providers: vec![ollama] };
+        let store = ProviderStore {
+            active_id: "ollama".into(),
+            providers: vec![ollama],
+            ..ProviderStore::default()
+        };
         let cache = Arc::new(Cache::default());
 
         let req = AiPredictionRequest::build(

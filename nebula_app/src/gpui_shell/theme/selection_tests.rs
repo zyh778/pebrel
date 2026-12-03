@@ -11,6 +11,68 @@ use nebula_settings::ThemeName;
 
 use super::{ResolvedTheme, apply_skin_tokens};
 
+#[gpui::test]
+fn dark_surfaces_keep_selection_without_shadows(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        for name in ThemeName::BUILTIN {
+            let mut runtime = nebula_settings::RuntimeSettings::from_raw(
+                &nebula_settings::RawSettings::from_text(""),
+            );
+            runtime.theme = name;
+            runtime.follow_system_theme = false;
+            cx.set_global(crate::gpui_shell::config::Settings::load_with_runtime(name, runtime));
+            let light = super::resolved_skin(cx).is_light;
+            for shadows in [
+                super::raised_shadow(cx),
+                super::settings_card_shadow(cx),
+                super::float_shadow(cx),
+                super::selected_halo(cx),
+            ] {
+                assert_eq!(shadows.is_empty(), !light, "{name:?}");
+            }
+            assert_ne!(super::raised_fill(cx), super::settings_nav_tint(cx), "{name:?}");
+        }
+    });
+}
+
+#[test]
+fn settings_cards_keep_readable_text_and_distinct_dark_layers() {
+    for name in ThemeName::BUILTIN {
+        let theme = ResolvedTheme::builtin(name, None);
+        let skin = theme.skin();
+        let card = super::settings_card_fill_for_theme(&theme);
+        let selected = super::raised_fill_for_skin(skin);
+        assert_eq!(card.a, 1.0, "{name:?}");
+        if skin.is_light {
+            assert_eq!(card, selected, "{name:?}");
+            continue;
+        }
+        assert!(card.l > super::solid(skin.panel).l, "{name:?}");
+        assert_ne!(card, selected, "{name:?}");
+        assert!(contrast(card, super::ink(skin.ink_dim)) >= 4.5, "{name:?}: description");
+        assert!(contrast(card, super::ink(skin.accent)) >= 3.0, "{name:?}: focus");
+        if name == ThemeName::Nord {
+            assert_eq!(card, super::to_hsla(0x35, 0x3b, 0x49));
+        }
+    }
+}
+
+#[test]
+fn custom_dark_settings_cards_keep_the_panel_hue() {
+    let mut definition = nebula_settings::ThemeDefinition::from_builtin(ThemeName::MintDark);
+    let background = definition.ui.background;
+    for shell in [background, [0x10, 0x18, 0x14], [0x88, 0x55, 0x33]] {
+        definition.ui.shell = shell;
+        let theme = ResolvedTheme::custom(definition.clone(), None, None);
+        let panel = super::solid(theme.skin().panel);
+        let card = super::settings_card_fill_for_theme(&theme);
+        assert_eq!(card.a, 1.0);
+        assert!(card.l > panel.l);
+        assert!((card.h - panel.h).abs() < 0.005, "shell: {shell:?}");
+    }
+}
+
 fn apply_reader_theme(name: ThemeName, cx: &mut App) {
     let chrome = ResolvedTheme::builtin(name, None);
     let mode = if chrome.skin().is_light { ThemeMode::Light } else { ThemeMode::Dark };
@@ -22,6 +84,31 @@ fn apply_reader_theme(name: ThemeName, cx: &mut App) {
     let theme = Theme::global_mut(cx);
     theme.background = background;
     theme.tokens.background = background.into();
+}
+
+#[gpui::test]
+fn terminal_and_settings_backgrounds_follow_live_opacity_without_dimming_text(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        for name in [ThemeName::Nord, ThemeName::NordLight] {
+            apply_reader_theme(name, cx);
+            crate::gpui_shell::wallpaper::test_install_visual_effects(
+                cx,
+                1.0,
+                nebula_settings::BlurModeName::None,
+            );
+            let foreground = cx.theme().foreground;
+            for opacity in [1.0, 0.8, 0.5, 0.2, 0.0, 1.0] {
+                crate::gpui_shell::wallpaper::set_opacity_live(opacity, cx);
+                assert!((super::card_content_bg(cx).a - opacity).abs() < 1e-6);
+                assert!((super::settings_content_bg(cx).a - opacity).abs() < 1e-6);
+                assert_eq!(super::settings_panel_bg(cx).a, 1.0, "dialogs stay readable");
+                assert_eq!(cx.theme().foreground, foreground);
+            }
+        }
+    });
 }
 
 #[gpui::test]
@@ -53,8 +140,12 @@ fn text_selection_and_search_matches_stay_distinct_from_the_document(cx: &mut Te
             }
             assert_eq!(theme.tokens.selection.color, selection, "{name:?}");
             assert_eq!(theme.tokens.selection.background, selection.into(), "{name:?}");
-            // List rows use a separate light wash, not the stronger text overlay.
-            assert_eq!(theme.list_active, expected_list_selection, "{name:?}");
+            if theme.is_dark() {
+                assert_eq!(theme.list_active.a, 0.17, "{name:?}");
+                assert_eq!(theme.list_active_border.a, 0.40, "{name:?}");
+            } else {
+                assert_eq!(theme.list_active, expected_list_selection, "{name:?}");
+            }
         }
     });
 }

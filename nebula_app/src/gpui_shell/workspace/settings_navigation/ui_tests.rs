@@ -73,6 +73,67 @@ fn tab_bounds(selector: &'static str, cx: &mut VisualTestContext) -> gpui::Bound
     cx.debug_bounds(selector).expect("visible tab bounds")
 }
 
+fn numbered_tab_shortcuts() -> [&'static str; 2] {
+    if crate::platform::Platform::current() == crate::platform::Platform::MacOS {
+        ["cmd-1", "cmd-3"]
+    } else {
+        ["ctrl-1", "ctrl-3"]
+    }
+}
+
+#[gpui::test]
+fn settings_sidebar_is_flush_with_the_titlebar_and_gear_closes_the_page(cx: &mut TestAppContext) {
+    let (_directory, workspace, mut cx) = open_workspace(1, cx);
+    workspace.update(&mut cx, |workspace, cx| {
+        workspace.tabs_position = nebula_settings::TabsPositionName::Sidebar;
+        workspace.sync_settings_layout(true);
+        cx.notify();
+    });
+    for width in [1280.0, 760.0] {
+        cx.simulate_resize(gpui::size(px(width), px(768.0)));
+        let title = tab_bounds("settings-sidebar-titlebar", &mut cx);
+        let sidebar = cx.debug_bounds("settings-sidebar").unwrap();
+        let content = cx.debug_bounds("settings-content").unwrap();
+        assert_eq!(sidebar.left(), title.left());
+        assert_eq!(sidebar.top(), title.bottom());
+        assert_eq!(sidebar.right(), title.right());
+        assert_eq!(sidebar.bottom(), content.bottom());
+        if let Some(divider) = cx.debug_bounds("settings-sidebar-divider") {
+            assert_eq!(divider.top(), title.top());
+            assert_eq!(divider.right(), content.left());
+            assert_eq!(divider.bottom(), content.bottom());
+            assert_eq!(divider.size.width, px(1.0));
+        } else {
+            let divider = cx.debug_bounds("settings-nav-divider").unwrap();
+            let title_divider = cx.debug_bounds("settings-titlebar-divider").unwrap();
+            assert_eq!(title_divider.left(), divider.left());
+            assert_eq!(title_divider.right(), divider.right());
+            assert_eq!(sidebar.right(), divider.left());
+            assert_eq!(divider.right(), content.left());
+        }
+    }
+    let gear = tab_bounds("open-settings", &mut cx);
+    cx.simulate_click(gpui::point(gear.right() - px(2.0), gear.center().y), Modifiers::default());
+    assert!(!workspace.read_with(&cx, |workspace, _| workspace.settings_open));
+    click_tab("open-settings", &mut cx);
+    assert!(workspace.read_with(&cx, |workspace, _| workspace.settings_open));
+}
+
+#[gpui::test]
+fn clicking_settings_parent_collapses_and_reopens_its_children(cx: &mut TestAppContext) {
+    let (_directory, _, mut cx) = open_workspace(1, cx);
+    click_tab("settings-nav-1", &mut cx);
+    let child = "settings-nav-child-1-0";
+    if cx.debug_bounds(child).is_none() {
+        click_tab("settings-nav-1", &mut cx);
+    }
+    assert!(cx.debug_bounds(child).is_some());
+    click_tab("settings-nav-1", &mut cx);
+    assert!(cx.debug_bounds(child).is_none());
+    click_tab("settings-nav-1", &mut cx);
+    assert!(cx.debug_bounds(child).is_some());
+}
+
 #[gpui::test]
 fn switching_top_tabs_keeps_settings_reachable_until_explicit_close(cx: &mut TestAppContext) {
     let (_directory, workspace, mut cx) = open_workspace(2, cx);
@@ -81,6 +142,14 @@ fn switching_top_tabs_keeps_settings_reachable_until_explicit_close(cx: &mut Tes
         assert_eq!(workspace.top_tab_count(), 3);
         workspace.settings_surface.as_ref().unwrap().0.entity_id()
     });
+    if cx.update(|window, _| {
+        crate::platform::window_chrome::layout(window)
+            .is_some_and(|layout| layout.native_controls_visible)
+    }) {
+        let settings = tab_bounds("top-tab-2", &mut cx);
+        let title = tab_bounds("workspace-titlebar", &mut cx);
+        assert!((settings.center().y - title.center().y).abs() <= px(0.5));
+    }
     for (index, selector) in [(0, "top-tab-0"), (1, "top-tab-1"), (0, "top-tab-0")] {
         click_tab(selector, &mut cx);
         workspace.read_with(&cx, |workspace, _| {
@@ -110,10 +179,11 @@ fn switching_top_tabs_keeps_settings_reachable_until_explicit_close(cx: &mut Tes
 #[gpui::test]
 fn keyboard_navigation_can_return_to_background_settings(cx: &mut TestAppContext) {
     let (_directory, workspace, mut cx) = open_workspace(2, cx);
-    for shortcut in ["ctrl-1", "alt-1"] {
+    let [first_tab, third_tab] = numbered_tab_shortcuts();
+    for shortcut in [first_tab, "alt-1"] {
         cx.simulate_keystrokes(shortcut);
         assert!(!workspace.read_with(&cx, |workspace, _| workspace.settings_open));
-        cx.simulate_keystrokes("ctrl-3");
+        cx.simulate_keystrokes(third_tab);
         assert!(workspace.read_with(&cx, |workspace, _| workspace.settings_open));
         cx.simulate_keystrokes("ctrl-tab");
         assert!(!workspace.read_with(&cx, |workspace, _| workspace.settings_open));
@@ -122,7 +192,7 @@ fn keyboard_navigation_can_return_to_background_settings(cx: &mut TestAppContext
     }
     cx.simulate_keystrokes("ctrl-shift-w");
     assert_eq!(workspace.read_with(&cx, |workspace, _| workspace.top_tab_count()), 2);
-    cx.simulate_keystrokes("ctrl-3");
+    cx.simulate_keystrokes(third_tab);
     assert!(!workspace.read_with(&cx, |workspace, _| workspace.settings_open));
 }
 
@@ -130,7 +200,7 @@ fn keyboard_navigation_can_return_to_background_settings(cx: &mut TestAppContext
 fn settings_survives_overflow_and_layout_changes(cx: &mut TestAppContext) {
     let (_directory, workspace, mut cx) = open_workspace(12, cx);
     cx.simulate_resize(gpui::size(px(760.0), px(900.0)));
-    cx.simulate_keystrokes("ctrl-1");
+    cx.simulate_keystrokes(numbered_tab_shortcuts()[0]);
     for position in
         [nebula_settings::TabsPositionName::Sidebar, nebula_settings::TabsPositionName::Top]
     {
@@ -207,23 +277,31 @@ fn density_changes_real_tab_bounds_and_sidebar_drag_pitch(cx: &mut TestAppContex
                 workspace.tabs_position = position;
                 workspace.density = density;
                 workspace.sync_settings_layout(tab_reveal_instant(cx));
-                workspace.reveal_active_tab();
+                workspace.reveal_active_tab(cx);
                 cx.notify();
             });
             cx.run_until_parked();
             let sidebar = position == TabsPositionName::Sidebar;
             let first = tab_bounds(if sidebar { "sidebar-tab-0" } else { "top-tab-0" }, &mut cx);
             let second = tab_bounds(if sidebar { "sidebar-tab-1" } else { "top-tab-1" }, &mut cx);
-            assert_eq!(f32::from(first.size.height), height);
-            assert_eq!(f32::from(second.size.height), height);
+            let native = cx.update(|window, _| crate::platform::window_chrome::layout(window));
+            let title = tab_bounds("workspace-titlebar", &mut cx);
+            if !sidebar && native.is_some_and(|layout| layout.native_controls_visible) {
+                // A one-pixel bottom border can shift the content center by half a pixel.
+                for tab in [first, second] {
+                    assert!((tab.center().y - title.center().y).abs() <= px(0.5));
+                    assert!((tab.bottom() - title.bottom()).abs() <= px(1.0));
+                }
+            } else {
+                assert_eq!(f32::from(first.size.height), height);
+                assert_eq!(f32::from(second.size.height), height);
+            }
             if sidebar {
                 assert_eq!(f32::from(second.top() - first.top()), height + gap);
             }
-            let native = cx.update(|window, _| crate::platform::window_chrome::layout(window));
-            let title = tab_bounds("workspace-titlebar", &mut cx);
             assert_eq!(
                 f32::from(title.size.height),
-                native.map_or(title_height, |layout| layout.0)
+                native.map_or(title_height, |layout| layout.height)
             );
 
             // Padding belongs to the tab's actual click target in either density.

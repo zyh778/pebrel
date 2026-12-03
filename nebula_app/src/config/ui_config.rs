@@ -49,6 +49,12 @@ pub const DEFAULT_HINT_REGEX: &str = "(?:\
 
 #[derive(ConfigDeserialize, Serialize, Default, Clone, Debug, PartialEq)]
 pub struct UiConfig {
+    /// Native UI defaults, below preferences explicitly saved in Settings.
+    pub ui: super::desktop::DesktopUi,
+
+    /// Explicit background and terminal shader defaults for the native shell.
+    pub shaders: super::shaders::Shaders,
+
     /// Miscellaneous configuration options.
     pub general: General,
 
@@ -130,15 +136,6 @@ pub struct UiConfig {
 impl UiConfig {
     /// Derive [`TermConfig`] from the config.
     pub fn term_options(&self) -> TermConfig {
-        // Side-loaded ConPTY sessions get their bring-up DA1 query answered
-        // by a pre-primed response (see nebula_terminal's conpty); the Term
-        // must swallow its own duplicate answer or the host forwards it to
-        // the shell as typed input.
-        #[cfg(windows)]
-        let suppress_bringup_da1 = nebula_terminal::tty::windows::conpty_sideload_enabled();
-        #[cfg(not(windows))]
-        let suppress_bringup_da1 = false;
-
         // Windows child sessions are presented through ConPTY. It silently
         // re-anchors its primary buffer on resize and keeps repainting with
         // absolute CUP coordinates, so the renderer grid must use the matching
@@ -154,8 +151,9 @@ impl UiConfig {
             vi_mode_cursor_style: self.cursor.vi_mode_style(),
             default_cursor_style: self.cursor.style(),
             osc52: self.terminal.osc52.0,
-            kitty_keyboard: true,
-            suppress_bringup_da1,
+            // The local PTY must carry the negotiated keyboard protocol.
+            // Direct SSH enables its byte-preserving capability separately.
+            kitty_keyboard: crate::platform::CAPABILITIES.local_kitty_keyboard,
             conpty_resize,
         }
     }
@@ -730,7 +728,8 @@ pub struct Profile {
     /// Optional startup directory; falls back to the focused pane's cwd.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Optional shell family used by imported terminal profiles.
+    /// Optional shell family for icons and shell integration (for example `pwsh`).
+    /// This is not a user-defined alias for `--shell` or Runtime API `shell`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_id: Option<String>,
     /// Stable id from `terminal_profiles.json`; absent for ordinary config
@@ -744,7 +743,8 @@ impl Profile {
     /// Stable settings key for an imported profile. The shell family is part
     /// of the key so icon lookup can still work without loading the profile
     /// store during rendering; `|` is deliberately used because WSL ids can
-    /// themselves contain `:`.
+    /// themselves contain `:`. Ordinary Lua/TOML profiles have no store id;
+    /// adding these fields to a config entry does not register it in the store.
     pub fn settings_id(&self) -> Option<String> {
         Some(format!(
             "profile:{}|{}",

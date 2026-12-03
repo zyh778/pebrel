@@ -2,25 +2,55 @@
 
 use super::*;
 use crate::platform::elevation::handover::{Dispatch, Request};
-use crate::session::LaunchSession;
 
 pub(super) fn dispatch(request: Arc<Dispatch>, cx: &mut App) {
     request.run(|request| open(request, cx).map(|_| ()).map_err(|error| error.message));
 }
 
-fn startup(request: &Request) -> Result<WorkspaceStartup, ApiError> {
-    if request.shell_id.is_some() {
+fn startup(request: &Request, cx: &App) -> Result<WorkspaceStartup, ApiError> {
+    let startup = if request.shell_id.is_some() {
         runtime_window_startup(request.cwd.clone(), request.shell_id.as_deref())
     } else {
         Ok(initial_startup(request.cwd.clone(), request.command.clone(), true))
-    }
+    }?;
+    Ok(startup.with_hold(request.hold, cx))
 }
 
 fn open(request: &Request, cx: &mut App) -> Result<(u64, u64), ApiError> {
     if cx.global::<WindowRegistry>().quit_pending {
         return Err(ApiError::new("shutting_down", "the elevated window owner is closing"));
     }
-    let startup = startup(request)?;
+    if let Some(path) = &request.update_restore {
+        if !crate::platform::elevation::is_elevated().is_ok_and(|value| value) {
+            return Err(ApiError::new(
+                "invalid_update_ticket",
+                "Administrator recovery requires an elevated owner",
+            ));
+        }
+        let sessions =
+            crate::update_download::handoff::restore_ticket_from(path).ok_or_else(|| {
+                ApiError::new("invalid_update_ticket", "Administrator update ticket is unavailable")
+            })?;
+        return open_update_windows(sessions, None, None, cx);
+    }
+    if request.activate_only
+        && request.command.is_none()
+        && request.shell_id.is_none()
+        && !request.hold
+        && let Some(target) = entries_by_mru(cx).into_iter().find(|entry| {
+            entry.workspace.upgrade().is_some_and(|workspace| workspace.read(cx).window_hidden)
+        })
+    {
+        let pane = target
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).active_terminal_pane_id())
+            .unwrap_or_default();
+        // 纯启动唤醒隐藏工作区；显式命令/目录启动继续创建新终端。
+        focus_entry(&target, None, cx);
+        return Ok((target.runtime_window_id, pane));
+    }
+    let startup = startup(request, cx)?;
     let behavior = nebula_settings::RuntimeSettings::load().windowing_behavior;
     let target = (behavior != nebula_settings::WindowingBehaviorName::UseNew)
         .then(|| select_mru_window(behavior, cx))
@@ -31,9 +61,11 @@ fn open(request: &Request, cx: &mut App) -> Result<(u64, u64), ApiError> {
                 .map_err(|error| ApiError::new("window_create_failed", error.to_string()))?;
         return Ok((id, workspace.read(cx).active_terminal_pane_id().unwrap_or_default()));
     };
-    let (launch, cwd) = match startup {
-        WorkspaceStartup::LaunchTerminal { launch, cwd } => (launch, cwd),
-        WorkspaceStartup::NewTerminal { cwd } => (LaunchSession::Default, cwd),
+    let (launch, cwd, hold) = match startup {
+        WorkspaceStartup::LaunchTerminal { launch, cwd, hold } => (launch, cwd, hold),
+        WorkspaceStartup::NewTerminal { cwd } => {
+            (super::super::shell_launch::configured_at(cx, cwd.as_deref()), cwd, false)
+        },
         _ => return Err(ApiError::new("invalid_startup", "handover cannot restore a session")),
     };
     let workspace = target.workspace.clone();
@@ -41,7 +73,7 @@ fn open(request: &Request, cx: &mut App) -> Result<(u64, u64), ApiError> {
         .handle
         .update(cx, move |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
-                workspace.add_terminal_with(launch, cwd, None, window, cx)
+                workspace.add_terminal_with_hold(launch, cwd, hold, window, cx)
             })
         })
         .and_then(|value| value)
@@ -57,6 +89,7 @@ mod tests {
     use super::*;
     use crate::config::ui_config::Program;
     use crate::gpui_shell::settings_fixture::{SettingsBytesGuard, lock_theme_studio};
+    use crate::session::LaunchSession;
 
     fn configure(behavior: &str) {
         let path = nebula_settings::settings_path();
@@ -73,6 +106,9 @@ mod tests {
                 args: vec![argument.into()],
             }),
             shell_id: None,
+            hold: false,
+            activate_only: false,
+            update_restore: None,
         }
     }
 
@@ -80,6 +116,107 @@ mod tests {
         let (request, reply) = Dispatch::new(request);
         dispatch_shell_events(vec![GpuiShellEvent::ElevatedLaunch(request)], cx);
         reply.try_recv().unwrap()
+    }
+
+    #[gpui::test]
+    fn elevated_hold_is_scoped_to_each_forwarded_pane(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_theme_studio();
+        let _settings = SettingsBytesGuard::capture();
+        configure("use_any_existing");
+        initialize_test(cx);
+        let directory = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            let (_, workspace) = open_test_window(cx, 0);
+            for hold in [true, false] {
+                let mut value = request(directory.path(), "literal argument");
+                value.hold = hold;
+                deliver(value, cx).unwrap();
+                let view = workspace.read(cx).tabs[workspace.read(cx).active]
+                    .focused_view()
+                    .unwrap()
+                    .clone();
+                view.update(cx, |view, _| {
+                    let _receiver = view.install_completion_test_session();
+                    assert_eq!(view.retain_on_exit(), hold);
+                });
+            }
+            assert_eq!(workspace.read(cx).tabs.len(), 2);
+            assert_eq!(cx.global::<WindowRegistry>().entries.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn update_recovery_tracks_its_windows_and_retries_only_missing_slots(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _lock = lock_theme_studio();
+        let _settings = SettingsBytesGuard::capture();
+        configure("use_any_existing");
+        initialize_test(cx);
+        cx.update(|cx| {
+            let (existing, _) = open_test_window(cx, 0);
+            let (restored, _) = open_test_window(cx, 0);
+            cx.global_mut::<WindowRegistry>().update_restore_windows = Some(vec![Some(restored)]);
+            assert_eq!(ready_update_windows(cx), Some(1));
+            open_test_window(cx, 0);
+            assert_eq!(
+                ready_update_windows(cx),
+                Some(1),
+                "new unrelated windows are not recovery targets"
+            );
+            entry_by_id(existing, cx)
+                .unwrap()
+                .handle
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            prune_entries(cx);
+            assert_eq!(
+                ready_update_windows(cx),
+                Some(1),
+                "closing an old window cannot block recovery"
+            );
+
+            cx.global_mut::<WindowRegistry>().update_restore_windows =
+                Some(vec![Some(restored), None]);
+            assert_eq!(
+                ready_update_windows(cx),
+                None,
+                "unrelated windows cannot replace a missing target"
+            );
+            let mut tab = crate::session::TabSession::single(String::new(), None, None);
+            tab.launch = Some(LaunchSession::Shell {
+                name: "Recovery fixture".into(),
+                program: "pebrel-test-missing-shell-executable".into(),
+                args: Vec::new(),
+            });
+            let sessions = vec![
+                crate::session::Session::new(0, Vec::new()),
+                crate::session::Session::new(0, vec![tab]),
+            ];
+            let before = cx.global::<WindowRegistry>().entries.len();
+            open_update_windows(sessions.clone(), None, None, cx).unwrap();
+            assert_eq!(cx.global::<WindowRegistry>().entries.len(), before + 1);
+            open_update_windows(sessions, None, None, cx).unwrap();
+            assert_eq!(
+                cx.global::<WindowRegistry>().entries.len(),
+                before + 1,
+                "retrying a partially created workspace must not duplicate existing windows"
+            );
+            let recovered =
+                cx.global::<WindowRegistry>().update_restore_windows.as_ref().unwrap()[1].unwrap();
+            assert_eq!(ready_update_windows(cx), None, "a failed PTY is not a successful recovery");
+            entry_by_id(recovered, cx)
+                .unwrap()
+                .handle
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            prune_entries(cx);
+            assert_eq!(
+                ready_update_windows(cx),
+                Some(2),
+                "explicitly dismissed recovery windows do not reappear later"
+            );
+        });
     }
 
     #[gpui::test]

@@ -309,7 +309,9 @@ impl LayoutBuilder<'_> {
                 MathNode::Fenced { open, close, body, .. } => {
                     self.layout_fenced(index, open, close, body)?
                 },
-                MathNode::Accent { accent, body, .. } => self.layout_accent(index, accent, body)?,
+                MathNode::Accent { accent, stretchy, body, .. } => {
+                    self.layout_accent(index, accent, stretchy, body)?
+                },
                 MathNode::Matrix { rows, alignments, .. } => {
                     self.layout_matrix(index, rows, alignments)?
                 },
@@ -622,9 +624,10 @@ impl LayoutBuilder<'_> {
         let mut sub_shift = self.constant(MathConstant::SubscriptShiftDown, pixel_size)?;
         if let Some(superscript) = superscript {
             let sup = self.plans[superscript.0 as usize].metrics;
+            let base_height = self.unaccented_base_height(base);
             sup_shift = sup_shift
                 .max(
-                    base_plan.metrics.height
+                    base_height
                         - self.constant(MathConstant::SuperscriptBaselineDropMax, pixel_size)?,
                 )
                 .max(sup.depth + self.constant(MathConstant::SuperscriptBottomMin, pixel_size)?);
@@ -683,37 +686,107 @@ impl LayoutBuilder<'_> {
     ) -> Result<Geometry, MathError> {
         let base_plan = self.plans[base.0 as usize];
         let pixel_size = self.pixel_size(index)?;
-        let mut width = base_plan.metrics.width;
-        if let Some(node) = subscript {
-            width = width.max(self.plans[node.0 as usize].metrics.width);
+        let label_width = [subscript, superscript]
+            .into_iter()
+            .flatten()
+            .map(|node| self.plans[node.0 as usize].metrics.width)
+            .fold(0.0, f32::max);
+        let arrow_start = self.glyphs.len();
+        let arrow = self.stretch_annotated_arrow(base, label_width)?;
+        let base_metrics = arrow.unwrap_or(base_plan.metrics);
+        let lower_glyph_start = self.glyphs.len();
+        let stretched_lower = match subscript {
+            Some(node) => self.stretch_lower_decoration(node, base_metrics.width)?,
+            None => None,
+        };
+        let lower =
+            subscript.map(|node| stretched_lower.unwrap_or(self.plans[node.0 as usize].metrics));
+        let mut width = base_metrics.width;
+        if let Some(lower) = lower {
+            width = width.max(lower.width);
         }
         if let Some(node) = superscript {
             width = width.max(self.plans[node.0 as usize].metrics.width);
         }
-        let base_x = (width - base_plan.metrics.width) * 0.5;
+        let base_x = (width - base_metrics.width) * 0.5;
         let mut metrics = self.empty_metrics(index)?;
-        self.place(base, base_x, 0.0);
-        include_child(&mut metrics, base_plan.metrics, base_x, 0.0);
+        if arrow.is_some() {
+            offset_glyphs(&mut self.glyphs[arrow_start..lower_glyph_start], base_x, 0.0);
+        } else {
+            self.place(base, base_x, 0.0);
+        }
+        include_child(&mut metrics, base_metrics, base_x, 0.0);
         if let Some(superscript) = superscript {
             let plan = self.plans[superscript.0 as usize];
             let gap = self.constant(MathConstant::UpperLimitGapMin, pixel_size)?;
             let rise = self.constant(MathConstant::UpperLimitBaselineRiseMin, pixel_size)?;
-            let shift = (base_plan.metrics.height + gap + plan.metrics.depth).max(rise);
+            let shift = (base_metrics.height + gap + plan.metrics.depth).max(rise);
             let x = (width - plan.metrics.width) * 0.5 + base_plan.italic_correction * 0.5;
             self.place(superscript, x, -shift);
             include_child(&mut metrics, plan.metrics, x, -shift);
         }
-        if let Some(subscript) = subscript {
-            let plan = self.plans[subscript.0 as usize];
+        if let (Some(subscript), Some(lower)) = (subscript, lower) {
             let gap = self.constant(MathConstant::LowerLimitGapMin, pixel_size)?;
             let drop = self.constant(MathConstant::LowerLimitBaselineDropMin, pixel_size)?;
-            let shift = (base_plan.metrics.depth + gap + plan.metrics.height).max(drop);
-            let x = (width - plan.metrics.width) * 0.5 - base_plan.italic_correction * 0.5;
-            self.place(subscript, x.max(0.0), shift);
-            include_child(&mut metrics, plan.metrics, x.max(0.0), shift);
+            let shift = (base_metrics.depth + gap + lower.height).max(drop);
+            let x = ((width - lower.width) * 0.5 - base_plan.italic_correction * 0.5).max(0.0);
+            if stretched_lower.is_some() {
+                self.shift_glyphs(lower_glyph_start, x, shift);
+            } else {
+                self.place(subscript, x, shift);
+            }
+            include_child(&mut metrics, lower, x, shift);
         }
         metrics.width = metrics.width.max(width);
         Ok(Geometry { metrics, class: base_plan.class, italic_correction: 0.0 })
+    }
+
+    fn stretch_annotated_arrow(
+        &mut self,
+        base: NodeId,
+        label_width: f32,
+    ) -> Result<Option<MathMetrics>, MathError> {
+        let MathNode::Glyph {
+            character: character @ ('←' | '→'),
+            class: AtomClass::Rel,
+            variant,
+            ..
+        } = *self.formula.arena.node(base)
+        else {
+            return Ok(None);
+        };
+        if label_width == 0.0 {
+            return Ok(None);
+        }
+        let index = base.0 as usize;
+        let pixel_size = self.pixel_size(index)?;
+        // Leave a quarter em at each end. The font extends the shaft at
+        // the original glyph size, preserving the arrowhead and baseline.
+        let target = label_width + pixel_size * 0.5;
+        if target <= self.plans[index].metrics.width {
+            return Ok(None);
+        }
+        let Ok(glyph) = self.font.styled_glyph(character, variant) else { return Ok(None) };
+        Ok(Some(self.horizontal_glyph_box(glyph, target, pixel_size)?.metrics))
+    }
+
+    fn stretch_lower_decoration(
+        &mut self,
+        node: NodeId,
+        width: f32,
+    ) -> Result<Option<MathMetrics>, MathError> {
+        let index = node.0 as usize;
+        // Only parser-marked glyphs (such as underbraces) follow the body's width.
+        let MathNode::Glyph { character, variant, stretchy: true, .. } =
+            *self.formula.arena.node(node)
+        else {
+            return Ok(None);
+        };
+        if self.plans[index].metrics.width >= width {
+            return Ok(None);
+        }
+        let Ok(glyph) = self.font.styled_glyph(character, variant) else { return Ok(None) };
+        Ok(Some(self.horizontal_glyph_box(glyph, width, self.pixel_size(index)?)?.metrics))
     }
 
     fn layout_radical(
@@ -849,10 +922,25 @@ impl LayoutBuilder<'_> {
         Ok(Geometry { metrics, class: Some(AtomClass::Inner), italic_correction: 0.0 })
     }
 
+    fn unaccented_base_height(&self, mut node: NodeId) -> f32 {
+        loop {
+            match self.formula.arena.node(node) {
+                MathNode::Accent { body, .. } => node = *body,
+                MathNode::Row(range) => {
+                    let [child] = self.formula.arena.children(*range) else { break };
+                    node = *child;
+                },
+                _ => break,
+            }
+        }
+        self.plans[node.0 as usize].metrics.height
+    }
+
     fn layout_accent(
         &mut self,
         index: usize,
         accent: char,
+        stretchy: bool,
         body: NodeId,
     ) -> Result<Geometry, MathError> {
         let body_plan = self.plans[body.0 as usize];
@@ -881,18 +969,23 @@ impl LayoutBuilder<'_> {
             .glyph_id(accent)
             .map_err(|_| MathError::new(MathErrorKind::MissingGlyph, 0))?;
         let glyph_start = self.glyphs.len();
-        let accent_box = self.horizontal_glyph_box(glyph, body_plan.metrics.width, pixel_size)?;
-        let gap = (self.constant(MathConstant::AccentBaseHeight, pixel_size)?
-            - body_plan.metrics.height)
-            .max(0.0);
-        let x = ((body_plan.metrics.width - accent_box.metrics.width) * 0.5).max(0.0);
-        let baseline = -body_plan.metrics.height - gap - accent_box.metrics.depth;
-        self.shift_glyphs(glyph_start, x, baseline);
-        self.place(body, 0.0, 0.0);
+        let target_width = if stretchy {
+            body_plan.metrics.width.max(pixel_size * 0.7)
+        } else {
+            pixel_size * 0.52
+        };
+        let accent_box = self.horizontal_glyph_box(glyph, target_width, pixel_size)?;
+        let accent_base_height = self.constant(MathConstant::AccentBaseHeight, pixel_size)?;
+        let baseline = -(body_plan.metrics.height - accent_base_height).max(0.0);
+        let width = body_plan.metrics.width.max(accent_box.metrics.width);
+        let body_x = (width - body_plan.metrics.width) * 0.5;
+        let accent_x = (width - accent_box.metrics.width) * 0.5;
+        self.shift_glyphs(glyph_start, accent_x, baseline);
+        self.place(body, body_x, 0.0);
         let mut metrics = self.empty_metrics(index)?;
-        include_child(&mut metrics, body_plan.metrics, 0.0, 0.0);
-        include_metrics(&mut metrics, accent_box.metrics, x, baseline);
-        metrics.width = metrics.width.max(body_plan.metrics.width);
+        include_child(&mut metrics, body_plan.metrics, body_x, 0.0);
+        include_metrics(&mut metrics, accent_box.metrics, accent_x, baseline);
+        metrics.width = metrics.width.max(width);
         Ok(Geometry {
             metrics,
             class: Some(AtomClass::Ord),
@@ -1012,9 +1105,14 @@ impl LayoutBuilder<'_> {
         let metrics = self.glyph_metrics(glyph, pixel_size)?;
         let x = (-metrics.x_min).max(0.0);
         self.push_glyph(LocalGlyph { glyph_id: glyph, x, baseline_y: 0.0, pixel_size })?;
+        let right = if metrics.advance > 0.0 {
+            (x + metrics.advance).max(x + metrics.x_max)
+        } else {
+            x + metrics.x_max
+        };
         Ok(Geometry {
             metrics: MathMetrics {
-                width: (x + metrics.advance.max(metrics.x_max)).max(0.0),
+                width: right.max(0.0),
                 height: metrics.height.max(0.0),
                 depth: metrics.depth.max(0.0),
                 axis: 0.0,
@@ -1213,10 +1311,7 @@ impl LayoutBuilder<'_> {
     }
 
     fn shift_glyphs(&mut self, start: usize, x: f32, baseline_y: f32) {
-        for glyph in &mut self.glyphs[start..] {
-            glyph.x += x;
-            glyph.baseline_y += baseline_y;
-        }
+        offset_glyphs(&mut self.glyphs[start..], x, baseline_y);
     }
 
     fn shift_recent_rule(&mut self, x: f32) {
@@ -1238,6 +1333,13 @@ impl LayoutBuilder<'_> {
         geometry.metrics.depth = (geometry.metrics.depth + baseline_shift).max(0.0);
         geometry.metrics.axis = axis;
         geometry
+    }
+}
+
+fn offset_glyphs(glyphs: &mut [LocalGlyph], x: f32, baseline_y: f32) {
+    for glyph in glyphs {
+        glyph.x += x;
+        glyph.baseline_y += baseline_y;
     }
 }
 
@@ -1344,6 +1446,80 @@ mod tests {
     }
 
     #[test]
+    fn underbrace_ink_spans_the_expression_without_stretching_lower_text() {
+        fn ink_bounds(layout: &MathLayout, below: bool) -> (f32, f32) {
+            layout
+                .glyphs
+                .iter()
+                .filter(|op| (op.baseline_y > 0.0) == below)
+                .map(|op| {
+                    let ink = MathFont.glyph_metrics(GlyphId(op.glyph_id), op.pixel_size).unwrap();
+                    (op.x + ink.x_min, op.x + ink.x_max)
+                })
+                .reduce(|(left, right), (x_min, x_max)| (left.min(x_min), right.max(x_max)))
+                .unwrap()
+        }
+
+        for (body, lower) in
+            [("x", r"\underbrace{x}"), ("a+b+c+d+e+f", r"\underbrace{a+b+c+d+e+f}")]
+        {
+            let layout = layout_formula(&formula(lower, true), 20.0, 1.0, DEFAULT_LIMITS).unwrap();
+            let (left, right) = ink_bounds(&layout, false);
+            let (brace_left, brace_right) = ink_bounds(&layout, true);
+            assert!(
+                brace_left <= left + 1.0 && brace_right >= right - 1.0,
+                "{body}: brace ink {brace_left:.1}..{brace_right:.1} misses body {left:.1}..{right:.1}",
+            );
+        }
+
+        let label =
+            layout_formula(&formula(r"\underset{x}{a+b+c+d+e+f}", true), 20.0, 1.0, DEFAULT_LIMITS)
+                .unwrap();
+        let (left, right) = ink_bounds(&label, false);
+        let (label_left, label_right) = ink_bounds(&label, true);
+        assert!(label_right - label_left < (right - left) * 0.1);
+    }
+
+    #[test]
+    fn annotated_arrows_span_their_labels_on_either_side() {
+        fn ink_bounds(layout: &MathLayout, include: impl Fn(f32) -> bool) -> (f32, f32) {
+            layout
+                .glyphs
+                .iter()
+                .filter(|op| include(op.baseline_y))
+                .map(|op| {
+                    let ink = MathFont.glyph_metrics(GlyphId(op.glyph_id), op.pixel_size).unwrap();
+                    (op.x + ink.x_min, op.x + ink.x_max)
+                })
+                .reduce(|(left, right), (x_min, x_max)| (left.min(x_min), right.max(x_max)))
+                .unwrap()
+        }
+
+        for source in [
+            r"\xrightarrow{\text{Prompting pipeline}}",
+            r"\xleftarrow[\text{An even longer lower label}]{a}",
+        ] {
+            let layout = layout_formula(&formula(source, true), 20.0, 1.0, DEFAULT_LIMITS).unwrap();
+            let (arrow_left, arrow_right) = ink_bounds(&layout, |y| y == 0.0);
+            let (label_left, label_right) = ink_bounds(&layout, |y| y != 0.0);
+            assert!(
+                arrow_left < label_left && arrow_right > label_right,
+                "{source}: arrow ink {arrow_left:.1}..{arrow_right:.1} is inside label ink {label_left:.1}..{label_right:.1}",
+            );
+        }
+    }
+
+    #[test]
+    fn an_arrow_with_a_side_script_keeps_its_natural_glyph() {
+        let arrow = MathFont.glyph_id('→').unwrap();
+        let layout =
+            layout_formula(&formula(r"\to^{\text{side label}}", false), 20.0, 1.0, DEFAULT_LIMITS)
+                .unwrap();
+        assert_eq!(layout.glyphs.iter().filter(|op| op.baseline_y == 0.0).count(), 1);
+        assert!(layout.glyphs.iter().any(|op| op.baseline_y == 0.0 && op.glyph_id == arrow.0));
+    }
+
+    #[test]
     fn fraction_layout_emits_positioned_glyphs_and_rule() {
         let layout =
             layout_formula(&formula(r"\frac{x+1}{y}", true), 20.0, 96.0 / 72.27, DEFAULT_LIMITS)
@@ -1397,5 +1573,53 @@ mod tests {
         let limits = MathLimits { max_ops: 2, ..DEFAULT_LIMITS };
         let error = layout_formula(&formula("abc", false), 18.0, 1.0, limits).unwrap_err();
         assert_eq!(error.kind, MathErrorKind::OpLimit);
+    }
+
+    #[test]
+    fn combining_accents_and_superscripts_avoid_double_shift_and_collision() {
+        let font = MathFont::load().unwrap();
+        let unaccented =
+            layout_formula(&formula(r"\kappa_i^\top", false), 20.0, 1.0, DEFAULT_LIMITS).unwrap();
+        let accented =
+            layout_formula(&formula(r"\hat{\kappa}_i^\top", false), 20.0, 1.0, DEFAULT_LIMITS)
+                .unwrap();
+        let hat = accented.glyphs[0];
+        let top = accented.glyphs[2];
+        assert_ne!(
+            hat.glyph_id,
+            font.glyph_id('\u{0302}').unwrap().0,
+            "single-letter hat should pick the medium math variant rather than the tiny base mark"
+        );
+        assert!(
+            (hat.baseline_y).abs() < 0.01,
+            "x-height base should not shift combining accent above its designed AccentBaseHeight"
+        );
+        let hat_metrics = font.glyph_metrics(GlyphId(hat.glyph_id), hat.pixel_size).unwrap();
+        let top_metrics = font.glyph_metrics(GlyphId(top.glyph_id), top.pixel_size).unwrap();
+        let hat_right = hat.x + hat_metrics.x_max;
+        let top_left = top.x + top_metrics.x_min;
+        assert!(
+            top_left > hat_right,
+            "superscript should clear the hat horizontally: hat_right={hat_right}, top_left={top_left}"
+        );
+        assert!(
+            (accented.metrics.height - unaccented.metrics.height).abs() < 0.01,
+            "accent on x-height base should not inflate side-superscript shift"
+        );
+
+        let tilde_k =
+            layout_formula(&formula(r"\tilde{k}_{g,i}", false), 20.0, 1.0, DEFAULT_LIMITS).unwrap();
+        assert_ne!(tilde_k.glyphs[0].glyph_id, font.glyph_id('\u{0303}').unwrap().0);
+        assert!(tilde_k.metrics.height < 20.0);
+
+        let vec_v = layout_formula(&formula(r"\vec{v}", false), 20.0, 1.0, DEFAULT_LIMITS).unwrap();
+        assert_eq!(vec_v.glyphs.len(), 2);
+        assert_ne!(vec_v.glyphs[0].glyph_id, font.glyph_id('\u{20d7}').unwrap().0);
+
+        let narrow_hat =
+            layout_formula(&formula(r"\hat{a}", false), 20.0, 1.0, DEFAULT_LIMITS).unwrap();
+        let wide_hat =
+            layout_formula(&formula(r"\widehat{ab}", false), 20.0, 1.0, DEFAULT_LIMITS).unwrap();
+        assert_ne!(narrow_hat.glyphs[0].glyph_id, wide_hat.glyphs[0].glyph_id);
     }
 }

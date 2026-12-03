@@ -157,7 +157,7 @@ fn right_header_switches_resources_gpu_files_and_closes(cx: &mut TestAppContext)
         assert!(view.details_panel.monitor.task.is_none());
     });
     click(&mut cx, "side-panel-resources");
-    click(&mut cx, "workspace-details-close");
+    click(&mut cx, "toggle-right-sidebar");
     assert!(workspace.read_with(&cx, |view, _| !view.side_panel.open
         && view.details_panel.monitor.task.is_none()));
     workspace.update(&mut cx, |view, cx| view.toggle_side_panel(view.side_panel.view, cx));
@@ -215,7 +215,7 @@ fn keyboard_switch_and_retry_do_not_keep_stale_gpu_values(cx: &mut TestAppContex
     click(&mut cx, "monitor-retry");
     assert!(workspace.read_with(&cx, |view, _| view.details_panel.monitor.error.is_none()
         && view.details_panel.monitor.generation != generation));
-    // 沿真实焦点链用 Tab / Enter 激活右栏控件。
+    // 沿真实焦点链用 Tab / Enter 激活右栏控件，再对保持焦点的当前标签按 Enter 关闭右栏。
     let mut keyboard_reached = false;
     let mut visited_resources = false;
     let mut visited_gpu = false;
@@ -228,8 +228,10 @@ fn keyboard_switch_and_retry_do_not_keep_stale_gpu_values(cx: &mut TestAppContex
             visited_resources |= view.details_panel.monitor.kind == Some(Kind::Resources);
             visited_gpu |= view.details_panel.monitor.kind == Some(Kind::Gpu);
         });
-        if workspace.read_with(&cx, |view, _| !view.side_panel.open) {
-            keyboard_reached = true;
+        if visited_resources && visited_gpu {
+            cx.simulate_keystrokes("enter");
+            draw(&mut cx);
+            keyboard_reached = workspace.read_with(&cx, |view, _| !view.side_panel.open);
             break;
         }
     }
@@ -249,7 +251,7 @@ fn resource_panel_stays_inside_a_narrow_short_sidebar(cx: &mut TestAppContext) {
     let body = cx.debug_bounds("monitor-body").unwrap();
     let chart = cx.debug_bounds("resource-monitor-cpu-history").unwrap();
     let host = cx.debug_bounds("resource-monitor-host").unwrap();
-    let close = cx.debug_bounds("workspace-details-close").unwrap();
+    let close = cx.debug_bounds("toggle-right-sidebar").unwrap();
     assert!(frame.bottom() <= px(430.0));
     assert!(body.size.height < px(400.0));
     assert!(chart.size.height >= px(24.0));

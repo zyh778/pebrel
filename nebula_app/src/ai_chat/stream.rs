@@ -545,8 +545,30 @@ where
         },
     };
 
+    let loopback = url
+        .parse::<ureq::http::Uri>()
+        .ok()
+        .and_then(|uri| uri.host().map(str::to_owned))
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+    let proxy = if loopback {
+        None
+    } else {
+        match crate::update_proxy::resolve(&url) {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                let _ = on_event(StreamEvent::Error(format_transport_error(&err)));
+                return;
+            },
+        }
+    };
     let config = ureq::config::Config::builder()
-        .proxy(crate::update_proxy::resolve(&url))
+        .proxy(proxy)
         .timeout_global(Some(request.timeout))
         .http_status_as_error(false)
         .build();
