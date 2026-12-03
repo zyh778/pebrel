@@ -4,6 +4,59 @@ Every release entry is provided in English and Simplified Chinese.
 
 每个版本条目均同时提供英文和简体中文说明。
 
+## 2.4.0 - 2026-12-03
+
+### English
+
+This release of `zyh778/pebrel` incorporates upstream Pebrel through v2.6.4. Linux, macOS and Android downloads carry the Preview label. [Changes since v2.3.0](https://github.com/zyh778/pebrel/pull/1)
+
+#### Added
+
+- Added SFTP streaming previews, editing for remote UTF-8 files and conflict checks when uploading files.
+- Added inline terminal images, LaTeX rendering and native shell input editing in supported shells.
+- Added Luau configuration, community theme imports and GLSL/WGSL background effects.
+
+#### Improved
+
+- Improved workspace restoration so pinned tabs keep their place when a session resumes. Grouping the sidebar by host keeps pinned tabs visible above collapsed groups.
+- Improved AI provider settings so sidebar chat, terminal command predictions and next-message suggestions can use the same configured providers.
+
+### 中文
+
+`zyh778/pebrel` 的这个版本合入了截至上游 v2.6.4 的更新。Linux、macOS 和 Android 下载包标记为 Preview。[查看相对 v2.3.0 的变更](https://github.com/zyh778/pebrel/pull/1)
+
+#### 新增
+
+- SFTP 支持流式预览、远程 UTF-8 文件编辑和上传冲突检查。
+- 终端支持内联图像、LaTeX 公式渲染，在支持的 Shell 中可用鼠标定位并编辑命令行。
+- 可通过 Luau 配置应用、导入社区主题，并使用 GLSL/WGSL 背景效果。
+
+#### 改进
+
+- 会话恢复时保留固定标签的位置。侧边栏按主机分组时，固定标签仍显示在折叠分组上方。
+- 侧边栏 AI 对话、终端命令预测和下一条提示词建议可共用「AI 供应商」中配置的服务。
+
+### Contributors
+
+[@zyh778](https://github.com/zyh778) · [Upstream contributors / 上游贡献者](https://github.com/Kuddev/pebrel/graphs/contributors)
+
+**SHA256**
+
+- `Pebrel-v2.4.0-linux-x64-preview.AppImage`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-linux-x64-preview.deb`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-linux-x64-preview.tar.gz`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-macos-arm64-preview.dmg`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-macos-x64-preview.dmg`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-windows-x64.zip`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-windows-x64-setup.exe`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-windows-arm64.zip`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-windows-arm64-setup.exe`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-android-universal-preview.apk`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-relay-manual.tar.gz`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-linux-arm64-preview.AppImage`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-linux-arm64-preview.deb`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.0-linux-arm64-preview.tar.gz`: `PENDING FINAL BUILD`
+
 ## 2.3.0 - 2026-11-30
 
 ### English
