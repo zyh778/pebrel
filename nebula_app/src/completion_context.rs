@@ -23,11 +23,16 @@ struct Frame {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CompletionContext {
     frames: Vec<Frame>,
+    pending_history: Option<(HistoryScope, String)>,
 }
 
 impl CompletionContext {
     pub(crate) fn owns_current(&self, token: &str) -> bool {
-        self.frames.last().is_some_and(|frame| frame.token.as_deref() == Some(token))
+        self.current_shell_token() == Some(token)
+    }
+
+    pub(crate) fn current_shell_token(&self) -> Option<&str> {
+        self.frames.last()?.token.as_deref()
     }
 
     fn submit(&mut self, env: &SuggestEnv, cwd: &str, line: &str) -> Option<SuggestEnv> {
@@ -83,9 +88,17 @@ impl CompletionContext {
 }
 
 impl NebulaPaneState {
+    pub(crate) fn record_submitted_command(&mut self, line: &str) {
+        let scope = self.suggest_env.history_scope();
+        crate::completion::record_command(&scope, line, &self.cwd);
+        self.completion_context.pending_history = Some((scope, line.trim().to_owned()));
+    }
+
     pub(crate) fn record_completion_command(&mut self, history: &mut NebulaHistory, line: &str) {
-        history.record(&self.suggest_env.history_scope(), line, &self.cwd);
-        self.completion_submitted(line);
+        let scope = self.suggest_env.history_scope();
+        history.record(&scope, line, &self.cwd);
+        self.completion_context.pending_history = Some((scope, line.trim().to_owned()));
+        self.completion_submitted(line.trim());
     }
 
     pub(crate) fn completion_submitted(&mut self, line: &str) {
@@ -109,7 +122,14 @@ impl NebulaPaneState {
                 return;
             };
             let cwd = if frame.env == self.suggest_env { &self.cwd } else { &frame.cwd };
-            crate::completion::record_command(&frame.env.history_scope(), line, cwd);
+            let scope = frame.env.history_scope();
+            // PSReadLine can confirm an Enter already observed on the grid. Count that
+            // submission once, while still counting native recall and repeated commands.
+            let already_recorded = self.completion_context.pending_history.take()
+                == Some((scope.clone(), line.trim().to_owned()));
+            if !already_recorded {
+                crate::completion::record_command(&scope, line, cwd);
+            }
             self.last_committed = line.trim().to_owned();
         } else if name == COMMAND_VAR || name == ARGV_VAR {
             let Some((token, line)) = value.split_once('\n') else { return };
@@ -146,6 +166,9 @@ impl NebulaPaneState {
                 if env != self.suggest_env {
                     self.switch_completion_environment(env, cwd);
                 }
+            }
+            if self.completion_context.owns_current(value) {
+                self.completion_context.pending_history = None;
             }
         }
     }

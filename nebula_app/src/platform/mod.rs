@@ -11,7 +11,9 @@
 
 #[cfg(feature = "gpui-shell")]
 pub(crate) mod acrylic;
+pub(crate) mod agent_launch;
 pub(crate) mod ai_session_identity;
+pub(crate) mod appimage;
 #[cfg(all(feature = "gpui-shell", feature = "video-background"))]
 pub(crate) mod background_media;
 pub mod capabilities;
@@ -33,14 +35,25 @@ pub mod fonts;
 pub(crate) mod global_shortcut;
 #[cfg(all(windows, feature = "gpui-shell"))]
 pub(crate) mod keyboard;
+pub(crate) mod launch_directory;
 pub(crate) mod local_paths;
 pub mod notifications;
 pub(crate) mod pi_session;
+pub(crate) mod private_file;
+#[cfg(windows)]
+mod privileged_storage;
 pub(crate) mod process;
 pub(crate) mod process_output;
 pub(crate) mod process_snapshot;
 #[cfg(all(windows, feature = "gpui-shell"))]
 pub(crate) mod quick_window;
+#[cfg(all(feature = "gpui-shell", target_os = "macos"))]
+mod reduced_motion;
+pub(crate) mod regular_file;
+pub(crate) mod serial_port;
+#[cfg(feature = "gpui-shell")]
+pub(crate) mod session_end;
+pub(crate) mod session_storage;
 pub mod shell;
 pub mod shell_integration;
 #[cfg(unix)]
@@ -53,6 +66,8 @@ pub mod startup;
 pub(crate) mod tray_native;
 pub(crate) mod update_installation;
 #[cfg(feature = "gpui-shell")]
+pub(crate) mod video_underlay;
+#[cfg(feature = "gpui-shell")]
 pub(crate) mod window_capture;
 #[cfg(feature = "gpui-shell")]
 pub(crate) mod window_chrome;
@@ -64,6 +79,11 @@ pub(crate) mod wsl_guest_shell;
 pub(crate) mod wsl_hooks;
 
 pub use capabilities::CAPABILITIES;
+
+#[cfg(all(feature = "gpui-shell", target_os = "macos"))]
+pub(crate) use reduced_motion::observe as observe_reduced_motion;
+#[cfg(all(feature = "gpui-shell", not(target_os = "macos")))]
+pub(crate) fn observe_reduced_motion(_: &mut gpui::App) {}
 
 /// Play the system's default notification sound.
 ///

@@ -66,6 +66,7 @@ use crate::window_context::{DetachedWindow, WindowBoot, WindowContext};
 use crate::window_transition::{NativeWindowStage, NativeWindowStageTracker};
 
 mod agent_runtime;
+mod inline_image;
 mod input_state;
 mod link_open;
 mod proxy;
@@ -2882,35 +2883,8 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                             *self.ctx.dirty = true;
                         }
                     },
-                    TerminalEvent::InlineImage { data, abs_line, width, height } => {
-                        // Decode off the PTY thread (here, on the UI loop) and
-                        // anchor the pixels to the pane. Textures upload lazily
-                        // on first draw.
-                        match crate::renderer::image::decode_png_bytes(&data) {
-                            Ok((px_w, px_h, rgba)) => {
-                                use std::sync::atomic::{AtomicU64, Ordering};
-                                static NEXT_INLINE_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
-                                let id = NEXT_INLINE_IMAGE_ID.fetch_add(1, Ordering::Relaxed);
-                                let images = &mut self.ctx.nebula_state.inline_images;
-                                images.push(crate::display::NebulaInlineImage {
-                                    id,
-                                    abs_line,
-                                    width,
-                                    height,
-                                    rgba: std::sync::Arc::new(rgba),
-                                    px_w,
-                                    px_h,
-                                });
-                                // VRAM/heap guard against imgcat runaway loops.
-                                if images.len() > 16 {
-                                    images.remove(0);
-                                }
-                                *self.ctx.dirty = true;
-                            },
-                            Err(err) => {
-                                warn!("inline image decode failed: {err}");
-                            },
-                        }
+                    TerminalEvent::InlineImage { data, placement } => {
+                        self.handle_inline_image(data, placement);
                     },
                     TerminalEvent::CommandStart => {
                         // 首个词就是交互式 shell（`cmd`、`wsl`、裸 `bash`）时不
@@ -2959,7 +2933,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                             run.phase = crate::runtime_api::RuntimeRunPhase::Started;
                         }
                     },
-                    TerminalEvent::CommandDone { exit_code } => {
+                    TerminalEvent::CommandDone { exit_code, .. } => {
                         // 新 PTY 初始化提示符也可能先发一个 CommandDone。Runtime
                         // 提交 barrier 尚未冲刷时，它不能结束当前请求。
                         if self.ctx.nebula_state.runtime_submit_barrier.is_some() {
@@ -3059,7 +3033,7 @@ impl input::Processor<EventProxy, ActionContext<'_, Notifier, EventProxy>> {
                             );
                         }
                     },
-                    TerminalEvent::AiHookEnvelope(_) => (),
+                    TerminalEvent::AiHookEnvelope(_) | TerminalEvent::ProgramStatusChanged => (),
                     TerminalEvent::Bell => {
                         if self.ctx.nebula_state.agent_activity.hook_seen() {
                             return;

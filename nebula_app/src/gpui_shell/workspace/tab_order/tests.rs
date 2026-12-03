@@ -118,6 +118,7 @@ fn moving_inserting_and_duplicating_preserve_the_pinned_prefix(cx: &mut TestAppC
                 pitch: 32.0,
                 offset: -1000.0,
                 active: true,
+                force_tear_out: false,
                 dock: None,
             };
             assert_eq!(workspace.drag_slot(&drag, workspace.tabs.len()), 2);
@@ -252,7 +253,7 @@ fn session_restore_keeps_pins_and_their_order(cx: &mut TestAppContext) {
 fn real_tab_menu_pin_and_unpin_work_in_both_layouts(cx: &mut TestAppContext) {
     let (_directory, workspace, mut cx) = open_workspace(cx);
     for (position, selector, close_selector) in [
-        (nebula_settings::TabsPositionName::Sidebar, "sidebar-tab-2", "close-tab-0"),
+        (nebula_settings::TabsPositionName::Sidebar, "sidebar-tab-2", "sidebar-close-tab-0"),
         (nebula_settings::TabsPositionName::Top, "top-tab-2", "top-close-tab-0"),
     ] {
         workspace.update(&mut cx, |workspace, cx| {
@@ -299,12 +300,14 @@ fn real_tab_menu_pin_and_unpin_work_in_both_layouts(cx: &mut TestAppContext) {
     assert_eq!(workspace.read_with(&cx, |workspace, _| workspace.tabs.len()), 3);
 }
 
-/// 不同主机各自成组，组标题点击只折叠对应主机。
+/// 「按主机分组」并入分组菜单后，不同主机各自成组，点击组标题折叠，且固定标签保留在最顶部。
 #[gpui::test]
-fn sidebar_groups_tabs_by_host_and_adds_terminal_for_the_clicked_group(cx: &mut TestAppContext) {
+fn sidebar_groups_tabs_by_host_while_keeping_pinned_tabs_at_the_top(cx: &mut TestAppContext) {
+    use super::sidebar_groups::{SidebarGrouping, SidebarTabRow, TabGroup};
     let (_directory, workspace, mut cx) = open_workspace(cx);
-    workspace.update(&mut cx, |workspace, _| {
+    workspace.update(&mut cx, |workspace, cx| {
         workspace.tabs_position = nebula_settings::TabsPositionName::Sidebar;
+        workspace.sidebar_tab_layout.grouping = SidebarGrouping::Host;
         workspace.tab_meta[0].launch = Some(crate::session::LaunchSession::Default);
         workspace.tab_meta[1].launch =
             Some(crate::session::LaunchSession::Ssh { host: "alpha@example.test".into() });
@@ -312,32 +315,39 @@ fn sidebar_groups_tabs_by_host_and_adds_terminal_for_the_clicked_group(cx: &mut 
             Some(crate::session::LaunchSession::Ssh { host: "alpha@example.test".into() });
         workspace.tab_meta[3].launch =
             Some(crate::session::LaunchSession::Ssh { host: "beta@example.test".into() });
+        cx.notify();
     });
     draw(&mut cx);
 
-    let alpha_group = cx.debug_bounds("sidebar-tab-group-0").expect("local host group");
-    assert!(alpha_group.size.height > px(0.0));
-    assert!(cx.debug_bounds("sidebar-tab-group-5").is_some());
-    // 组标题点击只折叠该主机，另一个主机的组与标签仍然可见。
+    let local_group = cx.debug_bounds("sidebar-tab-group-0").expect("local host group");
+    assert!(local_group.size.height > px(0.0));
     let beta_group = cx.debug_bounds("sidebar-tab-group-5").expect("beta host group");
     cx.simulate_click(beta_group.center(), Modifiers::default());
     draw(&mut cx);
-    workspace.read_with(&cx, |workspace, _| {
-        assert!(workspace.sidebar_sections.host_collapsed.values().any(|collapsed| *collapsed));
-        let rows = workspace.sidebar_tab_rows();
+    workspace.read_with(&cx, |workspace, cx| {
         assert!(
-            rows.iter().any(|row| { matches!(row, super::super::sidebar::SidebarTabRow::Tab(1)) })
+            workspace
+                .sidebar_tab_layout
+                .collapsed
+                .contains(&TabGroup::Host("beta@example.test".into()))
         );
-        assert!(
-            !rows.iter().any(|row| {
-                matches!(row, super::super::sidebar::SidebarTabRow::Tab(ix)
-                    if workspace.tab_host_group(*ix)
-                        == super::super::sidebar::TabHostGroup::Ssh("beta@example.test".into()))
-            }),
-            "collapsed={:?} rows={:?}",
-            workspace.sidebar_sections.host_collapsed,
-            rows
-        );
+        let rows = workspace.sidebar_tab_rows(cx);
+        assert_eq!(rows.index_of(1), Some(3));
+        assert_eq!(rows.index_of(3), None);
+    });
+
+    // 固定 beta 标签后，它从折叠组提升到顶部固定前缀并始终可见。
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_tab_pinned(3, true, window, cx);
+        });
+    });
+    draw(&mut cx);
+    assert!(cx.debug_bounds("sidebar-tab-0").is_some());
+    workspace.read_with(&cx, |workspace, cx| {
+        let rows = workspace.sidebar_tab_rows(cx);
+        assert_eq!(rows.row(0), Some(SidebarTabRow::Tab(0)));
+        assert!(workspace.is_tab_pinned(0));
     });
 }
 

@@ -4,12 +4,12 @@ use super::*;
 
 impl NebulaWorkspace {
     /// 所有新建标签共用同一个插入口，避免本地/SSH/设置各自解释配置。
-    pub(super) fn insert_new_tab(&mut self, tab: WorkspaceTab) {
+    pub(super) fn insert_new_tab(&mut self, tab: WorkspaceTab, cx: &App) {
         let position = nebula_settings::RuntimeSettings::load().new_tab_position;
         let at = new_tab_insert_index(position, self.active, self.tabs.len());
         let at = self.insert_tab_at(at, tab, TabMeta::default());
         self.active = at;
-        self.reveal_active_tab();
+        self.reveal_active_tab(cx);
     }
 
     /// `tabs` + `tab_meta` 的唯一插入口（见 [`TabMeta`] 的同下标合同）。
@@ -19,14 +19,14 @@ impl NebulaWorkspace {
         tab: WorkspaceTab,
         mut meta: TabMeta,
     ) -> usize {
-        // 固定区只接纳终端；追加即为最新固定，普通标签不得插到固定区内部。
+        meta.sidebar_created.get_or_insert_with(std::time::Instant::now);
+        // 固定区只接纳终端（含休眠终端）；追加即为最新固定，普通标签不得插到固定区内部。
         meta.pinned &= tab.is_terminal();
         let first_unpinned = self.pinned_tab_count();
         let at =
             if meta.pinned { first_unpinned } else { at.max(first_unpinned).min(self.tabs.len()) };
         self.tabs.insert(at, tab);
         self.tab_meta.insert(at, meta);
-        self.clamp_tabs_scroll();
         at
     }
 
@@ -43,7 +43,6 @@ impl NebulaWorkspace {
         // 长度不齐时（理论上不会）宁可给默认元数据，也不要 panic。
         let meta =
             if ix < self.tab_meta.len() { self.tab_meta.remove(ix) } else { TabMeta::default() };
-        self.clamp_tabs_scroll();
         Some((tab, meta))
     }
 
@@ -65,7 +64,11 @@ impl NebulaWorkspace {
     /// 分屏可以关闭一个 pane，但不能借关闭最后一个 pane 移除固定标签。
     pub(super) fn pane_close_removes_pinned_tab(&self, ix: usize) -> bool {
         self.is_tab_pinned(ix)
-            && matches!(self.tabs.get(ix), Some(WorkspaceTab::Terminal { tree, .. }) if tree.is_leaf())
+            && match self.tabs.get(ix) {
+                Some(WorkspaceTab::Sleeping(_)) => true,
+                Some(WorkspaceTab::Terminal { tree, .. }) => tree.is_leaf(),
+                _ => false,
+            }
     }
 
     /// 固定追加到固定区末尾，取消固定回到普通区首位；重复设置保持原顺序。
@@ -87,7 +90,7 @@ impl NebulaWorkspace {
             windowing::clear_cross_window_drag_target(drag.cross_window_target, cx);
         }
         self.reorder_tab(ix, to, window, cx);
-        self.reveal_active_tab();
+        self.reveal_active_tab(cx);
     }
 
     /// 普通拖拽与移动快捷键只允许重排未固定区。

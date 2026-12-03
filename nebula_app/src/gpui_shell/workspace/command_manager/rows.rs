@@ -1,5 +1,7 @@
 //! Visible command rows, shared by folder contents and global search.
+
 use super::*;
+use crate::gpui_shell::theme::selected_glass;
 use gpui::AnyElement;
 
 impl NebulaWorkspace {
@@ -8,6 +10,7 @@ impl NebulaWorkspace {
         index: usize,
         command: crate::saved_commands::SavedCommand,
         list_scrollable: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use crate::display::ui::tokens::{radius, space};
@@ -45,15 +48,23 @@ impl NebulaWorkspace {
         } else {
             language.pick("插入到当前终端", "Insert into current terminal")
         };
-        let run_icon = command_run_icon(builtin, command.append_enter);
         let drag = CommandDrag::new(&command);
         let menu_id = command.id.clone();
-        let menu_button_id = command.id.clone();
         let run_command = command.clone();
         let row_command = command.clone();
         let copy_command = command.clone();
         let edit_id = command.id.clone();
         let delete_id = command.id.clone();
+        // 透明而非 hidden，保留按钮的 Tab 顺序；真实键盘聚焦时露出操作区。
+        let actions_focus = window
+            .use_keyed_state(
+                SharedString::from(format!("saved-command-actions-focus-{index}")),
+                cx,
+                |_, cx| cx.focus_handle().tab_stop(false),
+            )
+            .read(cx)
+            .clone();
+        let actions_focused = actions_focus.contains_focused(window, cx);
 
         h_flex()
             .id(SharedString::from(format!("saved-command-row-{index}")))
@@ -76,7 +87,9 @@ impl NebulaWorkspace {
             .when(list_scrollable, |row| row.pr(px(18.0)))
             .rounded(px(radius::CONTROL))
             .cursor_pointer()
-            .when(selected, |row| row.bg(selected_bg))
+            // 为玻璃选中边框预留同样空间，切换选中项时图标和文字不横移。
+            .when_some(crate::gpui_shell::theme::selection_glass(cx), |row, glass| glass.reserve(row))
+            .when(selected, |row| selected_glass(row.bg(selected_bg), cx))
             .when(!selected, |row| row.group_hover(hover_group.clone(), |row| row.bg(hover_bg)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.command_manager_selection.cursor = index;
@@ -100,7 +113,7 @@ impl NebulaWorkspace {
             } else {
                 Button::new(SharedString::from(format!("saved-command-run-{index}")))
                     .debug_selector(move || format!("saved-command-run-{index}"))
-                    .icon(Icon::new(run_icon).size(px(ROW_ICON_SIZE)))
+                    .icon(Icon::new(IconName::SquareTerminal).size(px(ROW_ICON_SIZE)))
                     .ghost()
                     .xsmall()
                     .size(px(ROW_ICON_SLOT))
@@ -159,29 +172,14 @@ impl NebulaWorkspace {
             )
             .child(
                 h_flex()
+                    .id(SharedString::from(format!("saved-command-actions-{index}")))
+                    .debug_selector(move || format!("saved-command-actions-{index}"))
+                    .track_focus(&actions_focus)
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "saved-command-group-menu-{index}"
-                        )))
-                        .icon(IconName::EllipsisVertical)
-                        .ghost()
-                        .xsmall()
-                        .tooltip(language.text(crate::i18n::Message::CommandsMoveToGroup))
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_command_group_menu(
-                                    menu_button_id.clone(),
-                                    window.mouse_position(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
+                    .opacity(if actions_focused { 1.0 } else { 0.0 })
+                    .group_hover(hover_group, |style| style.opacity(1.0))
                     .child(
                         Button::new(SharedString::from(format!("saved-command-copy-{index}")))
                             .icon(IconName::Copy)

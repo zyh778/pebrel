@@ -1,11 +1,10 @@
-//! 分屏 pane 的 24px 标题条，外加 tab 上的分屏数量胶囊。
+//! 分屏 pane 的标题、拖拽与广播，外加 tab 上的布局缩略图。
 //!
 //! # 为什么只在分屏时出现
 //!
-//! 单 pane 的终端本来就是"这个 tab 就是它"，再加一条标题栏只是白扣 24px 网格
-//! 高度。分屏之后情况反过来：四个 pane 长得一模一样，既分不清谁是谁，也没有
-//! per-pane 的关闭入口（旧路径只有 30% 黑 veil 表达失焦）。所以标题条的存在
-//! 判据就一条 [`header_visible`]：`pane_count > 1`。
+//! 顶部 Tab 模式在多 pane 时保留 24px 标题条；侧边 Tab 模式把当前 pane 名
+//! 放到窗口顶栏，只在 pane 悬停时露出浮动手柄。两种入口共享拖拽、重命名和
+//! 广播状态，浮动手柄不占用终端行高。单 pane 不提供无意义的分屏拖动入口。
 //!
 //! # 广播为什么不设"我是源"的标记位
 //!
@@ -26,9 +25,9 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Bounds, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas, div, img, px,
-    size,
+    KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, PathBuilder, Pixels,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas,
+    div, img, px, size,
 };
 use nebula_split::{SplitDirection, SplitTree};
 
@@ -37,6 +36,15 @@ use crate::gpui_shell::terminal::view::{TerminalInput, TerminalView};
 use crate::i18n::Message;
 
 use super::{NebulaWorkspace, WorkspaceTab};
+
+mod drag_motion;
+use drag_motion::PaneDragMotion;
+mod layout;
+mod sidebar;
+pub(super) use layout::PaneBounds;
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod visual_tests;
 
 /// 标题条高度（逻辑 px）。终端网格自己会跟着变矮：`TerminalView` 用自身元素
 /// 的实测 bounds 驱动 `set_layout`，父层少 24px 就是少 24px。
@@ -103,102 +111,99 @@ pub(super) fn broadcast_targets(order: &[u64], source: u64) -> Vec<u64> {
     order.iter().copied().filter(|id| *id != source).collect()
 }
 
-/// 2×2 描边小方块：分屏 tab 的行首
-/// 图标。四个描边格是内容本身，不是给图标套的方框——与图标语言的"禁方盒"
-/// 不冲突。
-pub(super) fn split_glyph(size_px: f32, color: Hsla) -> impl IntoElement {
-    let cell = (size_px * 0.42).max(4.0);
-    let gap = (size_px * 0.14).max(1.5);
-    let radius = (cell * 0.28).max(1.0);
-    let square =
-        move || div().size(px(cell)).rounded(px(radius)).border(px(1.0)).border_color(color);
-    let row = move || h_flex().gap(px(gap)).child(square()).child(square());
-    v_flex().gap(px(gap)).child(row()).child(row())
-}
-
-/// 分屏数量胶囊，与同一标题栏的紧凑状态徽章保持一致。
-/// （`top-tabs/TopTabItems.tsx:998-1006`：`text-[10px] px-1.5 rounded-full
-/// min-w-[22px]`、前景 18% 描边、背景 60% 半透明底），但尺寸按 chrome 字号
-/// 等比推导而不是钉死 10px——侧栏字号跟随配置字号，钉死会在大字号下缩成
-/// 一粒米。
-pub(super) fn split_badge(count: usize, label_px: f32, ink: Hsla, fill: Hsla) -> impl IntoElement {
-    let height = (label_px * 1.18).max(15.0);
-    h_flex()
-        .flex_shrink_0()
-        .h(px(height))
-        .min_w(px(height * 1.25))
-        .px(px(5.0))
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .border(px(1.0))
-        .border_color(ink.opacity(0.18))
-        .bg(fill.opacity(0.6))
-        .text_size(px(label_px * 0.68))
-        .font_weight(FontWeight::NORMAL)
-        .text_color(ink.opacity(0.75))
-        .child(SharedString::from(count.to_string()))
-}
-
-/// 胶囊在行内占的水平预算（含左侧 gap）：侧栏标题的列数换算要按同一份减法
-/// 扣掉它，否则省略号会压到胶囊上。
-pub(super) fn split_badge_slot_w(label_px: f32) -> f32 {
-    (label_px * 1.18).max(15.0) * 1.25 + 8.0
-}
-
-/// 广播记号：中心点 + 左右各两段同心弧。fork 的 `IconName` 里没有
-/// radio/broadcast（已核对 `crates/ui/src/icon.rs`），与其硬凑一个语义不对的
-/// 现成图标，不如自绘——弧沿用 `sidebar.rs::spinner` 那套"沿弧铺圆点"的画法，
-/// 笔画与 SVG 线性图标同粗，混在一排 ghost 按钮里不出戏。
-fn broadcast_mark(side: f32, color: Hsla) -> impl IntoElement {
+/// A miniature of the committed split tree, with no surrounding badge or count.
+/// Reuse the split engine's geometry so all tab placements show the same layout.
+pub(super) fn split_layout_icon(tab: &WorkspaceTab, label_px: f32, ink: Hsla) -> impl IntoElement {
+    let width = (label_px * 1.2).max(16.0);
+    let height = width * 0.8;
+    let (rectangles, focus) = match tab {
+        WorkspaceTab::Terminal { tree, focused, .. } => {
+            (split_icon_rects(tree, width, height), Some(*focused))
+        },
+        _ => (Vec::new(), None),
+    };
     canvas(
-        move |_, _, _| {},
+        |_, _, _| {},
         move |bounds, _, window, _| {
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-            let box_side = f32::from(bounds.size.width);
-            let (cx, cy) = (ox + box_side * 0.5, oy + box_side * 0.5);
-            let stroke = (box_side * 0.13).max(1.2);
-            // 中心点：实心，直径略大于笔画，才不会被两侧的弧压成一根线。
-            let dot = stroke * 1.6;
-            window.paint_quad(
-                gpui::fill(
-                    Bounds::new(
-                        gpui::point(px(cx - dot * 0.5), px(cy - dot * 0.5)),
-                        size(px(dot), px(dot)),
-                    ),
-                    color,
-                )
-                .corner_radii(px(dot * 0.5)),
-            );
-            // 两对同心弧，各覆盖 ±44°：右侧朝 0°、左侧朝 180°。相邻点重叠约
-            // 一半，与 spinner 同一条不留缝也不过密的间距规则。
-            const SPAN: f32 = 0.77; // 弧度，≈44°
-            for ring in 0..2 {
-                let radius = box_side * (0.26 + 0.16 * ring as f32);
-                let steps = ((radius * SPAN * 2.0 / (stroke * 0.5)).ceil() as usize).clamp(6, 40);
-                for centre in [0.0_f32, std::f32::consts::PI] {
-                    for step in 0..=steps {
-                        let t = step as f32 / steps as f32 * 2.0 - 1.0;
-                        let angle = centre + t * SPAN;
-                        let x0 = cx + radius * angle.cos() - stroke * 0.5;
-                        let y0 = cy + radius * angle.sin() - stroke * 0.5;
-                        window.paint_quad(
-                            gpui::fill(
-                                Bounds::new(
-                                    gpui::point(px(x0), px(y0)),
-                                    size(px(stroke), px(stroke)),
-                                ),
-                                color,
-                            )
-                            .corner_radii(px(stroke * 0.5)),
-                        );
-                    }
+            let scale = window.scale_factor();
+            let stroke = px(scale.round().max(1.0) / scale);
+            let mut outlined = (PathBuilder::stroke(stroke), false);
+            let mut filled = (PathBuilder::fill(), false);
+            for (id, rect) in &rectangles {
+                let selected = Some(*id) == focus;
+                let start =
+                    window.pixel_snap_point(bounds.origin + gpui::point(px(rect.x), px(rect.y)));
+                let end = window.pixel_snap_point(
+                    bounds.origin + gpui::point(px(rect.x + rect.w), px(rect.y + rect.h)),
+                );
+                // Snap the outer edges; the outline is centered half a stroke inside.
+                let inset = if selected { px(0.0) } else { stroke / 2.0 };
+                let target = if selected { &mut filled } else { &mut outlined };
+                target.1 |= trace_pane(
+                    &mut target.0,
+                    start.x + inset,
+                    start.y + inset,
+                    end.x - inset,
+                    end.y - inset,
+                );
+            }
+            for (path, populated) in [outlined, filled] {
+                if populated && let Ok(path) = path.build() {
+                    window.paint_path(path, ink);
                 }
             }
         },
     )
-    .size(px(side))
+    .flex_shrink_0()
+    .w(px(width))
+    .h(px(height))
+}
+
+fn trace_pane(path: &mut PathBuilder, l: Pixels, t: Pixels, r: Pixels, b: Pixels) -> bool {
+    if l >= r || t >= b {
+        return false;
+    }
+    let radius = px(1.5).min((r - l).min(b - t) / 2.0);
+    use gpui::point;
+    path.move_to(point(l + radius, t));
+    path.line_to(point(r - radius, t));
+    path.curve_to(point(r, t + radius), point(r, t));
+    path.line_to(point(r, b - radius));
+    path.curve_to(point(r - radius, b), point(r, b));
+    path.line_to(point(l + radius, b));
+    path.curve_to(point(l, b - radius), point(l, b));
+    path.line_to(point(l, t + radius));
+    path.curve_to(point(l + radius, t), point(l, t));
+    path.close();
+    true
+}
+
+fn split_icon_rects(
+    tree: &SplitTree<u64>,
+    width: f32,
+    height: f32,
+) -> Vec<(u64, nebula_split::Rect)> {
+    // Lay out in a large logical viewport before scaling: a thumbnail must not
+    // impose the terminal's minimum cell size or change persisted proportions.
+    tree.layout(nebula_split::Rect::new(0.0, 0.0, 1000.0, 800.0), 1.0, 1.0, 0.0, false)
+        .panes
+        .into_iter()
+        .map(|(id, rect)| {
+            let x = rect.x * width / 1000.0;
+            let y = rect.y * height / 800.0;
+            let w = rect.w * width / 1000.0;
+            let h = rect.h * height / 800.0;
+            let gap = 2.0_f32.min(w * 0.3).min(h * 0.3);
+            (id, nebula_split::Rect::new(x + gap * 0.5, y + gap * 0.5, w - gap, h - gap))
+        })
+        .collect()
+}
+
+fn broadcast_mark(side: f32, color: Hsla) -> Icon {
+    Icon::new(Icon::empty())
+        .path(crate::gpui_shell::assets::nav::BROADCAST)
+        .size(px(side))
+        .text_color(color)
 }
 
 /// 一个 pane 的标题信息：图标（AI 品牌图 / Nerd Font 字位）+ 一行标题。
@@ -229,7 +234,7 @@ impl NebulaWorkspace {
         let text = match (&program, &view.ssh_destination) {
             (Some(program), _) => SharedString::from(program.clone()),
             (None, Some(destination)) => SharedString::from(destination.clone()),
-            (None, None) => SharedString::from(view.tab_label()),
+            (None, None) => SharedString::from(view.tab_label(cx)),
         };
         PaneTitle { logo, logo_pending, glyph, text }
     }
@@ -256,7 +261,6 @@ impl NebulaWorkspace {
         let muted = theme.muted_foreground;
         let ink = if focused { theme.foreground } else { muted };
         let accent = theme.primary;
-        let editor_bg = theme.background;
         // 聚焦 pane 的标题条比正文亮一档，失焦的贴回卡底——veil 只盖终端区，
         // 标题条自己用色阶表达焦点（把标题也压暗 30% 会让四个 pane 的标题
         // 全都糊成一片灰）。
@@ -264,17 +268,19 @@ impl NebulaWorkspace {
             if focused { theme.sidebar_accent.opacity(0.55) } else { theme.muted.opacity(0.28) };
         let settings = cx.try_global::<crate::gpui_shell::config::Settings>();
         let chrome_family = theme.mono_font_family.clone();
-        let symbol_family: SharedString = crate::font_install::REQUIRED_FONT_FAMILY.into();
+        let symbol_family: SharedString = crate::font_install::SYMBOL_FONT_FAMILY.into();
         let label_px = settings.map(|settings| settings.ui_font_size_px).unwrap_or(15.0);
         let title_px = label_px * 0.78;
         let PaneTitle { logo, logo_pending, glyph, text } = self.pane_title(view, cx, dark);
         let automatic_title = text.clone();
         let text = custom_name.map(SharedString::from).unwrap_or(text);
-        let renaming = self
-            .pane_rename
-            .as_ref()
-            .filter(|edit| edit.pane_id == pane_id)
-            .map(|edit| edit.input.clone());
+        let editor = self.render_pane_name_editor(
+            pane_id,
+            title_px,
+            PANE_HEADER_H - 4.0,
+            chrome_family.clone(),
+            cx,
+        );
         let group: SharedString = format!("pane-header-{pane_id}").into();
         let icon_ink = if focused { ink } else { muted };
 
@@ -355,42 +361,8 @@ impl NebulaWorkspace {
                                 .child(glyph),
                         )
                     })
-                    .child(match renaming {
-                        Some(input) => div()
-                            .id(("pane-title-editor", pane_id as usize))
-                            .debug_selector(move || format!("pane-title-editor-{pane_id}"))
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_down_out(cx.listener(move |this, _, window, cx| {
-                                if this.pane_rename.as_ref().is_some_and(|edit| edit.pane_id == pane_id) {
-                                    this.commit_pane_rename(false, window, cx);
-                                }
-                            }))
-                            .on_double_click(|_, _, cx| cx.stop_propagation())
-                            .capture_action(cx.listener(|this, _: &gpui_component::input::Undo, window, cx| {
-                                this.restore_pane_name(false, window, cx);
-                            }))
-                            .capture_action(cx.listener(|this, _: &gpui_component::input::Redo, window, cx| {
-                                this.restore_pane_name(true, window, cx);
-                            }))
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                                if event.keystroke.key == "escape" {
-                                    cx.stop_propagation();
-                                    this.cancel_pane_rename(true, window, cx);
-                                }
-                            }))
-                            .child(gpui::Styled::h(
-                                Input::new(&input).small().w_full().py_0()
-                                    .focus_bordered(false).border_1().border_color(accent)
-                                    .bg(editor_bg).rounded(px(3.0))
-                                    .text_color(ink).text_size(px(title_px)).font_family(chrome_family.clone()),
-                                px(PANE_HEADER_H - 4.0),
-                            ))
-                            .into_any_element(),
+                    .child(match editor {
+                        Some(editor) => editor,
                         None => div()
                             .id(("pane-title", pane_id as usize))
                             .flex_1()
@@ -416,6 +388,9 @@ impl NebulaWorkspace {
                             .ghost()
                             .xsmall()
                             .selected(broadcast)
+                            .when(broadcast, |button| {
+                                crate::gpui_shell::theme::selected_glass(button, cx)
+                            })
                             .tooltip(if broadcast {
                                 language.text(Message::WorkspacePaneStopBroadcastInput)
                             } else {
@@ -443,6 +418,9 @@ impl NebulaWorkspace {
                             .ghost()
                             .xsmall()
                             .selected(zoomed)
+                            .when(zoomed, |button| {
+                                crate::gpui_shell::theme::selected_glass(button, cx)
+                            })
                             .tooltip(if zoomed {
                                 language.text(Message::WorkspacePaneRestoreLayout)
                             } else {
@@ -576,7 +554,6 @@ impl NebulaWorkspace {
         }
         let (x, y) = (f32::from(position.x), f32::from(position.y));
         self.pane_drag = Some(PaneDrag {
-            tab: tab_ix,
             pane: pane_id,
             press_x: x,
             press_y: y,
@@ -584,6 +561,8 @@ impl NebulaWorkspace {
             y,
             active: false,
             detach: false,
+            target: None,
+            motion: PaneDragMotion::default(),
         });
         cx.notify();
     }
@@ -593,17 +572,18 @@ impl NebulaWorkspace {
         event: &gpui::MouseMoveEvent,
         cx: &mut Context<Self>,
     ) {
-        if self.pane_drag.is_none() {
-            return;
-        }
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.pane_drag = None;
-            cx.notify();
-            return;
-        }
+        let Some(pane) = self.pane_drag.as_ref().map(|drag| drag.pane) else { return };
+        // Window capture supplies the real release; Windows non-client moves
+        // can omit the button while the grip remains held.
         let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
-        // 落点判定要读 `active_terminal_area`（借 self）；先算完再拿可变引用。
-        let outside = !self.active_terminal_area().is_some_and(|area| area.contains(x, y));
+        if self.tab_of_pane(pane) != Some(self.active) {
+            self.cancel_pane_drag(cx);
+            return;
+        }
+        let outside = self.active_terminal_area().is_some_and(|area| !area.contains(x, y));
+        let target = (!outside).then(|| self.pane_at(x, y)).flatten().filter(|id| *id != pane);
+        let now = cx.background_executor().now();
+        let instant = cx.reduce_motion() || crate::gpui_shell::config::tab_reveal_instant(cx);
         let Some(drag) = self.pane_drag.as_mut() else { return };
         drag.x = x;
         drag.y = y;
@@ -612,33 +592,70 @@ impl NebulaWorkspace {
         }
         if drag.active {
             drag.detach = outside;
+            if drag.target != target {
+                let bounds = self.pane_bounds.borrow();
+                let next = target
+                    .and_then(|id| Some((id, bounds.get(&pane)?.origin - bounds.get(&id)?.origin)));
+                drag.motion.change_target(drag.target, next, now, instant);
+                drag.target = target;
+            }
         }
         cx.notify();
     }
 
-    /// 待命态的 move 由 workspace 根节点转发（罩层还不存在）。已激活时罩层
-    /// 独占指针，这里就不再重复喂。
-    pub(super) fn continue_pending_pane_drag(
-        &mut self,
-        event: &gpui::MouseMoveEvent,
-        cx: &mut Context<Self>,
-    ) {
-        if self.pane_drag.as_ref().is_some_and(|drag| !drag.active) {
-            self.update_pane_drag(event, cx);
-        }
+    /// Header occlusion blocks the workspace hitbox, so capture the gesture at
+    /// the window before hitbox-filtered handlers or terminal selection consume it.
+    pub(super) fn pane_drag_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let owner = cx.entity().downgrade();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let view = owner.clone();
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                    if phase.capture()
+                        && view
+                            .update(cx, |this, cx| {
+                                if this.pane_drag.is_none() {
+                                    return false;
+                                }
+                                this.update_pane_drag(event, cx);
+                                true
+                            })
+                            .unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                let view = owner.clone();
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                    if phase.capture()
+                        && event.button == MouseButton::Left
+                        && view
+                            .update(cx, |this, cx| {
+                                this.release_pane_drag(event.position, window, cx)
+                            })
+                            .unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 
-    /// 根节点 capture 阶段的释放兜底。返回是否**吃掉**了这次释放：只有真拖拽
-    /// 需要吃（否则源标题条的 click 和终端选区都会再收到一次）；未过阈值的
-    /// 按压是普通点击，清掉状态就放行。
+    /// Consume release only after crossing the threshold; an ordinary header
+    /// press clears its pending state and passes through as a click.
     pub(super) fn release_pane_drag(
         &mut self,
+        position: gpui::Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         match self.pane_drag.as_ref().map(|drag| drag.active) {
             Some(true) => {
-                self.finish_pane_drag(window, cx);
+                self.finish_pane_drag(position, window, cx);
                 true
             },
             Some(false) => {
@@ -650,11 +667,38 @@ impl NebulaWorkspace {
         }
     }
 
-    /// 松手：越过阈值且落在终端区之外才摘出，其余情况一律恢复原状。
-    pub(super) fn finish_pane_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cancel_pane_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let cancelled = self.pane_drag.take().is_some();
+        if cancelled {
+            cx.notify();
+        }
+        cancelled
+    }
+
+    /// Only the layout's leaf IDs change; the existing views and PTYs stay live.
+    pub(super) fn finish_pane_drag(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(drag) = self.pane_drag.take() else { return };
-        if drag.active && drag.detach {
-            self.detach_pane_to_new_tab(drag.tab, drag.pane, window, cx);
+        if !drag.active
+            || self.tab_of_pane(drag.pane) != Some(self.active)
+            || drag.target.is_some_and(|target| self.tab_of_pane(target) != Some(self.active))
+        {
+            cx.notify();
+            return;
+        }
+        let (x, y) = (f32::from(position.x), f32::from(position.y));
+        if self.active_terminal_area().is_some_and(|area| !area.contains(x, y)) {
+            self.detach_pane_to_new_tab(self.active, drag.pane, window, cx);
+        } else if let Some(target) = self.pane_at(x, y)
+            && let Some(WorkspaceTab::Terminal { tree, .. }) = self.tabs.get_mut(self.active)
+            && tree.swap_leaves(drag.pane, target)
+        {
+            self.mark_structural_resize(self.active, cx);
+            self.focus_active(window, cx);
         }
         cx.notify();
     }
@@ -716,36 +760,30 @@ impl NebulaWorkspace {
         self.active = at;
         self.focus_active(window, cx);
         self.sync_side_panel_to_active(true, cx);
-        self.reveal_active_tab();
+        self.reveal_active_tab(cx);
         cx.notify();
     }
 
     /// 拖拽激活期间的全窗罩层（同 tab 拖拽的指针捕获模式）+ 跟着指针走的
     /// 意图提示。提示必须有：这个手势在界面上没有静态痕迹，不告诉用户「现在
     /// 松手会怎样」，拖出去就是一次赌博。
-    pub(super) fn pane_drag_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let drag = self.pane_drag.as_ref().filter(|drag| drag.active)?;
+    pub(super) fn pane_drag_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::Deferred> {
+        let drag = self
+            .pane_drag
+            .as_ref()
+            .filter(|drag| drag.active && self.tab_of_pane(drag.pane) == Some(self.active))?;
         let (x, y, detach) = (drag.x, drag.y, drag.detach);
         let language = crate::gpui_shell::config::ui_language(cx);
         let theme = cx.theme();
-        let hint_bg = if detach { theme.primary } else { theme.muted };
-        let hint_fg = if detach { theme.primary_foreground } else { theme.muted_foreground };
+        let hint_bg = if detach || drag.target.is_some() { theme.primary } else { theme.muted };
+        let hint_fg = if detach || drag.target.is_some() {
+            theme.primary_foreground
+        } else {
+            theme.muted_foreground
+        };
         Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .cursor_grab()
-                .on_mouse_move(cx.listener(|this, event, _, cx| {
-                    this.update_pane_drag(event, cx);
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.finish_pane_drag(window, cx);
-                    }),
-                )
-                .child(
+            gpui::deferred(
+                div().absolute().inset_0().occlude().cursor_grab().child(
                     div()
                         .absolute()
                         .left(px(x + 12.0))
@@ -758,33 +796,31 @@ impl NebulaWorkspace {
                         .text_color(hint_fg)
                         .child(if detach {
                             language.text(Message::WorkspacePaneExtractRelease)
+                        } else if drag.target.is_some() {
+                            language.text(Message::WorkspacePaneSwapRelease)
                         } else {
                             language.text(Message::WorkspacePaneExtractDragHint)
                         }),
-                )
-                .into_any_element(),
+                ),
+            )
+            .with_priority(3),
         )
     }
 }
 
-/// 进行中的 pane 拖拽：按住标题条左区把这个 pane 从分屏树里拉出来。
-///
-/// 这是 dock（拖 tab 进终端区合成分屏）的逆操作，两者共用同一套「按压待命 →
-/// 越阈值激活 → 根罩层独占指针 → 松手提交」的形状（见 `tab_drag`）。落点判据
-/// 只有一条：松手时指针**离开了本 tab 的终端区**就摘出来，否则原样不动。用
-/// 「离开终端区」而不是「落在标签栏上」，是因为标签栏在两种布局下位置完全
-/// 不同（左侧 / 顶部），而「我把它拖到外面去了」这个意图两种布局共通。
+/// Header grip gesture: exchange pane positions inside the tab, or detach outside.
 pub(super) struct PaneDrag {
-    tab: usize,
     pane: u64,
     press_x: f32,
     press_y: f32,
-    /// 当前指针位置：激活后的提示气泡跟着它走。
+    /// Current pointer position for the carried pane and its drop hint.
     x: f32,
     y: f32,
     active: bool,
     /// 此刻松手会不会摘出（提示气泡与提交共用同一份判定）。
     detach: bool,
+    target: Option<u64>,
+    motion: PaneDragMotion,
 }
 
 /// 越过这个位移才算拖拽，之前都当点击（与 tab 拖拽同一个阈值）。
@@ -796,7 +832,7 @@ fn drag_crossed_threshold(dx: f32, dy: f32) -> bool {
 mod tests {
     use super::{
         HeaderCorners, broadcast_targets, drag_crossed_threshold, header_visible, pane_order,
-        split_badge_slot_w,
+        split_icon_rects,
     };
     use nebula_split::{SplitDirection, SplitTree};
 
@@ -837,10 +873,23 @@ mod tests {
     }
 
     #[test]
-    fn badge_slot_tracks_the_chrome_font_size() {
-        assert!(split_badge_slot_w(15.0) > split_badge_slot_w(11.0));
-        // 小字号下仍保留 15px 的胶囊最小高度，槽宽因此有下限。
-        assert_eq!(split_badge_slot_w(8.0), 15.0 * 1.25 + 8.0);
+    fn split_thumbnail_shows_direction_and_nested_layout_within_its_bounds() {
+        let mut tree = SplitTree::leaf(1);
+        tree.split_leaf(1, 2, SplitDirection::LeftRight, 0.5);
+        tree.split_leaf(2, 3, SplitDirection::TopBottom, 0.5);
+        for (width, height) in [(16.0, 12.8), (18.0, 14.4), (24.0, 19.2)] {
+            let rects = split_icon_rects(&tree, width, height);
+            assert_eq!(rects.len(), 3);
+            assert_eq!([rects[0].0, rects[1].0, rects[2].0], [1, 2, 3]);
+            assert!(rects[0].1.x < rects[1].1.x);
+            assert_eq!(rects[1].1.x, rects[2].1.x);
+            assert!(rects[1].1.y < rects[2].1.y);
+            assert!(rects[0].1.h > rects[1].1.h);
+            for (_, rect) in rects {
+                assert!(rect.x >= 0.0 && rect.y >= 0.0 && rect.w > 0.0 && rect.h > 0.0);
+                assert!(rect.x + rect.w <= width && rect.y + rect.h <= height);
+            }
+        }
     }
 
     /// 收角资格必须**只**落在真正贴着卡角的那一枚上：多收一个角会在分屏缝
@@ -880,3 +929,6 @@ mod tests {
         assert!(drag_crossed_threshold(-12.0, 1.0));
     }
 }
+
+#[cfg(all(test, feature = "gpui-test-support"))]
+mod native_tests;

@@ -26,6 +26,8 @@
 //! ```text
 //! nebula-hook claude                              # payload on stdin
 //! nebula-hook kimi                                # payload on stdin
+//! nebula-hook qoder|codebuddy|qwen|droid          # payload on stdin, claude-style
+//! nebula-hook antigravity --event <event>         # payload on stdin, event in argv
 //! nebula-hook codex <json>                        # payload as last arg
 //! nebula-hook codex --hooks=full                  # native hooks, stdin
 //! nebula-hook codex --chain <exe> <fixed…> <json> # + exec previous notifier
@@ -44,6 +46,12 @@ use std::io::{Read, Write};
 
 const MAX_PAYLOAD_BYTES: usize = 1 << 20;
 const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const LOCAL_UNAVAILABLE_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+const LOCAL_BUSY_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_millis(1000);
+const LOCAL_RETRY_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+const LOCAL_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+#[cfg(windows)]
+const ERROR_PIPE_BUSY: i32 = 231;
 
 /// 其他 agent 的 hook runner 独有的环境变量。
 ///
@@ -194,6 +202,15 @@ fn main() {
     {
         let _ = std::io::stdout().lock().write_all(b"{\"continue\":true}\n");
     }
+    // Stop requires a decision; observing completion must never restart the agent.
+    if args.first().is_some_and(|source| source == "antigravity") {
+        let response: &[u8] = if native_event(&args) == Some("done") {
+            b"{\"decision\":\"stop\"}\n"
+        } else {
+            b"{}\n"
+        };
+        let _ = std::io::stdout().lock().write_all(response);
+    }
 }
 
 fn read_payload(mut reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
@@ -212,7 +229,21 @@ fn read_payload(mut reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
 fn known_source(source: &str) -> bool {
     matches!(
         source,
-        "claude" | "codex" | "opencode" | "pi" | "kimi" | "omp" | "copilot" | "grok" | "cursor"
+        "claude"
+            | "codex"
+            | "opencode"
+            | "pi"
+            | "kimi"
+            | "omp"
+            | "copilot"
+            | "grok"
+            | "cursor"
+            | "qoder"
+            | "codebuddy"
+            | "qwen"
+            | "droid"
+            | "antigravity"
+            | "dsh"
     )
 }
 
@@ -221,12 +252,25 @@ fn known_source(source: &str) -> bool {
 /// 无论如何都抽干管道（约束 1：未读的管道会在 CLI 侧变成 hook write error）。
 /// 其余 CLI 把载荷追加为末位参数。
 fn payload_on_stdin(source: &str) -> bool {
-    matches!(source, "claude" | "kimi" | "copilot" | "grok" | "cursor")
+    matches!(
+        source,
+        "claude"
+            | "kimi"
+            | "copilot"
+            | "grok"
+            | "cursor"
+            | "qoder"
+            | "codebuddy"
+            | "qwen"
+            | "droid"
+            | "antigravity"
+            | "dsh"
+    )
 }
 
 fn native_event(args: &[String]) -> Option<&str> {
     if args.len() != 3
-        || !matches!(args[0].as_str(), "copilot" | "grok" | "cursor")
+        || !matches!(args[0].as_str(), "copilot" | "grok" | "cursor" | "antigravity")
         || args[1] != "--event"
     {
         return None;
@@ -286,7 +330,7 @@ fn run(args: &[String]) {
     let pane = hook_env("PANE_ID").and_then(|value| value.into_string().ok()).unwrap_or_default();
     let contract = if native_codex {
         format!(" codex_hooks={}", args[1].strip_prefix("--hooks=").unwrap())
-    } else if matches!(source.as_str(), "copilot" | "grok" | "cursor") {
+    } else if matches!(source.as_str(), "copilot" | "grok" | "cursor" | "antigravity") {
         let Some(event) = native_event(args) else { return };
         format!(" event={event}")
     } else {
@@ -297,19 +341,15 @@ fn run(args: &[String]) {
     // 本地 Pane 使用命名管道；远端 Pane 没有本地管道时，把同一信封写入控制终端的私有 OSC。
     let mut outcome = Outcome::NotHosted;
     if let Some(pipe) = hook_env("NOTIFY_PIPE") {
-        // The server accepts one connection at a time and re-creates the pipe
-        // instance in between, so a raced connect fails for microseconds.
-        // Retry briefly, then give up silently: notifications are best-effort.
-        outcome = Outcome::PipeUnavailable;
-        for _ in 0..20 {
-            match send_local(&pipe, &message) {
-                Ok(()) => {
-                    outcome = Outcome::Sent;
-                    break;
-                },
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
-            }
-        }
+        // Under multi-session startup bursts, a busy pipe (`ERROR_PIPE_BUSY` /
+        // `WouldBlock`) is transient and gets a longer bounded budget than a
+        // missing endpoint from an already-exited host.
+        outcome = forward_local_with_retry(
+            || send_local(&pipe, &message),
+            std::thread::sleep,
+            LOCAL_UNAVAILABLE_RETRY_BUDGET,
+            LOCAL_BUSY_RETRY_BUDGET,
+        );
     } else if let Some(token) =
         hook_env("REMOTE_HOOK_TOKEN").and_then(|value| value.into_string().ok())
     {
@@ -326,6 +366,44 @@ fn run(args: &[String]) {
         }
     }
     log_outcome(source, &pane, payload.len(), &outcome);
+}
+
+fn is_transient_pipe_busy(err: &std::io::Error) -> bool {
+    if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(ERROR_PIPE_BUSY) {
+        return true;
+    }
+    false
+}
+
+fn forward_local_with_retry(
+    mut send: impl FnMut() -> std::io::Result<()>,
+    mut sleep: impl FnMut(std::time::Duration),
+    unavailable_budget: std::time::Duration,
+    busy_budget: std::time::Duration,
+) -> Outcome {
+    let mut waited = std::time::Duration::ZERO;
+    let mut delay = LOCAL_RETRY_INITIAL_DELAY;
+    loop {
+        match send() {
+            Ok(()) => return Outcome::Sent,
+            Err(err) => {
+                let budget =
+                    if is_transient_pipe_busy(&err) { busy_budget } else { unavailable_budget };
+                let remaining = budget.saturating_sub(waited);
+                if remaining.is_zero() {
+                    return Outcome::PipeUnavailable;
+                }
+                let step = delay.min(remaining);
+                sleep(step);
+                waited += step;
+                delay = (delay * 2).min(LOCAL_RETRY_MAX_DELAY);
+            },
+        }
+    }
 }
 
 fn send_local(endpoint: &std::ffi::OsStr, message: &[u8]) -> std::io::Result<()> {
@@ -445,6 +523,15 @@ mod tests {
     }
 
     #[test]
+    fn claude_style_sources_are_known_and_drain_stdin_without_an_event_contract() {
+        for source in ["qoder", "codebuddy", "qwen", "droid", "dsh"] {
+            assert!(super::known_source(source) && super::payload_on_stdin(source), "{source}");
+            let args = [source.to_owned(), "--event".to_owned(), "done".to_owned()];
+            assert_eq!(super::native_event(&args), None);
+        }
+    }
+
+    #[test]
     fn encodes_remote_hook_payload() {
         assert_eq!(base64_encode(b"abc"), "YWJj");
         assert_eq!(base64_encode(b"ab"), "YWI=");
@@ -454,7 +541,7 @@ mod tests {
     #[test]
     fn native_event_contract_accepts_only_known_sources_and_single_header_fields() {
         let args = |source: &str, event: &str| vec![source.into(), "--event".into(), event.into()];
-        for source in ["copilot", "grok", "cursor"] {
+        for source in ["copilot", "grok", "cursor", "antigravity"] {
             assert!(super::known_source(source) && super::payload_on_stdin(source));
             assert_eq!(super::native_event(&args(source, "prompt")), Some("prompt"));
             assert_eq!(super::native_event(&args(source, "done\npane=9")), None);
@@ -505,5 +592,46 @@ mod tests {
         // 注入的引号和换行都被转义，整行仍然只有一行。
         assert_eq!(hostile.matches('\n').count(), 1);
         assert!(hostile.contains("\\\"") && hostile.contains("\\n"));
+    }
+
+    #[test]
+    fn busy_pipe_retries_longer_than_missing_endpoint() {
+        use std::io::{Error, ErrorKind};
+        use std::time::Duration;
+
+        let run = |send: &mut dyn FnMut() -> std::io::Result<()>| {
+            let mut waited = Duration::ZERO;
+            let outcome = super::forward_local_with_retry(
+                send,
+                |step| waited += step,
+                super::LOCAL_UNAVAILABLE_RETRY_BUDGET,
+                super::LOCAL_BUSY_RETRY_BUDGET,
+            );
+            (outcome, waited)
+        };
+
+        let (missing, missing_waited) = run(&mut || Err(Error::from(ErrorKind::NotFound)));
+        assert_eq!(missing.as_str(), Outcome::PipeUnavailable.as_str());
+        assert_eq!(missing_waited, super::LOCAL_UNAVAILABLE_RETRY_BUDGET);
+
+        let mut busy_attempts = 0usize;
+        let (busy_recovered, busy_waited) = run(&mut || {
+            busy_attempts += 1;
+            if busy_attempts <= 16 {
+                #[cfg(windows)]
+                return Err(Error::from_raw_os_error(super::ERROR_PIPE_BUSY));
+                #[cfg(not(windows))]
+                return Err(Error::from(ErrorKind::WouldBlock));
+            }
+            Ok(())
+        });
+        assert_eq!(busy_recovered.as_str(), Outcome::Sent.as_str());
+        assert!(busy_attempts > 10);
+        assert!(busy_waited >= Duration::from_millis(250));
+        assert!(busy_waited < super::LOCAL_BUSY_RETRY_BUDGET);
+
+        let (exhausted, exhausted_waited) = run(&mut || Err(Error::from(ErrorKind::WouldBlock)));
+        assert_eq!(exhausted.as_str(), Outcome::PipeUnavailable.as_str());
+        assert_eq!(exhausted_waited, super::LOCAL_BUSY_RETRY_BUDGET);
     }
 }

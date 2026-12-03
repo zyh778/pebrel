@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io::{self, Result};
 use std::iter::once;
@@ -15,6 +16,7 @@ use crate::tty::{ChildEvent, EventedPty, EventedReadWrite, Options, Shell};
 mod blocking;
 mod child;
 mod cmd_prompt;
+mod command_line;
 mod conpty;
 mod environment;
 mod powershell_launch;
@@ -23,6 +25,7 @@ mod powershell_launch;
 mod proxy_tests;
 
 use blocking::{UnblockedReader, UnblockedWriter};
+use command_line::cmdline;
 use conpty::Conpty as Backend;
 pub use environment::refresh_environment;
 use miow::pipe::{AnonRead, AnonWrite};
@@ -150,41 +153,15 @@ impl EventedPty for Pty {
     fn child_pid(&self) -> Option<u32> {
         self.child_watcher.pid().map(std::num::NonZeroU32::get)
     }
+
+    fn bringup_da1_primed(&self) -> bool {
+        self.backend.bringup_da1_primed()
+    }
 }
 
 impl OnResize for Pty {
     fn on_resize(&mut self, window_size: WindowSize) {
         self.backend.on_resize(window_size)
-    }
-}
-
-// Modified per stdlib implementation.
-// https://github.com/rust-lang/rust/blob/6707bf0f59485cf054ac1095725df43220e4be20/library/std/src/sys/args/windows.rs#L174
-fn push_escaped_arg(cmd: &mut String, arg: &str) {
-    let arg_bytes = arg.as_bytes();
-    let quote = arg_bytes.iter().any(|c| *c == b' ' || *c == b'\t') || arg_bytes.is_empty();
-    if quote {
-        cmd.push('"');
-    }
-
-    let mut backslashes: usize = 0;
-    for x in arg.chars() {
-        if x == '\\' {
-            backslashes += 1;
-        } else {
-            if x == '"' {
-                // Add n+1 backslashes to total 2n+1 before internal '"'.
-                cmd.extend((0..=backslashes).map(|_| '\\'));
-            }
-            backslashes = 0;
-        }
-        cmd.push(x);
-    }
-
-    if quote {
-        // Add n backslashes to total 2n before ending '"'.
-        cmd.extend((0..backslashes).map(|_| '\\'));
-        cmd.push('"');
     }
 }
 
@@ -248,16 +225,6 @@ fn nebula_runtime_settings() -> NebulaRuntimeSettings {
     };
 
     NebulaRuntimeSettings { shell }
-}
-
-/// Whether the side-loaded OpenConsole ConPTY path is enabled
-/// (`openconsole=off` in nebula_settings.txt opts out; default on). Shared
-/// by `ConptyApi::new` and the app layer, which uses it to suppress the
-/// Term's duplicate answer to the host's pre-primed bring-up DA1 query.
-pub fn conpty_sideload_enabled() -> bool {
-    nebula_settings_value("openconsole")
-        .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-        .unwrap_or(true)
 }
 
 fn nebula_existing_file(path: PathBuf) -> Option<String> {
@@ -408,7 +375,8 @@ function global:Test-NebulaUserPrompt {
 # 脚本可能在已有集成之后被 source。只在第一次安装时保存原 prompt，
 # 之后重载 Nebula 脚本也不能把自己的 wrapper 当成“用户 prompt”递归调用。
 $existingPrompt = Get-Command prompt -CommandType Function -ErrorAction SilentlyContinue
-if (-not $global:NebulaPromptInstalled) {
+if (-not $ExecutionContext.SessionState.PSVariable.GetValue('global:NebulaPromptInstalled')) {
+    $global:NebulaPromptRenderDepth = 0
     $global:NebulaPreviousPrompt = if ($existingPrompt) { $existingPrompt.ScriptBlock } else { $null }
     # 视觉归属。用户已经有提示符时，Nebula 只补协议标记，不画自己的 powerline：
     # 终端只负责补充协议标记，不替 shell 决定提示符外观。
@@ -423,9 +391,30 @@ if (-not $global:NebulaPromptInstalled) {
 }
 
 # A shell instance owns its completion context; children must get a new token.
-if (-not $global:PebrelShellToken) {
+if (-not $ExecutionContext.SessionState.PSVariable.GetValue('global:PebrelShellToken')) {
     $global:PebrelShellToken = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(
         "pwsh:$PID`:$([Guid]::NewGuid().ToString('N'))"))
+}
+
+# A directory change can precede a long-running command on the same input line.
+# The title reports metadata without triggering the OSC 7 prompt fallback.
+& {
+    $locationHooks = $ExecutionContext.SessionState.InvokeCommand
+    if (-not $locationHooks.PSObject.Properties['LocationChangedAction']) { return }
+    if (-not $ExecutionContext.SessionState.PSVariable.GetValue('global:PebrelLocationReporter')) {
+        $global:PebrelLocationReporter = [System.EventHandler[System.Management.Automation.LocationChangedEventArgs]] {
+            param($runspace, $change)
+            try {
+                if ($change.NewPath.Provider.Name -eq 'FileSystem') {
+                    [Console]::Write("$([char]27)]2;NEBULA|$($change.NewPath.ProviderPath)|$([char]7)")
+                }
+            } catch {}
+        }
+    }
+    $current = $locationHooks.LocationChangedAction
+    if (-not $current -or $current.GetInvocationList() -notcontains $global:PebrelLocationReporter) {
+        $locationHooks.LocationChangedAction = [Delegate]::Combine($current, $global:PebrelLocationReporter)
+    }
 }
 
 $global:NebulaPromptTemplate = {
@@ -435,13 +424,15 @@ $global:NebulaPromptTemplate = {
     # this function. (A top-level assignment once silenced the whole session,
     # eating every user-facing error, e.g. a failed `cd`.)
     $originalDollarQuestion = $global:?
-    $originalLastExitCode = $global:LASTEXITCODE
+    $originalLastExitCode = $ExecutionContext.SessionState.PSVariable.GetValue('global:LASTEXITCODE')
     $outermost = -not $global:NebulaPromptRenderDepth
     $global:NebulaPromptRenderDepth = [int]$global:NebulaPromptRenderDepth + 1
     try {
         $ErrorActionPreference = 'SilentlyContinue'
         if ($outermost) {
             [Console]::Write("$([char]27)]1337;SetUserVar=pebrel_shell=$global:PebrelShellToken$([char]7)")
+            $clipboardReady = Get-PebrelClipboardCapability
+            [Console]::Write("$([char]27)]1337;SetUserVar=pebrel_clipboard_ready=$clipboardReady$([char]7)")
             if ($global:PebrelCompletionInputReady) { [Console]::Write("$([char]27)]1337;SetUserVar=pebrel_editor_ready=$global:PebrelEditorReady$([char]7)") }
             $global:NebulaPromptCount = [int]$global:NebulaPromptCount + 1
             $global:NebulaLastCommandSucceeded = $originalDollarQuestion
@@ -508,9 +499,8 @@ $global:NebulaPromptTemplate = {
         $boundary = if ($outermost) { "$e]133;A$([char]7)$e]2;NEBULA|$cwd|$branch$([char]7)" } else { '' }
         $leadingNewline = ''
         try {
-            # PowerShell cursor Y is zero-based. Like Oh My Posh's cancelNewline,
-            # do not add a leading spacer for the first prompt or when at top.
-            if ($global:NebulaPromptCount -gt 1 -and $Host.UI.RawUI.CursorPosition.Y -gt 0) {
+            # 输出已经换行时不再垫一行；仅补齐无换行输出，避免提示符粘在结果末尾。
+            if ($global:NebulaPromptCount -gt 1 -and $Host.UI.RawUI.CursorPosition.X -gt 0) {
                 $leadingNewline = "`n"
             }
         } catch {
@@ -613,6 +603,10 @@ function global:Nebula-List {
     $items = Get-ChildItem -Force $target -ErrorAction SilentlyContinue |
         Sort-Object @{ Expression = { -not $_.PSIsContainer } }, Name
     foreach ($i in $items) {
+        if ($i -isnot [System.IO.FileSystemInfo]) {
+            $i
+            continue
+        }
         $isDir = $i.PSIsContainer
         if ($isDir) {
             $mode = 'drwxr-xr-x'
@@ -636,12 +630,15 @@ function global:Nebula-List {
         "$meta$mode$e[0m  $muted$size$e[0m  $muted$date$e[0m  $e]8;;$uri$b$col$($i.Name)$e[0m$e]8;;$b"
     }
 }
-Remove-Item Alias:ls  -Force -ErrorAction SilentlyContinue
-Remove-Item Alias:dir -Force -ErrorAction SilentlyContinue
-Remove-Item Alias:ll  -Force -ErrorAction SilentlyContinue
-Set-Alias -Name ls  -Value Nebula-List -Scope Global -Option AllScope -Force
-Set-Alias -Name ll  -Value Nebula-List -Scope Global -Option AllScope -Force
-Set-Alias -Name dir -Value Nebula-List -Scope Global -Option AllScope -Force
+# builtin_ls=0 in the settings file keeps PowerShell's own ls/dir.
+if (Get-NebulaBoolSetting 'builtin_ls' $true) {
+    Remove-Item Alias:ls  -Force -ErrorAction SilentlyContinue
+    Remove-Item Alias:dir -Force -ErrorAction SilentlyContinue
+    Remove-Item Alias:ll  -Force -ErrorAction SilentlyContinue
+    Set-Alias -Name ls  -Value Nebula-List -Scope Global -Option AllScope -Force
+    Set-Alias -Name ll  -Value Nebula-List -Scope Global -Option AllScope -Force
+    Set-Alias -Name dir -Value Nebula-List -Scope Global -Option AllScope -Force
+}
 
 function global:Convert-NebulaBareEnvAssignment {
     param([string]$Line)
@@ -652,13 +649,26 @@ function global:Convert-NebulaBareEnvAssignment {
         return $null
     }
 
-    $pattern = '^(?<indent>\s*)\$env:(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?<value>[^''"`$@\(\[\{;|&<>#\s][^;|&<>`]*)\s*$'
+    $pattern = '^(?<indent>\s*)\$env:(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?<value>[^''"`$@()\[\]{};|&<>#,\s][^''"`$()\[\]{};|&<>#,\s]*)\s*$'
     if ($Line -notmatch $pattern) {
         return $null
     }
 
     $value = $Matches['value'].Trim()
     if ([string]::IsNullOrEmpty($value)) {
+        return $null
+    }
+
+    # A single whitespace-free value can still be an expression (e.g. 1+2).
+    # Quote only one bare command token; let PowerShell evaluate other syntax.
+    $parseErrors = $null
+    $tokens = [System.Management.Automation.PSParser]::Tokenize($value, [ref]$parseErrors)
+    if ($parseErrors.Count -ne 0 -or $tokens.Count -ne 1 -or $tokens[0].Type -ne 'Command') {
+        return $null
+    }
+
+    # 单个 token 也可能是命令或别名；存在的命令必须交给 PowerShell 执行。
+    if (Get-Command -Name $value -ErrorAction Ignore) {
         return $null
     }
 
@@ -754,7 +764,8 @@ if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
     # Enters, spinning Nebula's sidebar spinner for commands that never ran.
     # Defined after the Set-PSReadLineOption calls above so PSReadLine is
     # already imported and this global override sticks.
-    if (-not $global:NebulaReadLineInstalled) {
+    if (-not $ExecutionContext.SessionState.PSVariable.GetValue('global:NebulaReadLineInstalled')) {
+        $global:NebulaPreviousReadLineRunning = $false
         $existingReadLine = Get-Command PSConsoleHostReadLine -CommandType Function -ErrorAction SilentlyContinue
         $global:NebulaPreviousPSConsoleHostReadLine = if ($existingReadLine) {
             $existingReadLine.ScriptBlock
@@ -777,6 +788,16 @@ if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
             }
         } catch {}
 
+        Start-PebrelPointerReadLine
+        # PowerShell jobs may run in this process (Start-ThreadJob); an OS
+        # process-tree check cannot see them. Jobs with unread results also
+        # need their original session for Receive-Job.
+        try {
+            $jobs = @(Microsoft.PowerShell.Core\Get-Job -ErrorAction Stop)
+            if ($jobs.Count -eq 0 -and $global:PebrelShellToken) {
+                [Console]::Write("$([char]27)]1337;SetUserVar=pebrel_sleep_ready=$global:PebrelShellToken$([char]7)")
+            }
+        } catch {}
         $line = $null
         if ($global:NebulaPreviousPSConsoleHostReadLine -and -not $global:NebulaPreviousReadLineRunning) {
             $global:NebulaPreviousReadLineRunning = $true
@@ -822,7 +843,9 @@ if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
 Clear-Host
 "#,
     include_str!("../connection.ps1"),
-    include_str!("../completion.ps1")
+    include_str!("../completion.ps1"),
+    include_str!("../pointer.ps1"),
+    include_str!("../clipboard.ps1")
 );
 
 /// Write `contents` to `path` only when it differs from what's already there.
@@ -1161,24 +1184,11 @@ fn nebula_default_shell(settings: NebulaRuntimeSettings) -> Shell {
     }
 }
 
-fn cmdline(config: &Options) -> String {
-    let using_default_shell = config.shell.is_none();
-    let default_shell = using_default_shell.then(resolved_default_shell);
-    let refreshed = config.shell.as_ref().and_then(powershell_launch::refresh);
-    let shell = refreshed.as_ref().or(config.shell.as_ref()).or(default_shell.as_ref()).unwrap();
-
-    let mut cmd = String::new();
-    push_escaped_arg(&mut cmd, &shell.program);
-
-    for arg in &shell.args {
-        cmd.push(' ');
-        if config.escape_args || using_default_shell {
-            push_escaped_arg(&mut cmd, arg);
-        } else {
-            cmd.push_str(arg)
-        }
+fn resolve_launch_shell(config: &Options) -> Cow<'_, Shell> {
+    match config.shell.as_ref() {
+        Some(shell) => powershell_launch::refresh(shell).map_or(Cow::Borrowed(shell), Cow::Owned),
+        None => Cow::Owned(resolved_default_shell()),
     }
-    cmd
 }
 
 /// Converts the string slice into a Windows-standard representation for "W"-
@@ -1194,11 +1204,10 @@ mod test {
     use std::process::{Command, Stdio};
 
     use crate::tty::windows::{
-        NEBULA_BASH_RC, NEBULA_PROMPT_PS1, NebulaRuntimeSettings, NebulaShellExecutor, cmdline,
+        NEBULA_BASH_RC, NEBULA_PROMPT_PS1, NebulaRuntimeSettings, NebulaShellExecutor,
         explicit_bash_integration_args, nebula_default_shell, nebula_find_bash,
-        powershell_integration_args, push_escaped_arg,
+        powershell_integration_args,
     };
-    use crate::tty::{Options, Shell};
 
     #[test]
     fn powershell_cat_defaults_to_utf8() {
@@ -1266,6 +1275,15 @@ mod test {
             !NEBULA_PROMPT_PS1.contains("NEBULA|$loc|$branch"),
             "the display-only tilde path must not leak into cwd consumers"
         );
+    }
+
+    #[test]
+    fn builtin_ls_aliases_can_be_opted_out() {
+        let gate = NEBULA_PROMPT_PS1
+            .find("if (Get-NebulaBoolSetting 'builtin_ls' $true) {")
+            .expect("builtin_ls gate");
+        let alias = NEBULA_PROMPT_PS1.find("Set-Alias -Name ls ").expect("ls alias");
+        assert!(gate < alias, "the ls/ll/dir aliases must sit behind the builtin_ls gate");
     }
 
     #[test]
@@ -1373,6 +1391,10 @@ mod test {
     /// 真跑一遍嵌入的 PowerShell 脚本。提示符归属的判据在 PowerShell 语义里，
     /// 字符串断言证明不了"用户提示符还看得见"，所以这里和 Bash 侧一样起进程。
     fn run_powershell_integration_case(prelude: &str, checks: &str) {
+        run_powershell_case("powershell", prelude, checks);
+    }
+
+    fn run_powershell_case(executable: &str, prelude: &str, checks: &str) {
         static PS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = PS_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let path =
@@ -1382,7 +1404,7 @@ mod test {
         let mut script = vec![0xEF, 0xBB, 0xBF];
         script.extend_from_slice(format!("{prelude}\n{NEBULA_PROMPT_PS1}\n{checks}\n").as_bytes());
         std::fs::write(&path, &script).expect("write the PowerShell integration script");
-        let output = Command::new("powershell")
+        let output = Command::new(executable)
             .args([
                 "-NoLogo",
                 "-NoProfile",
@@ -1416,6 +1438,114 @@ $env:PEBREL_CONFIG_DIR = Join-Path ([System.IO.Path]::GetTempPath()) 'pebrel-ps-
 $env:NEBULA_CONFIG_DIR = $env:PEBREL_CONFIG_DIR
 function global:Set-PSReadLineOption { }
 "#;
+
+    #[test]
+    fn strict_profile_can_render_a_prompt_and_read_the_next_command() {
+        // The subprocess captures stdout. Clear-Host needs a Windows console buffer.
+        let prelude = format!(
+            "{PS_PRELUDE}function global:Clear-Host {{ }}\nSet-StrictMode -Version Latest\n\
+             $ErrorActionPreference = 'Stop'\nfunction global:prompt {{ 'STRICT-PROFILE> ' }}\n"
+        );
+        let checks = r#"
+if (-not $global:PebrelShellToken) { throw 'Missing shell token' }
+if ((prompt) -notmatch 'STRICT-PROFILE> ') { throw 'Lost profile prompt' }
+$global:NebulaPreviousPSConsoleHostReadLine = { 'Get-Location' }
+if ((PSConsoleHostReadLine) -ne 'Get-Location') { throw 'Lost native input' }
+try { $null = $NeverDeclaredByThisProbe; throw 'Lost strict mode' } catch {
+    if ($_.FullyQualifiedErrorId -ne 'VariableIsUndefined') { throw }
+}
+"#;
+        for executable in ["powershell", "pwsh"] {
+            run_powershell_case(executable, &prelude, checks);
+        }
+    }
+
+    #[test]
+    fn powershell_ls_retains_nonfilesystem_provider_objects() {
+        let checks = r#"
+$ErrorActionPreference = 'Stop'
+$env:PEBREL_LIST_FIXTURE = 'provider-value'
+if ((Get-Alias ls).Definition -ne 'Nebula-List') { throw 'ls integration not active' }
+$entry = ls Env: | Where-Object Name -eq 'PEBREL_LIST_FIXTURE'
+if ($entry.Value -ne 'provider-value') { throw 'Environment object lost' }
+Push-Location Alias:
+try {
+    if ((ls ls) -isnot [System.Management.Automation.AliasInfo]) { throw 'Alias object lost' }
+} finally { Pop-Location }
+if ((ls $PSCommandPath) -notmatch 'rw-r--r--') { throw 'File listing lost its formatting' }
+"#;
+        for executable in ["powershell", "pwsh"] {
+            run_powershell_case(executable, PS_PRELUDE, checks);
+        }
+    }
+
+    #[test]
+    fn powershell_bare_env_assignment_preserves_commands_and_expressions() {
+        let checks = r#"
+$ErrorActionPreference = 'Stop'
+foreach ($line in @(
+    '$env:PEBREL_INPUT_TEST = Read-Host ''workbench password'' -MaskInput',
+    '$env:PEBREL_INPUT_TEST = Get-Content input.txt',
+    '$env:PEBREL_INPUT_TEST = Get-Date',
+    '$env:PEBREL_INPUT_TEST = Read-Host',
+    '$env:PEBREL_INPUT_TEST = pwd',
+    '$env:PEBREL_INPUT_TEST = echo plain text',
+    '$env:PEBREL_INPUT_TEST = 1 + 2',
+    '$env:PEBREL_INPUT_TEST = 1+2',
+    '$env:PEBREL_INPUT_TEST = name$other',
+    '$env:PEBREL_INPUT_TEST = name$(Get-Date)',
+    '$env:PEBREL_INPUT_TEST = ''quoted value''',
+    '$env:PEBREL_INPUT_TEST = 1,2',
+    '$env:PEBREL_INPUT_TEST = token # comment'
+)) {
+    if ($null -ne (Convert-NebulaBareEnvAssignment $line)) { throw "Native expression was rewritten: $line" }
+}
+foreach ($value in @('sk-example-token', 'https://example.invalid/v1', 'abc+123==', 'user@example.invalid')) {
+    $line = '  $env:PEBREL_INPUT_TEST = ' + $value + '  '
+    $expected = '  $env:PEBREL_INPUT_TEST=''' + $value + ''''
+    if ((Convert-NebulaBareEnvAssignment $line) -cne $expected) { throw 'Bare token was not quoted correctly' }
+}
+"#;
+        for executable in ["powershell", "pwsh"] {
+            run_powershell_case(executable, PS_PRELUDE, checks);
+        }
+    }
+
+    #[test]
+    fn powershell_reports_cwd_before_the_next_command_on_the_same_line() {
+        let prelude = format!(
+            "{PS_PRELUDE}{}",
+            r#"
+$global:LocationChanges = 0
+$ExecutionContext.SessionState.InvokeCommand.LocationChangedAction = {
+    $global:LocationChanges++
+}
+"#,
+        );
+        run_powershell_case(
+            "pwsh",
+            &prelude,
+            r#"
+$before = (Get-Location).Path
+$target = Join-Path ([IO.Path]::GetTempPath()) "pebrel cwd 测试 $([guid]::NewGuid())"
+$null = [IO.Directory]::CreateDirectory($target)
+$capture = [IO.StringWriter]::new()
+$out = [Console]::Out
+try {
+    [Console]::SetOut($capture)
+    Set-Location -LiteralPath $target; [Console]::Write('command started')
+    $expected = "$([char]27)]2;NEBULA|$((Get-Location).ProviderPath)|$([char]7)command started"
+    if ($capture.ToString() -cne $expected) { throw 'cwd not reported before command start' }
+    if ($global:LocationChanges -ne 1) { throw 'previous location handler did not run once' }
+} finally {
+    try {
+        Set-Location -LiteralPath $before
+        [IO.Directory]::Delete($target)
+    } finally { [Console]::SetOut($out) }
+}
+"#,
+        );
+    }
 
     #[test]
     fn powershell_prompt_uses_only_theme_ansi_slots() {
@@ -1853,59 +1983,5 @@ restored=$?
 [[ ${PROMPT_COMMAND-} == __nebula_precmd ]] || exit 24
 "#,
         );
-    }
-
-    #[test]
-    fn test_escape() {
-        let test_set = vec![
-            // Basic cases - no escaping needed
-            ("abc", "abc"),
-            // Cases requiring quotes (space/tab)
-            ("", "\"\""),
-            (" ", "\" \""),
-            ("ab c", "\"ab c\""),
-            ("ab\tc", "\"ab\tc\""),
-            // Cases with backslashes only (no spaces, no quotes) - no quotes added
-            ("ab\\c", "ab\\c"),
-            // Cases with quotes only (no spaces) - quotes escaped but no outer quotes
-            ("ab\"c", "ab\\\"c"),
-            ("\"", "\\\""),
-            ("a\"b\"c", "a\\\"b\\\"c"),
-            // Cases requiring both quotes and escaping (contains spaces)
-            ("ab \"c", "\"ab \\\"c\""),
-            ("a \"b\" c", "\"a \\\"b\\\" c\""),
-            // Complex real-world cases
-            ("C:\\Program Files\\", "\"C:\\Program Files\\\\\""),
-            ("C:\\Program Files\\a.txt", "\"C:\\Program Files\\a.txt\""),
-            (
-                r#"sh -c "cd /home/user; ARG='abc' \""'${SHELL:-sh}" -i -c '"'echo hello'""#,
-                r#""sh -c \"cd /home/user; ARG='abc' \\\"\"'${SHELL:-sh}\" -i -c '\"'echo hello'\"""#,
-            ),
-        ];
-
-        for (input, expected) in test_set {
-            let mut escaped_arg = String::new();
-            push_escaped_arg(&mut escaped_arg, input);
-            assert_eq!(escaped_arg, expected, "Failed for input: {}", input);
-        }
-    }
-
-    #[test]
-    fn test_cmdline() {
-        let mut options = Options {
-            shell: Some(Shell {
-                program: "echo".to_string(),
-                args: vec!["hello world".to_string()],
-            }),
-            working_directory: None,
-            drain_on_exit: true,
-            env: Default::default(),
-            env_is_complete: false,
-            escape_args: false,
-        };
-        assert_eq!(cmdline(&options), "echo hello world");
-
-        options.escape_args = true;
-        assert_eq!(cmdline(&options), "echo \"hello world\"");
     }
 }

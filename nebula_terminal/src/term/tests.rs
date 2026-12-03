@@ -11,6 +11,55 @@ use crate::term::test::TermSize;
 use crate::vte::ansi::{self, CharsetIndex, Handler, StandardCharset};
 
 #[test]
+fn erase_display_above_clears_complete_rows_and_stops_at_the_cursor() {
+    let size = TermSize::new(5, 3);
+    for alternate in [false, true] {
+        for (row, expected) in [
+            (0, ["   DE", "FGHIJ", "KLMNO"]),
+            (1, ["     ", "   IJ", "KLMNO"]),
+            (2, ["     ", "     ", "   NO"]),
+        ] {
+            let mut term = Term::new(Config::default(), &size, VoidListener);
+            let mut parser: ansi::Processor = ansi::Processor::new();
+            if alternate {
+                parser.advance(&mut term, b"\x1b[?1049h");
+            }
+            parser.advance(&mut term, b"ABCDE\r\nFGHIJ\r\nKLMNO");
+            parser.advance(&mut term, format!("\x1b[{};3H\x1b[1J", row + 1).as_bytes());
+            for (line, expected) in expected.iter().enumerate() {
+                let actual: String =
+                    (0..5).map(|col| term.grid()[Line(line as i32)][Column(col)].c).collect();
+                assert_eq!(actual, *expected, "row={row}, alternate={alternate}");
+            }
+            assert_eq!(term.grid().cursor.point, Point::new(Line(row), Column(2)));
+        }
+    }
+}
+
+#[test]
+fn delete_characters_at_the_right_margin_preserves_the_prefix() {
+    let size = TermSize::new(7, 2);
+    for (col, count, expected) in [
+        (0, 2, "CDEFG  "),
+        (2, 2, "ABEFG  "),
+        (2, 5, "AB     "),
+        (2, 99, "AB     "),
+        (6, 1, "ABCDEF "),
+        (6, 99, "ABCDEF "),
+    ] {
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        parser.advance(&mut term, b"ABCDEFG\r\nMARGIN!");
+        parser.advance(&mut term, format!("\x1b[1;{}H\x1b[{count}P", col + 1).as_bytes());
+        for (row, expected) in [(0, expected), (1, "MARGIN!")] {
+            let actual: String = (0..7).map(|i| term.grid()[Line(row)][Column(i)].c).collect();
+            assert_eq!(actual, expected, "col={col}, count={count}");
+        }
+        assert_eq!(term.grid().cursor.point, Point::new(Line(0), Column(col)));
+    }
+}
+
+#[test]
 fn win32_input_mode_tracks_decset_9001() {
     let size = TermSize::new(5, 5);
     let mut term = Term::new(Config::default(), &size, VoidListener);
@@ -467,6 +516,51 @@ fn input_line_drawing_character() {
     term.input('a');
 
     assert_eq!(term.grid()[cursor].c, '▒');
+}
+
+fn grapheme_cell_error(text: &str) -> Option<String> {
+    let size = TermSize::new(10, 5);
+    let mut term = Term::new(Config::default(), &size, VoidListener);
+    let mut parser: ansi::Processor = ansi::Processor::new();
+    parser.advance(&mut term, text.as_bytes());
+
+    let first = &term.grid()[Point::new(Line(0), Column(0))];
+    let expected_zerowidth: Vec<char> = text.chars().skip(1).collect();
+    let actual_zerowidth = first.zerowidth().unwrap_or_default();
+    let spacer = &term.grid()[Point::new(Line(0), Column(1))];
+    let cursor_column = term.grid.cursor.point.column;
+
+    (first.c != text.chars().next().unwrap()
+        || actual_zerowidth != expected_zerowidth
+        || !first.flags.contains(Flags::WIDE_CHAR)
+        || !spacer.flags.contains(Flags::WIDE_CHAR_SPACER)
+        || cursor_column != Column(2))
+    .then(|| {
+        format!(
+            "{text:?}: first cell {:?}+{actual_zerowidth:?}, wide={}, spacer={}, cursor={cursor_column}",
+            first.c,
+            first.flags.contains(Flags::WIDE_CHAR),
+            spacer.flags.contains(Flags::WIDE_CHAR_SPACER),
+        )
+    })
+}
+
+#[test]
+fn single_codepoint_emoji_keep_two_column_cells() {
+    let errors: Vec<_> =
+        ["🔥", "😀", "🚀", "🎉", "🐦"].into_iter().filter_map(grapheme_cell_error).collect();
+
+    assert!(errors.is_empty(), "single-codepoint controls failed: {errors:#?}");
+}
+
+#[test]
+fn composed_emoji_occupy_one_two_column_cell() {
+    let errors: Vec<_> = ["👨‍👩‍👧", "🏳️‍🌈", "❤️‍🔥", "🐦‍⬛", "🙂‍↔️", "👍🏽", "🇨🇳"]
+        .into_iter()
+        .filter_map(grapheme_cell_error)
+        .collect();
+
+    assert!(errors.is_empty(), "composed emoji cell allocation failed: {errors:#?}");
 }
 
 #[test]

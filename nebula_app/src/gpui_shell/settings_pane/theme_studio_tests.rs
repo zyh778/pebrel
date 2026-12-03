@@ -15,6 +15,10 @@ use nebula_settings::{RawSettings, RuntimeSettings, ThemeDefinition, ThemeName};
 
 #[path = "theme_background_tests.rs"]
 mod background_tests;
+#[path = "theme_community_tests.rs"]
+mod community_tests;
+#[path = "settings_layout_tests.rs"]
+mod layout_tests;
 #[path = "theme_package_tests.rs"]
 mod package_tests;
 #[cfg(feature = "shader-background")]
@@ -865,8 +869,6 @@ fn advanced_selection_and_cursor_text_picker_colors_preview_persist_apply_and_re
     assert_eq!(draft.terminal.cursor_text, Some(cursor_text));
 
     click("theme-editor-save-apply", &mut window);
-    assert!(window.debug_bounds("theme-editor-dialog").is_none());
-
     let after_documents = custom_theme_documents();
     for document in &after_documents {
         if document.id().is_some_and(|id| !before_library_ids.iter().any(|before| before == id))
@@ -875,6 +877,18 @@ fn advanced_selection_and_cursor_text_picker_colors_preview_persist_apply_and_re
             theme_cleanup.track(document);
         }
     }
+    // Saving the library entry can succeed before applying preferences fails.
+    // Register cleanup before asserting success so a failure cannot contaminate
+    // the next theme picker fixture with a new custom option.
+    assert!(
+        window.debug_bounds("theme-editor-dialog").is_none(),
+        "save/apply state: {:?}",
+        pane.read_with(&mut window, |pane, _| pane.theme_editor.as_ref().map(|editor| (
+            editor.save_busy,
+            editor.error.clone(),
+            editor.draft.name.clone(),
+        )))
+    );
     let applied_id = RuntimeSettings::load().custom_theme.expect("advanced color theme is active");
     let applied = after_documents
         .iter()
@@ -1186,24 +1200,37 @@ fn native_theme_picker_visual_review() {
     let config = PathBuf::from(std::env::var_os("PEBREL_CONFIG_DIR").expect("isolated config"));
     let output = PathBuf::from(std::env::var_os("PEBREL_THEME_QA_DIR").expect("QA output"));
     let mode = std::env::var("PEBREL_THEME_QA_MODE").unwrap_or_else(|_| "cards".into());
+    let theme = if std::env::var("PEBREL_THEME_QA_LIGHT").as_deref() == Ok("1") {
+        "NordLight"
+    } else {
+        "Nord"
+    };
+    let width = std::env::var("PEBREL_THEME_QA_WIDTH")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(1100.0);
+    let height = std::env::var("PEBREL_THEME_QA_HEIGHT")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(690.0);
     assert!(config.is_absolute() && output.is_absolute());
     assert!(!config.join("pebrel_settings.txt").exists(), "use a fresh isolated config");
     std::fs::create_dir_all(&config).unwrap();
     std::fs::create_dir_all(&output).unwrap();
     std::fs::write(
         config.join("pebrel_settings.txt"),
-        "theme=Nord\nfollow_system_theme=0\nlanguage=zh-CN\nfont_size=14\n",
+        format!("theme={theme}\nfollow_system_theme=0\nlanguage=zh-CN\nfont_size=14\n"),
     )
     .unwrap();
     gpui_platform::application().with_assets(crate::gpui_shell::NebulaAssets).run(move |cx| {
-        crate::gpui_shell::init(cx, None);
+        crate::gpui_shell::init(cx, Default::default());
         let mut pane = None;
         let handle = cx
             .open_window(
                 gpui::WindowOptions {
                     window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
                         gpui::point(px(30.0), px(20.0)),
-                        size(px(1100.0), px(690.0)),
+                        size(px(width), px(height)),
                     ))),
                     focus: false,
                     show: true,
@@ -1213,7 +1240,23 @@ fn native_theme_picker_visual_review() {
                     let settings = cx.new(|cx| SettingsPane::new(window, cx));
                     settings.update(cx, |settings, cx| {
                         settings.active_section = 1;
-                        if mode != "appearance" {
+                        if mode == "settings" {
+                            settings.active_section = 6;
+                            settings.active_nav_child = Some(NavChild::Mouse);
+                            settings.toggle(
+                                "copy_on_select",
+                                !SettingsPane::factory_defaults().copy_on_select,
+                                window,
+                                cx,
+                            );
+                        } else if mode == "appearance" {
+                            settings.active_nav_child = Some(NavChild::TerminalLook);
+                        } else if mode == "theme" {
+                            settings.active_nav_child = Some(NavChild::Theme);
+                            // Show the undo action without letting the host theme pick the palette.
+                            settings.runtime.follow_system_theme =
+                                !SettingsPane::factory_defaults().follow_system_theme;
+                        } else {
                             settings.open_appearance_picker(true, window, cx);
                         }
                     });
@@ -1236,10 +1279,45 @@ fn native_theme_picker_visual_review() {
             })
             .unwrap();
             cx.background_executor().timer(Duration::from_millis(800)).await;
+            let bounds = cx
+                .update_window(handle.into(), |_, window, cx| {
+                    let language = crate::gpui_shell::config::ui_language(cx);
+                    let theme_card =
+                        format!("settings-group-card-{}", NavChild::Theme.label(language));
+                    [
+                        "settings-content-column",
+                        theme_card.as_str(),
+                        "settings-nav-scroll",
+                        "settings-nav-divider",
+                        "settings-nav-0",
+                        "settings-nav-child-1-0",
+                        "setting-reset-选中即复制",
+                        "setting-reset-跟随系统",
+                        "setting-reset-face-跟随系统",
+                        "nebula-switch-copy_on_select",
+                        "settings-choices-cell_width_mode",
+                        "settings-choice-cell_width_mode-compact",
+                        "settings-choice-cell_width_mode-relaxed",
+                    ]
+                    .into_iter()
+                    .filter_map(|selector| {
+                        let b = window.debug_bounds_for_selector(selector)?;
+                        Some((
+                            selector.to_owned(),
+                            serde_json::json!({"x": f32::from(b.left()),
+                            "y": f32::from(b.top()), "width": f32::from(b.size.width),
+                            "height": f32::from(b.size.height)}),
+                        ))
+                    })
+                    .collect::<serde_json::Map<_, _>>()
+                })
+                .unwrap();
             std::fs::write(
                 output.join("ready.json"),
                 serde_json::to_vec(&serde_json::json!({
-                    "pid": std::process::id(), "mode": mode,
+                    "pid": std::process::id(), "mode": mode, "theme": theme,
+                    "width": width, "height": height,
+                    "bounds": bounds,
                 }))
                 .unwrap(),
             )

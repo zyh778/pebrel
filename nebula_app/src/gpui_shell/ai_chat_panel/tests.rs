@@ -85,8 +85,11 @@ fn ai_chat_streams_markdown_copies_raw_code_and_manages_history(cx: &mut TestApp
     ollama.model = "qwen3".to_owned();
     ollama.models = vec!["deepseek-r1".to_owned()];
     ollama.enabled = true;
-    let provider_store =
-        ProviderStore { active_id: "preset-ollama".to_owned(), providers: vec![ollama] };
+    let provider_store = ProviderStore {
+        active_id: "preset-ollama".to_owned(),
+        providers: vec![ollama],
+        ..ProviderStore::default()
+    };
 
     cx.update(|cx| {
         gpui_component::init(cx);

@@ -61,10 +61,12 @@ impl NebulaWorkspace {
             self.native_visibility_task = None;
             self.cancel_details_panel_resize(cx);
             self.cancel_left_sidebar_resize(cx);
+            self.cancel_split_drag(cx);
+            self.cancel_pane_drag(cx);
         }
         if self.spinner_window_active != active {
             self.spinner_window_active = active;
-            self.spinner_last = std::time::Instant::now();
+            self.spinner_last = cx.background_executor().now();
             cx.notify();
         }
     }
@@ -95,15 +97,49 @@ impl NebulaWorkspace {
         rx: std::sync::mpsc::Receiver<GpuiShellEvent>,
         cx: &mut Context<Self>,
     ) {
+        use futures::StreamExt as _;
+        use futures::future::{Either, select};
+
+        // Runtime 请求在这里排队等 UI 线程处理。只按固定节拍取件时，手机和 CLI
+        // 的每个串行请求都要等满一拍（约 120 ms）；转发线程收到事件就唤醒，
+        // 空闲时仍按原节拍 dispatch，运行时快照照旧周期发布。
+        let (forward, mut queued) = futures::channel::mpsc::unbounded();
+        std::thread::Builder::new()
+            .name("pebrel-shell-events".into())
+            .spawn(move || {
+                while let Ok(event) = rx.recv() {
+                    if forward.unbounded_send(event).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn shell event forwarder");
         let executor = cx.background_executor().clone();
         cx.spawn(async move |_this, cx| {
+            let mut open = true;
             loop {
-                executor.timer(Duration::from_millis(120)).await;
+                let tick = executor.timer(Duration::from_millis(120));
                 let mut events = Vec::new();
-                while let Ok(event) = rx.try_recv() {
+                if open {
+                    match select(tick, queued.next()).await {
+                        Either::Left(_) => {},
+                        Either::Right((Some(event), _)) => events.push(event),
+                        // 所有发送端都已释放：退回纯节拍，避免已关闭的通道空转。
+                        Either::Right((None, _)) => open = false,
+                    }
+                } else {
+                    tick.await;
+                }
+                while let Ok(event) = queued.try_recv() {
                     events.push(event);
                 }
 
+                // 空批不进主线程：空闲时这个 120ms 泵是纯空转（同 ai_hook
+                // 泵的短路，见 agents.rs），cx.update 本身就占用一次主线程
+                // 调度与 GPUI 实体锁。
+                if events.is_empty() {
+                    continue;
+                }
                 cx.update(|cx| {
                     crate::gpui_shell::workspace::windowing::dispatch_shell_events(events, cx)
                 });
@@ -191,6 +227,7 @@ impl NebulaWorkspace {
             | RuntimeCommand::Run { .. }
             | RuntimeCommand::AgentStart { .. }
             | RuntimeCommand::AgentPrompt { .. }
+            | RuntimeCommand::DelegationPrompt { .. }
             | RuntimeCommand::AgentPaste { .. } => {
                 self.reveal_session(cx);
                 self.runtime_pending.push(dispatch);
@@ -617,7 +654,14 @@ impl NebulaWorkspace {
                 serde_json::to_value(read)
                     .map_err(|error| ApiError::new("serialization_failed", error.to_string()))
             },
-            RuntimeCommand::ScrollPane { window_id, pane_id, lines, column, row } => {
+            RuntimeCommand::ScrollPane {
+                window_id,
+                pane_id,
+                lines,
+                column,
+                row,
+                application_only,
+            } => {
                 self.runtime_window_requested(*window_id)?;
                 let tab_ix = self.tab_of_pane(*pane_id).ok_or_else(|| {
                     ApiError::new("target_not_found", "scroll pane does not exist")
@@ -631,7 +675,9 @@ impl NebulaWorkspace {
                         .clone(),
                     _ => unreachable!("tab_of_pane only resolves terminal tabs"),
                 };
-                view.update(cx, |view, cx| view.runtime_scroll(*lines, *column, *row, window, cx))?;
+                view.update(cx, |view, cx| {
+                    view.runtime_scroll(*lines, *column, *row, *application_only, window, cx)
+                })?;
                 // 连续手势不改变窗口清单；不为每个滚轮回执重建整窗状态快照。
                 Ok(json!({"action": {"window_id": self.runtime_window_id,
                     "pane_id": pane_id, "lines": lines}}))
@@ -806,7 +852,8 @@ impl NebulaWorkspace {
                 "invalid_runtime_command",
                 "agent.fork reached the UI before its Git worktree was prepared",
             )),
-            RuntimeCommand::AgentPrompt { agent, generation, text, submit } => {
+            RuntimeCommand::AgentPrompt { agent, generation, text, .. }
+            | RuntimeCommand::DelegationPrompt { agent, generation, text, .. } => {
                 let managed = self.runtime_hub.active_agent(agent, *generation)?;
                 self.runtime_window_requested(Some(managed.window_id))?;
                 let Some(tab_ix) = self.tab_of_pane(managed.pane_id) else {
@@ -824,7 +871,21 @@ impl NebulaWorkspace {
                         .clone(),
                     _ => unreachable!("tab_of_pane only resolves terminal tabs"),
                 };
-                view.update(cx, |view, cx| view.runtime_prompt(text.clone(), *submit, cx))?;
+                view.update(cx, |view, cx| match command {
+                    RuntimeCommand::DelegationPrompt { task_id, .. } => {
+                        self.runtime_hub.submit_delegation(
+                            task_id,
+                            &managed,
+                            view.runtime_chat_agent().as_ref(),
+                            view.runtime_task_state(),
+                            || view.runtime_prompt(text.clone(), true, cx),
+                        )
+                    },
+                    RuntimeCommand::AgentPrompt { submit, .. } => {
+                        view.runtime_prompt(text.clone(), *submit, cx)
+                    },
+                    _ => unreachable!(),
+                })?;
                 self.runtime_result(json!({ "agent": managed }), window, cx)
             },
             RuntimeCommand::AgentPaste { agent, generation, text, submit } => {
@@ -957,6 +1018,7 @@ impl NebulaWorkspace {
                             runtime_panes,
                         )
                     },
+                    WorkspaceTab::Sleeping(_) => ("sleeping", None, None, None, Vec::new()),
                     WorkspaceTab::Settings { .. } => ("settings", None, None, None, Vec::new()),
                     WorkspaceTab::Image { .. } => ("image", None, None, None, Vec::new()),
                     WorkspaceTab::Document { .. } => ("document", None, None, None, Vec::new()),
@@ -994,7 +1056,11 @@ impl NebulaWorkspace {
         )
     }
 
-    fn publish_runtime_snapshot(&self, window: &Window, cx: &mut App) -> RuntimeSnapshot {
+    pub(super) fn publish_runtime_snapshot(
+        &self,
+        window: &Window,
+        cx: &mut App,
+    ) -> RuntimeSnapshot {
         let (hidden, current) = self.runtime_window_snapshot(window, cx);
         crate::gpui_shell::workspace::windowing::publish_runtime_snapshot_with_current(
             hidden, current, cx,
@@ -1084,9 +1150,10 @@ impl NebulaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        // Private administrator windows have no public resident discovery path.
+        // 管理员通过现有同身份交接和托盘恢复，工作区仍不写入普通会话。
         if self.window_role != super::windowing::WindowRole::Regular
-            || crate::platform::elevation::requires_isolation()
+            || (crate::platform::elevation::requires_isolation()
+                && !crate::platform::elevation::is_elevated().is_ok_and(|value| value))
         {
             return false;
         }
@@ -1111,6 +1178,7 @@ impl NebulaWorkspace {
             } else {
                 super::session_persistence::SaveReason::Checkpoint
             },
+            window,
             cx,
         ) {
             log::warn!("Could not checkpoint before hiding window: {error}");
@@ -1243,6 +1311,7 @@ mod tests {
                     lines: 1,
                     column: 0,
                     row: 0,
+                    application_only: false,
                 };
                 let reply = workspace.execute_runtime_command(&command, window, cx).unwrap();
                 assert!(reply.get("snapshot").is_none());

@@ -24,12 +24,17 @@ mod inline_selection;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod inline_selection_tests;
 mod input_rules;
+mod link_actions;
 mod live_commands;
 mod live_edit;
 mod live_navigation;
 mod live_selection;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod live_tests;
+mod loading;
+mod object_edit;
+mod object_source;
+mod object_view;
 mod outline;
 mod outline_view;
 mod preview;
@@ -65,7 +70,18 @@ use document::SaveError;
 use outline::Outline;
 use source::{DocumentSource, LoadedDocument};
 
-actions!(file_editor, [SaveFile, ToggleSource, FinishBlockEdit, BoldSelection, ItalicSelection]);
+actions!(
+    file_editor,
+    [
+        SaveFile,
+        ToggleSource,
+        FinishBlockEdit,
+        ApplyObjectEdit,
+        CancelObjectEdit,
+        BoldSelection,
+        ItalicSelection
+    ]
+);
 
 pub(super) fn init(cx: &mut App) {
     cx.bind_keys([
@@ -83,6 +99,9 @@ pub(super) fn init(cx: &mut App) {
         KeyBinding::new("ctrl-enter", FinishBlockEdit, Some("MarkdownLive")),
         KeyBinding::new("cmd-enter", FinishBlockEdit, Some("MarkdownLive")),
         KeyBinding::new("escape", FinishBlockEdit, Some("MarkdownLive")),
+        KeyBinding::new("ctrl-enter", ApplyObjectEdit, Some("MarkdownObject")),
+        KeyBinding::new("cmd-enter", ApplyObjectEdit, Some("MarkdownObject")),
+        KeyBinding::new("escape", CancelObjectEdit, Some("MarkdownObject")),
         KeyBinding::new("ctrl-s", SaveFile, Some("FileEditor")),
         KeyBinding::new("cmd-s", SaveFile, Some("FileEditor")),
         KeyBinding::new("ctrl-a", gpui_component::input::SelectAll, Some("FileEditor")),
@@ -108,6 +127,11 @@ pub struct TextFileView {
     source: DocumentSource,
     document: Option<LoadedDocument>,
     operation: Option<DocumentOperation>,
+    load_generation: u64,
+    load_task: Option<Task<()>>,
+    progress_task: Option<Task<()>>,
+    load_received: u64,
+    load_total: Option<u64>,
     dirty: bool,
     loading: bool,
     saving: bool,
@@ -116,6 +140,9 @@ pub struct TextFileView {
     preview: bool,
     live_mode: bool,
     live_edit: Option<live_edit::LiveEdit>,
+    object_edit: Option<object_edit::ObjectEdit>,
+    link_hover: Option<link_actions::LinkHover>,
+    link_hide_task: Option<Task<()>>,
     render_active: bool,
     preview_stale: bool,
     last_edit_cursor: Option<activity::EditCursor>,
@@ -148,13 +175,17 @@ pub struct TextFileView {
     content_revision: u64,
     preview_task: Option<Task<()>>,
     _input_subscription: Subscription,
+    source_cursor: (u32, u32),
+    _cursor_subscription: Subscription,
 }
 
 impl EventEmitter<TextFileEvent> for TextFileView {}
 
 impl Focusable for TextFileView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if let Some(edit) = &self.live_edit {
+        if let Some(edit) = &self.object_edit {
+            edit.input.read(cx).focus_handle(cx)
+        } else if let Some(edit) = &self.live_edit {
             edit.input.read(cx).focus_handle(cx)
         } else if self.preview {
             self.focus.clone()
@@ -228,6 +259,17 @@ impl TextFileView {
                 cx.notify();
             }
         });
+        let cursor_subscription = cx.observe(&input, |view, input, cx| {
+            let cursor = input.read(cx).cursor_position();
+            let next = (cursor.line, cursor.character);
+            // 光标闪烁也会触发 Input 通知；状态栏只在位置真正变化时重绘。
+            if view.source_cursor != next {
+                view.source_cursor = next;
+                if view.markdown && !view.preview {
+                    cx.notify();
+                }
+            }
+        });
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let title = match &source {
             DocumentSource::Local(_) => name,
@@ -250,15 +292,21 @@ impl TextFileView {
             source,
             document: None,
             operation: None,
+            load_generation: 0,
+            load_task: None,
+            progress_task: None,
+            load_received: 0,
+            load_total: None,
             dirty: false,
             loading: false,
             saving: false,
             notice: None,
             markdown,
             preview: markdown,
-            // Rendered Markdown opens as a selectable reader. Editing is explicit via source mode.
+            // 正文默认可选择；公式、图片通过独立草稿编辑，全文编辑仍由源码模式承担。
             live_mode: false,
             live_edit: None,
+            object_edit: None,
             render_active: true,
             preview_stale: false,
             last_edit_cursor: None,
@@ -269,6 +317,8 @@ impl TextFileView {
             outline: Outline::default(),
             blocks: Rc::default(),
             inline_views: Rc::default(),
+            link_hover: None,
+            link_hide_task: None,
             scroll: ListState::new(0, ListAlignment::Top, px(500.0)),
             preview_selection_scroll_epoch: 0,
             preview_selection_scroll_active: false,
@@ -286,6 +336,8 @@ impl TextFileView {
             content_revision: 0,
             preview_task: None,
             _input_subscription: subscription,
+            source_cursor: (0, 0),
+            _cursor_subscription: cursor_subscription,
         }
     }
 
@@ -295,16 +347,15 @@ impl TextFileView {
 
     /// 预览异步刷新期间，旧段落范围可能超过刚缩短的正文，先检查边界再切片。
     fn source_slice(&self, range: std::ops::Range<usize>, cx: &App) -> Option<String> {
-        let input = self.input.read(cx);
-        let text = input.text();
-        if range.start > range.end || range.end > text.len() {
+        let source = self.input.read(cx).text();
+        if !source_range_in_bounds(source, &range) {
             return None;
         }
-        text.try_slice(range).ok().map(|slice| slice.to_string())
+        source.try_slice(range).ok().map(|slice| slice.to_string())
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty || self.object_edit.as_ref().is_some_and(|edit| edit.changed)
     }
     pub fn is_saving(&self) -> bool {
         self.saving
@@ -392,90 +443,22 @@ impl TextFileView {
     }
 
     pub fn tab_title(&self) -> String {
-        if self.dirty { format!("{} •", self.title) } else { self.title.clone() }
+        if self.is_dirty() { format!("{} •", self.title) } else { self.title.clone() }
     }
 
     /// Reopening the same path must preserve a draft and its undo history.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty || self.saving || self.loading {
+        if self.is_dirty() || self.saving || self.loading {
             return;
         }
         self.load(window, cx);
-    }
-
-    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.loading = true;
-        self.content_revision = self.content_revision.wrapping_add(1);
-        self.revision += 1;
-        self.preview_task = None;
-        let source = self.source.clone();
-        let operation = DocumentOperation::default();
-        if let Some(previous) = self.operation.replace(operation.clone()) {
-            previous.cancel();
-        }
-        let markdown = self.markdown;
-        let resources = super::scientific_render::assets(cx);
-        let task = cx.background_executor().spawn(async move {
-            let _permit = resources.document_permit().await;
-            source.clone().load(operation).await.map(|doc| {
-                let outline = markdown.then(|| source.prepare_outline(&doc.text));
-                (doc, outline)
-            })
-        });
-        let handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let loaded = task.await;
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = this.update(cx, |view, cx| {
-                    view.loading = false;
-                    view.operation = None;
-                    match loaded {
-                        Ok((document, outline)) => {
-                            view.live_edit = None;
-                            view.last_edit_cursor = None;
-                            view.resume_edit = false;
-                            view.history.reset(&document.text);
-                            view.input.update(cx, |input, cx| {
-                                input.set_value(document.text.clone(), window, cx)
-                            });
-                            // 图片复用已认证的文档连接，不能随 SSH 别名变化切换主机。
-                            if let LoadedDocument::Remote(remote) = &document {
-                                view.preview_images.update(cx, |images, cx| {
-                                    images.set_remote_source(remote.image_source(), window, cx);
-                                });
-                            }
-                            view.document = Some(document);
-                            view.dirty = false;
-                            view.notice = None;
-                            if let Some(outline) = outline {
-                                view.apply_outline(outline, cx);
-                            }
-                            if view.preview && view.focus.is_focused(window) {
-                                view.begin_live_edit(0, window, cx);
-                            }
-                        },
-                        Err(error) => {
-                            view.notice = Some(if error.kind() == std::io::ErrorKind::Interrupted {
-                                (Message::TransferCancelled, None)
-                            } else {
-                                (Message::EditorReadFailed, Some(error.to_string()))
-                            })
-                        },
-                    }
-                    cx.emit(TextFileEvent::Changed);
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-        cx.notify();
     }
 
     fn request_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving || self.loading {
             return;
         }
-        if !self.dirty {
+        if !self.is_dirty() {
             self.load(window, cx);
             return;
         }
@@ -502,6 +485,11 @@ impl TextFileView {
     /// A successful save only cleans the exact snapshot written. Edits made while
     /// I/O is running remain dirty; a second write cannot race the first one.
     pub fn save(&mut self, cx: &mut Context<Self>) -> Task<bool> {
+        if self.object_edit.as_ref().is_some_and(|edit| edit.changed) {
+            self.notice = Some((Message::EditorObjectFinishFirst, None));
+            cx.notify();
+            return Task::ready(false);
+        }
         if self.saving || self.loading {
             return Task::ready(false);
         }
@@ -534,6 +522,7 @@ impl TextFileView {
                     Err(error) => {
                         view.notice = Some(match error {
                             SaveError::Changed => (Message::EditorConflict, None),
+                            SaveError::Busy => (Message::EditorSaveBusy, None),
                             SaveError::ReadOnly => (Message::EditorReadOnly, None),
                             SaveError::Io(error)
                                 if error.kind() == std::io::ErrorKind::Interrupted =>
@@ -559,7 +548,7 @@ impl TextFileView {
         self.revision += 1;
         self.preview_stale = true;
         self.preview_task = None;
-        if !self.render_active || self.live_edit.is_some() {
+        if !self.render_active || self.live_edit.is_some() || self.object_edit.is_some() {
             return;
         }
         let revision = self.revision;
@@ -579,7 +568,11 @@ impl TextFileView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.render_active && view.revision == revision && view.live_edit.is_none() {
+                if view.render_active
+                    && view.revision == revision
+                    && view.live_edit.is_none()
+                    && view.object_edit.is_none()
+                {
                     view.apply_outline(outline, cx);
                 }
             });
@@ -587,12 +580,22 @@ impl TextFileView {
     }
 
     fn apply_outline(&mut self, outline: Outline, cx: &mut Context<Self>) {
+        self.apply_outline_at(outline, self.scroll.logical_scroll_top(), cx);
+    }
+
+    fn apply_outline_at(
+        &mut self,
+        outline: Outline,
+        top: gpui::ListOffset,
+        cx: &mut Context<Self>,
+    ) {
+        self.link_hover = None;
+        self.link_hide_task = None;
         self.preview_stale = false;
         self.preview_code_languages.clear();
         self.inline_views.borrow_mut().clear();
-        let top = self.scroll.logical_scroll_top();
         self.blocks = Rc::new(RefCell::new(vec![None; outline.blocks.len()]));
-        self.scroll.reset(outline.blocks.len().max(usize::from(self.live_mode)));
+        self.scroll.reset(outline.blocks.len().max(usize::from(self.live_mode && !self.loading)));
         if !outline.blocks.is_empty() {
             self.scroll.scroll_to(gpui::ListOffset {
                 item_ix: top.item_ix.min(outline.blocks.len() - 1),
@@ -607,8 +610,18 @@ impl TextFileView {
     }
 
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = &mut self.object_edit {
+            if edit.changed {
+                edit.warning = Some(Message::EditorObjectFinishFirst);
+                cx.notify();
+                return;
+            }
+            self.cancel_object_edit(cx);
+        }
         self.finish_live_edit(cx);
         self.preview = !self.preview;
+        self.link_hover = None;
+        self.link_hide_task = None;
         self.preview_images.update(cx, |images, cx| {
             images.set_active(self.render_active && self.preview, window, cx);
         });
@@ -646,16 +659,21 @@ impl TextFileView {
     }
 }
 
+fn source_range_in_bounds(source: &gpui_component::Rope, range: &std::ops::Range<usize>) -> bool {
+    // Ropey's try_slice checks UTF-8 boundaries before reporting bounds errors.
+    range.start <= range.end && range.end <= source.len()
+}
+
 impl Render for TextFileView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.restore_edit_cursor(window, cx);
         let language = super::config::ui_language(cx);
         let muted = cx.theme().muted_foreground;
         let editable = !self.loading && self.document.as_ref().is_some_and(|doc| !doc.read_only);
-        let mut notice = if self.loading {
-            Some(language.text(Message::EditorLoading).to_owned())
-        } else if let Some((message, error)) = &self.notice {
+        let mut notice = if let Some((message, error)) = &self.notice {
             Some(language.format(*message, &[("error", error.as_deref().unwrap_or_default())]))
+        } else if self.loading {
+            Some(super::widgets::file_read_progress(language, self.load_received, self.load_total))
         } else {
             self.document.as_ref().and_then(|doc| {
                 let message = if doc.truncated {
@@ -729,6 +747,15 @@ impl Render for TextFileView {
             .on_action(cx.listener(|this, _: &SaveFile, _, cx| {
                 this.save(cx).detach();
             }))
+            .on_action(cx.listener(|this, _: &ApplyObjectEdit, window, cx| {
+                this.apply_object_edit(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CancelObjectEdit, window, cx| {
+                if !this.settle_object_composition(window, cx) {
+                    this.cancel_object_edit(cx);
+                    this.focus.focus(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleSource, window, cx| {
                 if this.markdown {
                     this.toggle_preview(window, cx);
@@ -737,6 +764,10 @@ impl Render for TextFileView {
             .when(self.markdown, |root| {
                 root.capture_action(cx.listener(
                     |view, _: &gpui_component::input::Undo, window, cx| {
+                        if view.object_edit.is_some() {
+                            cx.propagate();
+                            return;
+                        }
                         let composing = view.live_edit.as_ref().is_some_and(|edit| {
                             edit.input.update(cx, |input, cx| {
                                 input.marked_text_range(window, cx).is_some()
@@ -753,6 +784,10 @@ impl Render for TextFileView {
                     },
                 ))
                 .capture_action(cx.listener(|view, _: &gpui_component::input::Redo, window, cx| {
+                    if view.object_edit.is_some() {
+                        cx.propagate();
+                        return;
+                    }
                     let composing = view.live_edit.as_ref().is_some_and(|edit| {
                         edit.input
                             .update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
@@ -768,6 +803,17 @@ impl Render for TextFileView {
                 }))
                 .capture_action(cx.listener(
                     |view, _: &gpui_component::input::Escape, window, cx| {
+                        if view.object_edit.is_some() {
+                            if view.settle_object_composition(window, cx) {
+                                // Input 的 Escape 会继续冒泡；此处消费按键，避免同次 Escape 又取消草稿。
+                                cx.stop_propagation();
+                            } else {
+                                view.cancel_object_edit(cx);
+                                view.focus.focus(window, cx);
+                                cx.stop_propagation();
+                            }
+                            return;
+                        }
                         let composing = view.live_edit.as_ref().is_some_and(|edit| {
                             edit.input.update(cx, |input, cx| {
                                 input.marked_text_range(window, cx).is_some()
@@ -786,6 +832,15 @@ impl Render for TextFileView {
                 ))
                 .capture_action(cx.listener(
                     |view, action: &gpui_component::input::Enter, window, cx| {
+                        if view.object_edit.is_some() {
+                            if action.secondary && !view.object_composing(window, cx) {
+                                view.apply_object_edit(window, cx);
+                                cx.stop_propagation();
+                            } else {
+                                cx.propagate();
+                            }
+                            return;
+                        }
                         let composing = view.live_edit.as_ref().is_some_and(|edit| {
                             edit.input.update(cx, |input, cx| {
                                 input.marked_text_range(window, cx).is_some()
@@ -918,7 +973,7 @@ impl Render for TextFileView {
             .on_action(cx.listener(|view, _: &ItalicSelection, window, cx| {
                 view.format_live_selection("_", window, cx);
             }))
-            .when(self.preview && self.live_edit.is_none(), |root| {
+            .when(self.preview && self.live_edit.is_none() && self.object_edit.is_none(), |root| {
                 root.capture_action(cx.listener(
                     |this, _: &gpui_component::input::SelectAll, _, cx| {
                         for block in this.blocks.borrow().iter().flatten() {
@@ -951,6 +1006,7 @@ impl Render for TextFileView {
                 )
             })
             .child(self.render_toolbar(editable, window, cx))
+            .child(self.render_link_actions(cx))
             .when_some(notice, |root, notice| {
                 root.child(div().px_3().py_1().text_xs().text_color(muted).child(notice))
             })

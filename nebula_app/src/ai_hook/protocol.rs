@@ -10,13 +10,27 @@ use super::{
 };
 
 const ID_MAX_CHARS: usize = 512;
+
+/// Claude-style payloads, including the explicitly installed external DSH bridge.
+pub(super) fn claude_style(source: &str) -> bool {
+    matches!(source, "claude" | "qoder" | "codebuddy" | "qwen" | "droid" | "dsh")
+}
 const TURN_RESULT_MAX_CHARS: usize = 4_000;
 static RECEIVE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// First sequence a freshly received hook can have at this point.
+pub(crate) fn next_receive_sequence() -> u64 {
+    RECEIVE_SEQUENCE.load(Ordering::Relaxed)
+}
 
 /// Parse one pipe message: a `nebula-hook/1 source=<s> pane=<n>` header line,
 /// then the hook's raw JSON payload verbatim (the helper never re-encodes;
 /// all JSON work happens here, off the turn's hot path).
 pub(super) fn parse_envelope(bytes: &[u8]) -> Option<AiHookEvent> {
+    parse_envelope_with_transport(bytes, true)
+}
+
+fn parse_envelope_with_transport(bytes: &[u8], local_transport: bool) -> Option<AiHookEvent> {
     let received_at_ms = unix_time_ms();
     let received_sequence = RECEIVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let nl = bytes.iter().position(|&b| b == b'\n')?;
@@ -39,6 +53,12 @@ pub(super) fn parse_envelope(bytes: &[u8]) -> Option<AiHookEvent> {
         }
     }
     let source = source?;
+    if local_transport
+        && source == "dsh"
+        && !nebula_settings::AgentHook::Dsh.enabled(&nebula_settings::RawSettings::load())
+    {
+        return None;
+    }
 
     let payload: Value = serde_json::from_slice(raw).unwrap_or(Value::Null);
     let native_codex = source == "codex" && payload.get("hook_event_name").is_some();
@@ -62,10 +82,11 @@ pub(super) fn parse_envelope(bytes: &[u8]) -> Option<AiHookEvent> {
     // 写法，把它的 session id 当成 claude 的，就会把一个不存在的会话交给
     // `claude --resume`（见 nebula_hook 的 FOREIGN_HOOK_RUNNERS 注释）。
     let session_id_keys: &[&str] = match source.as_str() {
-        "claude" | "kimi" => &["session_id"],
+        s if claude_style(s) || s == "kimi" => &["session_id"],
         "codex" if native_codex => &["session_id"],
         "codex" => &["thread-id"],
         "cursor" => &["conversation_id", "session_id"],
+        "antigravity" => &["conversationId"],
         "copilot" | "grok" => &["sessionId"],
         // opencode/pi 由我们自己的 bridge 规范化成 snake_case；camelCase 是
         // provider SDK 原样透传时的兼容路径。
@@ -95,6 +116,15 @@ pub(super) fn parse_envelope(bytes: &[u8]) -> Option<AiHookEvent> {
     } else {
         reported_session_id
     };
+    if source == "antigravity"
+        && super::native_events::classify_antigravity_envelope(
+            &payload,
+            session_id.as_deref(),
+            local_transport,
+        ) != super::native_events::AntigravityVerdict::Primary
+    {
+        return None;
+    }
     let mut event_id =
         context_string(&payload, &["event_id", "eventId"]).map(|id| truncate(&id, ID_MAX_CHARS));
     let turn_id =
@@ -107,7 +137,15 @@ pub(super) fn parse_envelope(bytes: &[u8]) -> Option<AiHookEvent> {
     );
     let occurred_at_ms =
         context_u64(&payload, &["occurred_at_ms", "occurredAtMs", "occurred_at", "timestamp"]);
-    let background_tasks = background_task_summary(&payload);
+    let background_tasks = if source == "antigravity" {
+        // fullyIdle is a presence signal, not an exact background-task count.
+        payload.get("fullyIdle").and_then(Value::as_bool).map(|idle| super::AiBackgroundTasks {
+            active: u32::from(!idle),
+            total: u32::from(!idle),
+        })
+    } else {
+        background_task_summary(&payload)
+    };
     let permission_mode = context_string(&payload, &["permission_mode", "permissionMode"])
         .as_deref()
         .and_then(AiPermissionMode::parse);
@@ -115,8 +153,8 @@ pub(super) fn parse_envelope(bytes: &[u8]) -> Option<AiHookEvent> {
         // 第二道串台门。第一道在 nebula_hook 里靠环境变量判断调用方是不是别家
         // 的 hook runner；那种门会被上游改名静默失效，所以这里独立再拦一次：
         // 别家 runner 的载荷用 camelCase 字段名，claude 从不这样发。
-        "claude" if payload.get("hookEventName").is_some() => return None,
-        "claude" => match payload.get("hook_event_name").and_then(Value::as_str) {
+        s if claude_style(s) && payload.get("hookEventName").is_some() => return None,
+        s if claude_style(s) => match payload.get("hook_event_name").and_then(Value::as_str) {
             Some("SessionStart") => (AiHookKind::SessionStart, None),
             Some("UserPromptSubmit") => (AiHookKind::PromptSubmit, None),
             Some("PreToolUse")
@@ -131,7 +169,7 @@ pub(super) fn parse_envelope(bytes: &[u8]) -> Option<AiHookEvent> {
             Some("StopFailure") => (AiHookKind::TurnDone, context_string(&payload, &["error"])),
             Some("SessionEnd") => (AiHookKind::SessionEnd, None),
             // `Notification` 覆盖「权限询问」和「idle 提醒」两类，将来也可能
-            // 用来传别的东西。类型不可操作时丢掉，读不到类型时照常上报。
+            // 用来传别的东西。缺少明确的可操作类型就不能作为等待信号。
             Some("Notification") if !attention_is_actionable(&payload) => return None,
             Some("Notification") | Some("PermissionRequest") => {
                 (AiHookKind::NeedsAttention, attention_message(&payload))
@@ -205,7 +243,7 @@ pub(super) fn parse_envelope(bytes: &[u8]) -> Option<AiHookEvent> {
             _ => return None,
         },
         "cursor" if payload.get("hookEventName").is_some() => return None,
-        "cursor" | "copilot" | "grok" => {
+        "cursor" | "copilot" | "grok" | "antigravity" => {
             super::native_events::parse(&source, native_event?, &payload)?
         },
         _ => return None,
@@ -213,7 +251,7 @@ pub(super) fn parse_envelope(bytes: &[u8]) -> Option<AiHookEvent> {
     if source == "codex" && kind == AiHookKind::TurnDone && event_id.is_none() {
         event_id = turn_id.as_ref().map(|id| format!("codex:turn:{id}:done"));
     }
-    let turn_outcome = if matches!(source.as_str(), "claude" | "kimi")
+    let turn_outcome = if (claude_style(&source) || source == "kimi")
         && kind == AiHookKind::TurnDone
     {
         match payload.get("hook_event_name").and_then(Value::as_str) {
@@ -226,10 +264,17 @@ pub(super) fn parse_envelope(bytes: &[u8]) -> Option<AiHookEvent> {
         && payload.get("hook_event_name").and_then(Value::as_str) == Some("Interrupt")
     {
         AiTurnOutcome::Cancelled
-    } else if matches!(source.as_str(), "cursor" | "copilot" | "grok")
+    } else if matches!(source.as_str(), "cursor" | "copilot" | "grok" | "antigravity")
         && kind == AiHookKind::TurnDone
     {
         super::native_events::outcome(&source, native_event?, &payload)
+    } else if source == "opencode" && kind == AiHookKind::TurnDone {
+        match payload.get("outcome").and_then(Value::as_str) {
+            Some("succeeded") => AiTurnOutcome::Succeeded,
+            Some("failed") => AiTurnOutcome::Failed,
+            Some("cancelled") => AiTurnOutcome::Cancelled,
+            _ => AiTurnOutcome::Unknown,
+        }
     } else if matches!(source.as_str(), "pi" | "omp") && kind == AiHookKind::TurnDone {
         match payload.get("stop_reason").and_then(Value::as_str) {
             Some("stop") => AiTurnOutcome::Succeeded,
@@ -296,10 +341,11 @@ pub(super) fn parse_envelope(bytes: &[u8]) -> Option<AiHookEvent> {
     Some(AiHookEvent {
         codex_hooks,
         remote_process: None,
+        remote_context: None,
         turn_id,
         session_compacted: kind == AiHookKind::SessionStart
             && payload.get("source").and_then(Value::as_str) == Some("compact"),
-        legacy_attention: source == "claude"
+        legacy_attention: claude_style(&source)
             && payload.get("hook_event_name").and_then(Value::as_str) == Some("Notification")
             && context_string(&payload, &["notificationType", "notification_type"]).is_none(),
         answer,
@@ -341,7 +387,7 @@ fn unix_time_ms() -> u64 {
 /// 远端会话只能提交事件语义，Pane 身份始终由本地 PTY 通道覆盖，
 /// 防止远端载荷把通知路由到同一窗口中的其他标签页。
 pub(crate) fn parse_remote_envelope(bytes: &[u8], pane: Option<u64>) -> Option<AiHookEvent> {
-    let mut event = parse_envelope(bytes)?;
+    let mut event = parse_envelope_with_transport(bytes, false)?;
     // Only this entrypoint is reached after SSH/WSL token verification. Ignore
     // claimed process metadata on the local named-pipe path.
     let header = std::str::from_utf8(bytes.split(|byte| *byte == b'\n').next()?).ok()?;
@@ -351,6 +397,11 @@ pub(crate) fn parse_remote_envelope(bytes: &[u8], pane: Option<u64>) -> Option<A
             && !key.is_empty()
             && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':')))
         .then(|| key.to_owned())
+    });
+    event.remote_context = header.split_whitespace().find_map(|field| {
+        let context = field.strip_prefix("tmux=")?;
+        (context.len() == 64 && context.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| context.to_owned())
     });
     event.pane = pane;
     if let Some(attention) = event.attention.as_mut() {

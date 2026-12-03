@@ -24,7 +24,7 @@ use crate::renderer::shader::{ShaderProgram, ShaderVersion};
 const IMAGE_SHADER_F: &str = include_str!("../../res/image.f.glsl");
 const IMAGE_SHADER_V: &str = include_str!("../../res/image.v.glsl");
 
-use super::image_layout::wallpaper_rect;
+pub(crate) use super::image_layout::wallpaper_rect;
 pub use super::image_layout::{BackgroundImageAlignment, BackgroundImageFit};
 
 #[repr(C)]
@@ -126,6 +126,36 @@ pub fn decode_png_bytes(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 #[cfg(any(not(feature = "png"), target_os = "macos"))]
 pub fn decode_png_bytes(_png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Err("PNG support is not enabled for this build".to_owned())
+}
+
+pub fn decode_inline_image(
+    data: &nebula_terminal::inline_image::ImageData,
+    palette: &crate::display::color::List,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    match data {
+        nebula_terminal::inline_image::ImageData::Encoded(bytes) => decode_png_bytes(bytes),
+        nebula_terminal::inline_image::ImageData::Sixel(image) => {
+            let (width, height) = image.dimensions();
+            use nebula_terminal::vte::ansi::Color;
+            let background = image
+                .background_color()
+                .map(|color| match color {
+                    Color::Spec(rgb) => [rgb.r, rgb.g, rgb.b],
+                    Color::Named(named) => {
+                        let rgb = palette[named];
+                        [rgb.r, rgb.g, rgb.b]
+                    },
+                    Color::Indexed(index) => {
+                        let rgb = palette[index as usize];
+                        [rgb.r, rgb.g, rgb.b]
+                    },
+                })
+                .unwrap_or_default();
+            let pixels =
+                image.decode_rgba_with_background(background).ok_or("invalid SIXEL image")?;
+            Ok((width, height, pixels))
+        },
+    }
 }
 
 #[cfg(all(feature = "png", not(target_os = "macos")))]
@@ -262,7 +292,17 @@ impl ImageRenderer {
         rgba: &Arc<Vec<u8>>,
         px: (u32, u32),
         rect: (f32, f32, f32, f32),
+        clip: Option<(f32, f32, f32, f32)>,
     ) {
+        let (x, y, w, h) = rect;
+        let (cx, cy, cw, ch) = clip.unwrap_or(rect);
+        let left = x.max(cx);
+        let top = y.max(cy);
+        let right = (x + w).min(cx + cw);
+        let bottom = (y + h).min(cy + ch);
+        if right <= left || bottom <= top {
+            return;
+        }
         // Cheap displacement cap: inline textures rarely exceed a handful,
         // but a runaway imgcat loop must not exhaust VRAM.
         if self.inline.len() > 32 {
@@ -274,8 +314,18 @@ impl ImageRenderer {
             .or_insert_with(|| InlineTexture { texture: upload_rgba_texture(px.0, px.1, rgba) })
             .texture;
 
-        let (x, y, w, h) = rect;
-        let vertices = rect_vertices(size_info.width(), size_info.height(), x, y, w, h);
+        let mut vertices = rect_vertices(
+            size_info.width(),
+            size_info.height(),
+            left,
+            top,
+            right - left,
+            bottom - top,
+        );
+        for vertex in &mut vertices {
+            vertex.u = (left - x + vertex.u * (right - left)) / w;
+            vertex.v = (top - y + vertex.v * (bottom - top)) / h;
+        }
 
         unsafe {
             gl::BindVertexArray(self.vao);

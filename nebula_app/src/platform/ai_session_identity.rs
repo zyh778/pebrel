@@ -1,9 +1,9 @@
 //! Find the current Codex conversation when no session ID was reported by its hook.
 //!
-//! Codex keeps the active rollout open, and its process environment carries
-//! the pane ID supplied by the PTY launcher. This links a pane to its rollout
-//! without relying on working-directory matches or file modification
-//! time. Only the first metadata record is read, without conversation content.
+//! Inspect rollouts held open by a process belonging to the pane. In Linux and
+//! WSL the PTY launcher supplies the pane ID, and the process must still have a
+//! controlling terminal. Linux also verifies the shell's terminal and session.
+//! Only the first metadata record is read, without conversation content.
 //! The lookup is bounded and is only called by a background
 //! task; UI code must never scan `/proc` or start `wsl.exe` synchronously.
 
@@ -12,17 +12,63 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use super::process_snapshot::is_codex_process_name;
+
+mod antigravity;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
 #[cfg(windows)]
 mod windows;
 
-/// A short-lived native probe must finish before GUI, hooks or CLI setup.
+pub(crate) use antigravity::AntigravityPresence;
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeKind {
+    Codex = 1,
+    Antigravity = 2,
+}
+
+#[cfg(windows)]
+impl ProbeKind {
+    pub(super) fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::Codex),
+            2 => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
+}
+
+/// Native probe helpers run before GUI, hooks or CLI setup.
 pub(crate) fn run_helper_if_requested() -> Option<i32> {
     #[cfg(windows)]
     return windows::run_helper_if_requested();
     #[cfg(not(windows))]
     None
+}
+
+/// Keep owned copies of the application executable stopped during installation.
+/// Acquisition waits on the background executor; cancellation only releases a gate.
+pub(crate) struct UpdatePause {
+    #[cfg(windows)]
+    inner: windows::UpdatePause,
+}
+
+impl UpdatePause {
+    pub(crate) fn acquire() -> io::Result<Self> {
+        Ok(Self {
+            #[cfg(windows)]
+            inner: windows::UpdatePause::acquire()?,
+        })
+    }
+
+    /// A committed handoff must keep probes stopped even when its owner is dropped.
+    pub(crate) fn commit(&mut self) {
+        #[cfg(windows)]
+        self.inner.commit();
+    }
 }
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -48,6 +94,12 @@ for proc in /proc/[0-9]*; do
     fi
     process_id=$(printf '%s\n' "$environment" | sed -n "s/^PEBREL_PROCESS_ID=//p" | head -n 1)
     [ "$pane_id" = "$pane" ] && [ "$process_id" = "$instance" ] || continue
+    # A shared backend can keep the pane's environment after leaving its PTY.
+    IFS= read -r stat < "$proc/stat" 2>/dev/null || continue
+    IFS=' ' read -r state ppid pgrp sid tty rest <<EOF
+${stat##*) }
+EOF
+    [ "${tty:-0}" -ne 0 ] 2>/dev/null || continue
     codex_root=$(printf '%s\n' "$environment" | sed -n "s/^CODEX_HOME=//p" | head -n 1)
     if [ -z "$codex_root" ]; then
         guest_home=$(printf '%s\n' "$environment" | sed -n "s/^HOME=//p" | head -n 1)
@@ -89,17 +141,43 @@ pub(crate) struct CodexSession {
     pub cwd: Option<String>,
 }
 
+/// Distinct user rollouts verified against the processes in this pane.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CodexRollouts(Vec<CodexSession>);
+
+impl CodexRollouts {
+    #[cfg(all(test, feature = "gpui-test-support"))]
+    pub(crate) fn from_test_records(output: &str) -> Self {
+        parse_probe_context(output).expect("fixture must include a valid native user rollout")
+    }
+
+    pub(crate) fn needs_selection(&self) -> bool {
+        self.0.len() > 1
+    }
+
+    pub(crate) fn select(mut self, displayed_id: Option<&str>) -> Option<CodexSession> {
+        if !self.needs_selection() {
+            return self.0.pop();
+        }
+        let id = displayed_id?;
+        let mut matches = self.0.into_iter().filter(|session| session.session_id == id);
+        let session = matches.next()?;
+        matches.next().is_none().then_some(session)
+    }
+}
+
 /// Probe the active Codex rollout for one pane.
 ///
 /// WSL panes are inspected inside the guest because Windows Toolhelp cannot
 /// see Linux processes or their open session files. Linux hosts use the same
 /// process metadata directly. Windows inspects only the pane shell's verified
-/// descendants in a disposable helper, bounding potentially blocking file APIs.
+/// descendants in one reusable, process-owned helper. Each request remains bounded;
+/// a stalled helper is terminated before a later request can replace it.
 pub(crate) fn probe_codex_session(
     pane_id: u64,
     exec_context: Option<&crate::runtime_exec::PaneExecContext>,
     shell_pid: Option<u32>,
-) -> Option<CodexSession> {
+) -> Option<CodexRollouts> {
     let pane_id = pane_id.to_string();
     let context = exec_context?;
     let instance = context.process_instance()?;
@@ -108,10 +186,7 @@ pub(crate) fn probe_codex_session(
     }
 
     #[cfg(target_os = "linux")]
-    {
-        let _ = shell_pid;
-        return probe_local_proc(&pane_id, instance);
-    }
+    return probe_local_proc(&pane_id, instance, shell_pid?);
     #[cfg(target_os = "macos")]
     {
         let _ = (pane_id, instance);
@@ -124,8 +199,56 @@ pub(crate) fn probe_codex_session(
     }
 }
 
-fn parse_probe_context(output: &str) -> Option<CodexSession> {
-    let mut candidate = None;
+/// Probe the active Antigravity conversation lock for one pane.
+pub(crate) fn probe_antigravity_session(
+    pane_id: u64,
+    exec_context: Option<&crate::runtime_exec::PaneExecContext>,
+    shell_pid: Option<u32>,
+) -> Option<AntigravityPresence> {
+    let pane_id = pane_id.to_string();
+    let context = exec_context?;
+    let instance = context.process_instance()?;
+    if let Some(distro) = context.wsl_distribution() {
+        return antigravity::probe_wsl(distro, context.wsl_user(), &pane_id, instance);
+    }
+
+    #[cfg(target_os = "linux")]
+    return antigravity::probe_local_proc(&pane_id, instance, shell_pid?);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (pane_id, instance);
+        return macos::probe_antigravity(shell_pid?);
+    }
+    #[cfg(windows)]
+    {
+        let _ = (pane_id, instance);
+        windows::probe_antigravity(shell_pid?)
+    }
+}
+
+/// A local hook can use the usual process lookup unless its platform requires
+/// affirmative terminal ownership. An error means the event must not route.
+#[cfg(unix)]
+pub(crate) fn local_hook_agent_pid(_source: &str, client_pid: u32) -> Result<Option<u32>, ()> {
+    #[cfg(target_os = "linux")]
+    if _source == "codex" {
+        // The helper may have its own session. Stop at the closest Codex
+        // ancestor, even if it is a daemon with no controlling terminal.
+        let owner = crate::process_tree::nearest_ancestor(client_pid, |pid| {
+            let process = super::process_snapshot::linux_process(pid)?;
+            let matched = process.name.as_deref().is_some_and(is_codex_process_name);
+            Some((process.parent, matched.then_some((pid, process.terminal))))
+        });
+        return owner
+            .filter(|(_, terminal)| terminal.is_attached())
+            .map(|(pid, _)| Some(pid))
+            .ok_or(());
+    }
+    Ok(crate::process_tree::nearest_agent_ancestor(client_pid).map(|(pid, _)| pid))
+}
+
+fn parse_probe_context(output: &str) -> Option<CodexRollouts> {
+    let mut candidates = Vec::new();
     for record in output.lines().filter_map(parse_probe_record) {
         let Ok(meta) = serde_json::from_str::<serde_json::Value>(&record.first_line) else {
             continue;
@@ -140,10 +263,24 @@ fn parse_probe_context(output: &str) -> Option<CodexSession> {
         if !valid_uuid(id) {
             continue;
         }
-        // Codex's main interactive thread is marked as a CLI/user thread.
-        // Keep accepting older session_meta lines that lack these fields, but
-        // reject an explicit guardian/sub-agent marker.
-        if !matches_optional_string(payload, &meta, "source", "cli")
+        // 部分 Codex TUI 借 app-server 写入 vscode 来源；仅在 originator 和
+        // 主线程标记均明确匹配时接受，仍由前面的进程/文件归属限定候选。
+        let tui_via_app_server = payload
+            .get("source")
+            .or_else(|| meta.get("source"))
+            .and_then(serde_json::Value::as_str)
+            == Some("vscode")
+            && payload
+                .get("originator")
+                .or_else(|| meta.get("originator"))
+                .and_then(serde_json::Value::as_str)
+                == Some("codex-tui")
+            && payload
+                .get("thread_source")
+                .or_else(|| meta.get("thread_source"))
+                .and_then(serde_json::Value::as_str)
+                == Some("user");
+        if !(matches_optional_string(payload, &meta, "source", "cli") || tui_via_app_server)
             || !matches_optional_string(payload, &meta, "thread_source", "user")
         {
             continue;
@@ -161,15 +298,11 @@ fn parse_probe_context(output: &str) -> Option<CodexSession> {
                 .filter(|cwd| valid_cwd(cwd))
                 .map(str::to_owned),
         };
-        if candidate.as_ref().is_some_and(|existing| existing != &context) {
-            // More than one distinct main/user rollout is ambiguous.  A
-            // process can have guardian/sub-agent files open, but it must not
-            // have two possible user conversations silently choose one.
-            return None;
+        if !candidates.contains(&context) {
+            candidates.push(context);
         }
-        candidate = Some(context);
     }
-    candidate
+    (!candidates.is_empty()).then_some(CodexRollouts(candidates))
 }
 
 fn valid_cwd(cwd: &str) -> bool {
@@ -183,7 +316,7 @@ fn valid_cwd(cwd: &str) -> bool {
 
 #[cfg(test)]
 fn parse_probe_records(output: &str) -> Option<String> {
-    parse_probe_context(output).map(|context| context.session_id)
+    parse_probe_context(output)?.select(None).map(|context| context.session_id)
 }
 
 fn parse_probe_record(line: &str) -> Option<ProbeRecord> {
@@ -224,7 +357,7 @@ fn probe_wsl(
     user: Option<&str>,
     pane_id: &str,
     instance: &str,
-) -> Option<CodexSession> {
+) -> Option<CodexRollouts> {
     let mut command = Command::new("wsl.exe");
     command.args(wsl_probe_args(distro, user, pane_id, instance));
     crate::platform::process::hidden_command(&mut command);
@@ -232,6 +365,16 @@ fn probe_wsl(
 }
 
 fn wsl_probe_args(
+    distro: Option<&str>,
+    user: Option<&str>,
+    pane_id: &str,
+    instance: &str,
+) -> Vec<String> {
+    wsl_probe_args_for(PROBE_SCRIPT, distro, user, pane_id, instance)
+}
+
+fn wsl_probe_args_for(
+    script: &str,
     distro: Option<&str>,
     user: Option<&str>,
     pane_id: &str,
@@ -248,7 +391,7 @@ fn wsl_probe_args(
         "--exec".to_owned(),
         "sh".to_owned(),
         "-c".to_owned(),
-        PROBE_SCRIPT.to_owned(),
+        script.to_owned(),
         "pebrel-ai-session-probe".to_owned(),
         pane_id.to_owned(),
         instance.to_owned(),
@@ -258,7 +401,7 @@ fn wsl_probe_args(
 
 /// Bound the guest lookup by time and output size. A temporary file avoids a
 /// reader thread surviving when a descendant keeps the output handle open.
-fn run_probe_command(command: Command) -> Option<CodexSession> {
+fn run_probe_command(command: Command) -> Option<CodexRollouts> {
     parse_probe_context(&String::from_utf8_lossy(&run_probe_output(command)?))
 }
 
@@ -283,7 +426,13 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_local_proc(pane_id: &str, instance: &str) -> Option<CodexSession> {
+fn probe_local_proc(pane_id: &str, instance: &str, shell_pid: u32) -> Option<CodexRollouts> {
+    use super::process_snapshot::linux_process;
+
+    let terminal = linux_process(shell_pid)?.terminal;
+    if !terminal.is_attached() {
+        return None;
+    }
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut output = String::new();
     let mut records = 0;
@@ -311,6 +460,9 @@ fn probe_local_proc(pane_id: &str, instance: &str) -> Option<CodexSession> {
             crate::agent_env::PROCESS_ENV.as_bytes(),
             instance.as_bytes(),
         ) {
+            continue;
+        }
+        if linux_process(pid).is_none_or(|process| process.terminal != terminal) {
             continue;
         }
         let Some(codex_home) = codex_home_from_environment(&environment) else {
@@ -341,11 +493,6 @@ fn probe_local_proc(pane_id: &str, instance: &str) -> Option<CodexSession> {
         }
     }
     parse_probe_context(&output)
-}
-
-#[cfg(unix)]
-fn is_codex_process_name(name: &str) -> bool {
-    matches!(name, "codex" | "codex.exe") || name.starts_with("codex-")
 }
 
 #[cfg(unix)]
@@ -413,6 +560,8 @@ fn read_metadata_line(file: impl Read) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    mod proc_fixture;
 
     const ROOT_ID: &str = "01a079fa-4a9b-7d93-8a4a-4a7a9edaf247";
     const GUARDIAN_ID: &str = "01a079f7-7e36-7232-882b-f06d3bde9df8";
@@ -447,9 +596,30 @@ mod tests {
             let output = format!(
                 "42\t7\t/home/hello/.codex/sessions/rollout-x-{ROOT_ID}.jsonl\t{metadata}\n"
             );
-            let context = parse_probe_context(&output).unwrap();
+            let context = parse_probe_context(&output).unwrap().select(None).unwrap();
             assert_eq!(context.session_id, ROOT_ID);
             assert_eq!(context.cwd.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn app_server_tui_metadata_requires_explicit_interactive_ownership() {
+        for (source, originator, thread, expected) in [
+            ("vscode", "codex-tui", Some("user"), Some(ROOT_ID)),
+            ("vscode", "vscode", Some("user"), None),
+            ("vscode", "codex-tui", Some("guardian"), None),
+            ("vscode", "codex-tui", None, None),
+            ("subagent", "codex-tui", Some("user"), None),
+        ] {
+            let mut payload =
+                serde_json::json!({"id":ROOT_ID,"source":source,"originator":originator});
+            if let Some(thread) = thread {
+                payload["thread_source"] = thread.into();
+            }
+            let meta = serde_json::json!({"type":"session_meta","payload":payload});
+            let output =
+                format!("42\t7\t/home/user/.codex/sessions/rollout-x-{ROOT_ID}.jsonl\t{meta}\n");
+            assert_eq!(parse_probe_records(&output).as_deref(), expected);
         }
     }
 
@@ -503,6 +673,11 @@ mod tests {
             "1996\t37\t/home/hello/.codex/sessions/2026/09/07/rollout-x-{ROOT_ID}.jsonl\t{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{ROOT_ID}\",\"source\":\"cli\"}}}}\n1996\t38\t/home/hello/.codex/sessions/2026/09/07/rollout-x-{GUARDIAN_ID}.jsonl\t{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{GUARDIAN_ID}\",\"source\":\"cli\"}}}}\n"
         );
         assert_eq!(parse_probe_records(&output), None);
+        let rollouts = || parse_probe_context(&output).unwrap();
+        assert!(rollouts().needs_selection());
+        assert_eq!(rollouts().select(Some(GUARDIAN_ID)).unwrap().session_id, GUARDIAN_ID);
+        assert_eq!(rollouts().select(Some(ROOT_ID)).unwrap().session_id, ROOT_ID);
+        assert_eq!(rollouts().select(Some("foreign-thread")), None);
     }
 
     #[cfg(unix)]
@@ -525,6 +700,7 @@ mod tests {
     fn proc_probes_resolve_session_symlinks_and_preserve_ownership_boundaries() {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::symlink;
+        use std::os::unix::process::CommandExt as _;
 
         struct OwnedChild(std::process::Child);
         impl Drop for OwnedChild {
@@ -556,20 +732,67 @@ mod tests {
         symlink("/bin/sh", &program).unwrap();
         let pane = "session-symlink-fixture";
         let instance = std::process::id().to_string();
-        for (codex_home, expected) in [
+        let fixture_cwd = root.path().canonicalize().unwrap();
+        let fixture_rollout = rollout.canonicalize().unwrap();
+        let first_line = metadata.to_string();
+        // A daemon started from this pane can hold a valid CLI rollout for a
+        // different pane. Keep it open through both the positive and no-match cases.
+        let other_rollout = sessions.join(format!("rollout-x-{GUARDIAN_ID}.jsonl"));
+        let other_meta = serde_json::json!({"type":"session_meta", "payload": {
+            "id": GUARDIAN_ID, "source": "cli", "thread_source": "user",
+        }})
+        .to_string();
+        std::fs::write(&other_rollout, format!("{other_meta}\n")).unwrap();
+        let mut daemon = Command::new(&program);
+        daemon
+            .args(["-c", "read -r _"])
+            .current_dir(root.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("PEBREL_PANE_ID", pane)
+            .env("NEBULA_PANE_ID", pane)
+            .env(crate::agent_env::PROCESS_ENV, &instance)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::open(&other_rollout).unwrap());
+        // SAFETY: a fresh process session reproduces the shared daemon's detach.
+        unsafe {
+            daemon.pre_exec(|| {
+                (libc::setsid() >= 0).then_some(()).ok_or_else(io::Error::last_os_error)
+            });
+        }
+        let mut daemon = OwnedChild(daemon.spawn().unwrap());
+        proc_fixture::wait_for_child(
+            &mut daemon.0,
+            &proc_fixture::Expected {
+                pane,
+                instance: &instance,
+                home: &home,
+                codex_home: None,
+                cwd: &fixture_cwd,
+                rollout: &other_rollout,
+                first_line: &other_meta,
+            },
+        )
+        .unwrap();
+
+        for (case, (codex_home, expected)) in [
             (Some(physical.clone()), true),
             (Some(home.join(".codex")), true),
             (None, true),
             (Some(linked_sessions), true),
             (Some(std::path::PathBuf::from("physical data")), true),
             (Some(unrelated), false),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut command = Command::new(&program);
             command
                 .args(["-c", "printf R; read -r _"])
                 .current_dir(root.path())
+                .env_clear()
                 .env("HOME", &home)
-                .env_remove("CODEX_HOME")
                 .env("PEBREL_PANE_ID", pane)
                 .env("NEBULA_PANE_ID", pane)
                 .env(crate::agent_env::PROCESS_ENV, &instance)
@@ -579,6 +802,8 @@ mod tests {
             if let Some(value) = &codex_home {
                 command.env("CODEX_HOME", value);
             }
+            let _master =
+                crate::platform::process_snapshot::test_pty::attach(&mut command).unwrap();
             let mut child = OwnedChild(command.spawn().unwrap());
             // stdin 管道维持样本存活；父进程退出时 EOF 也能结束样本，不遗留休眠进程。
             let mut ready = child.0.stdout.take().unwrap();
@@ -591,23 +816,53 @@ mod tests {
             let mut signal = [0];
             ready.read_exact(&mut signal).unwrap();
             assert_eq!(signal, [b'R']);
+            let expected_child = proc_fixture::Expected {
+                pane,
+                instance: &instance,
+                home: &home,
+                codex_home: codex_home.as_deref(),
+                cwd: &fixture_cwd,
+                rollout: &fixture_rollout,
+                first_line: &first_line,
+            };
+            proc_fixture::wait_for_child(&mut child.0, &expected_child).unwrap_or_else(|error| {
+                panic!("case={case} home={codex_home:?}: fixture not ready: {error}")
+            });
             for (query_pane, query_instance, matches) in [
                 (pane, instance.as_str(), expected),
                 ("other-pane", instance.as_str(), false),
                 (pane, "other-instance", false),
             ] {
-                let mut guest = Command::new("sh");
-                guest.args(["-c", PROBE_SCRIPT, "probe", query_pane, query_instance]);
-                for (probe, found) in [
-                    ("local_proc", probe_local_proc(query_pane, query_instance)),
-                    ("guest_shell", run_probe_command(guest)),
-                ] {
-                    assert_eq!(found.is_some(), matches, "probe={probe} home={codex_home:?}");
+                let assert_found = |probe, found: Option<CodexSession>, elapsed: Duration| {
+                    let context = format!(
+                        "probe={probe} case={case} child={} pane={query_pane} \
+                         instance={query_instance} home={codex_home:?} elapsed={elapsed:?}",
+                        child.0.id(),
+                    );
+                    assert_eq!(found.is_some(), matches, "{context}");
                     if let Some(found) = found {
-                        assert_eq!(found.session_id, ROOT_ID);
-                        assert_eq!(Path::new(&found.session_file), rollout);
+                        assert_eq!(found.session_id, ROOT_ID, "{context}");
+                        assert_eq!(Path::new(&found.session_file), rollout, "{context}");
                     }
-                }
+                };
+                // Assert immediately after each single probe. An eager array
+                // erased which implementation failed in the original CI log.
+                let started = Instant::now();
+                let found = probe_local_proc(query_pane, query_instance, child.0.id())
+                    .and_then(|rollouts| rollouts.select(None));
+                assert_found("local_proc", found, started.elapsed());
+
+                let mut guest = Command::new("/bin/sh");
+                guest.env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &home).args([
+                    "-c",
+                    PROBE_SCRIPT,
+                    "probe",
+                    query_pane,
+                    query_instance,
+                ]);
+                let started = Instant::now();
+                let found = run_probe_command(guest).and_then(|rollouts| rollouts.select(None));
+                assert_found("guest_shell", found, started.elapsed());
             }
         }
     }

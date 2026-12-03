@@ -8,9 +8,9 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, App, ClickEvent, Context, FontWeight, InteractiveElement as _,
-    IntoElement as _, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Window, div, ease_out_quint, img, px,
+    IntoElement as _, KeyDownEvent, Length, MouseButton, MouseDownEvent, ParentElement as _,
+    ScrollWheelEvent, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    ease_out_quint, px,
 };
 use gpui_component::menu::PopupMenuItem;
 
@@ -19,9 +19,10 @@ use crate::gpui_shell::terminal::view::SidebarActivity;
 use crate::gpui_shell::widgets::toolbar_button;
 use crate::i18n::{Message, UiLanguage};
 
+use super::window_titlebar::title_bar_right_controls;
 use super::{
-    NebulaWorkspace, NewWindow, OpenSettings, TAB_LABEL_ICON_SIZE, TAB_LABEL_ICON_W, TabDrag,
-    TabDragAxis, TabPresentation, ToggleShellPicker, pane_header, title_bar_panel_controls,
+    NebulaWorkspace, NewWindow, OpenSettings, TabDrag, TabDragAxis, TabPresentation,
+    ToggleShellPicker, pane_header, title_bar_panel_controls,
 };
 
 /// 与顶部模式正文卡片的 `px_2` 左边距同源，让首个 tab 和终端左缘对齐。
@@ -36,7 +37,11 @@ const TOP_TAB_GAP: f32 = 4.0;
 const TOP_TAB_STATUS_W: f32 = 28.0;
 /// 标题栏中不属于 tab 视口的固定预算：左内边距、五枚 32px 操作按钮、
 /// 三枚 34px 窗口按钮，以及至少 72px 的可拖拽空白。
-const TOP_TAB_RESERVED_W: f32 = TOP_TAB_LEFT_INSET + 32.0 * 5.0 + 34.0 * 3.0 + 72.0;
+const TOP_TAB_RESERVED_W: f32 = TOP_TAB_LEFT_INSET
+    + 32.0 * 5.0
+    + 34.0 * 3.0
+    + 72.0
+    + crate::platform::window_chrome::RIGHT_CONTROLS_INSET;
 /// 溢出翻页按钮（WT 的 TabView 在 tab 溢出时于两端给 `‹ ›`）单枚占的宽。
 const TOP_TAB_NUDGE_W: f32 = 22.0;
 /// 拖拽越界自动滚的触发带宽：指针进到视口左/右这么近就开始滚。
@@ -58,8 +63,8 @@ fn strip_overflows(strip_w: f32, capacity_w: f32) -> bool {
     strip_w > capacity_w + 0.5
 }
 
-/// GPUI 横向滚动偏移是 ≤ 0（内容向左移），与 [`NebulaWorkspace::on_top_tabs_wheel`]
-/// 同一套符号。可滚范围因此是 `[-(strip - viewport), 0]`。
+/// GPUI 横向滚动偏移是 ≤ 0（内容向左移）。
+/// 可滚范围因此是 `[-(strip - viewport), 0]`。
 fn clamp_strip_offset(x: f32, strip_w: f32, viewport_w: f32) -> f32 {
     let max = (strip_w - viewport_w).max(0.0);
     x.clamp(-max, 0.0)
@@ -78,12 +83,6 @@ fn at_strip_start(x: f32) -> bool {
 
 fn at_strip_end(x: f32, strip_w: f32, viewport_w: f32) -> bool {
     x <= -(strip_w - viewport_w).max(0.0) + 0.5
-}
-
-/// 普通鼠标滚轮没有 X 分量时，把主滚动轴映射到横向；触控板原生横向
-/// 分量更强时则保留它。
-fn horizontal_wheel_delta(x: f32, y: f32) -> f32 {
-    if x.abs() > y.abs() { x } else { y }
 }
 
 /// 顶部加号的生产调用点与鼠标测试共用同一个元素构造，避免测试只证明
@@ -112,11 +111,8 @@ pub(super) fn top_tabs_menu_button(settings_active: bool, language: UiLanguage) 
 
 /// 紧邻 TabView 的操作按钮占满同一条标签行，再在槽内居中 32px 按钮。
 /// 外层仍贴标题栏底边，tab 与正文相接的既有布局不变。
-pub(super) fn top_tab_action_slot(
-    density: nebula_settings::DensityName,
-    child: impl gpui::IntoElement,
-) -> gpui::Div {
-    h_flex().h(px(super::tab_scroll::tab_row_height(density))).items_center().child(child)
+pub(super) fn top_tab_action_slot(height: Length, child: impl gpui::IntoElement) -> gpui::Div {
+    h_flex().h(height).items_center().child(child)
 }
 
 impl NebulaWorkspace {
@@ -130,16 +126,24 @@ impl NebulaWorkspace {
     pub(super) fn render_top_title_bar(
         &self,
         settings_active: bool,
+        align_with_native_controls: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let row_height = super::tab_scroll::tab_row_height(self.density);
+        // Filling the native title bar centers the tab contents on the AppKit
+        // controls while keeping the active tab attached to the content below.
+        let row_height: Length = if align_with_native_controls {
+            gpui::relative(1.0).into()
+        } else {
+            px(super::tab_scroll::tab_row_height(self.density)).into()
+        };
         let language = crate::gpui_shell::config::ui_language(cx);
         let port_forward_button = self.render_port_forward_button(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let active_bg = theme.sidebar_accent;
-        let active_fg = theme.sidebar_accent_foreground;
+        let glass = crate::gpui_shell::theme::selection_glass(cx);
+        let (active_fg, idle_title, shell_ink) = crate::gpui_shell::theme::tab_text_colors(cx);
         let hover_bg = theme.list_hover;
         let dark = theme.is_dark();
         let settings = cx.try_global::<crate::gpui_shell::config::Settings>();
@@ -147,8 +151,8 @@ impl NebulaWorkspace {
         let tab_reveal = settings
             .map(|settings| settings.tab_reveal)
             .unwrap_or(nebula_settings::TabRevealName::Slide);
-        let chrome_family = theme.mono_font_family.clone();
-        let symbol_family: SharedString = crate::font_install::REQUIRED_FONT_FAMILY.into();
+        let chrome_family = theme.font_family.clone();
+        let metadata_family = theme.mono_font_family.clone();
         let label_px = settings.map(|settings| settings.ui_font_size_px).unwrap_or(15.0);
         let port_forward_w = if port_forward_button.is_some() { 32.0 } else { 0.0 };
         let tab_capacity_w =
@@ -172,7 +176,6 @@ impl NebulaWorkspace {
             .as_ref()
             .filter(|drag| drag.active && drag.axis == TabDragAxis::Horizontal)
             .map(|drag| (drag.source, self.drag_slot(drag, self.tabs.len()), drag.offset));
-        let items_running = std::cell::Cell::new(false);
         let items = (0..self.top_tab_count())
             .map(|ix| {
                 let settings_navigation = self.settings_tab_open && ix == self.tabs.len();
@@ -184,11 +187,8 @@ impl NebulaWorkspace {
                 let TabPresentation {
                     title,
                     tooltip,
-                    is_settings,
                     activity,
-                    logo_image,
-                    logo_pending,
-                    program_glyph,
+                    icon,
                     shell_tag,
                     color,
                     renaming,
@@ -198,67 +198,12 @@ impl NebulaWorkspace {
                 } = self.top_tab_presentation(ix, cx, dark);
                 let hover_group: SharedString = format!("top-tab-hover-{ix}").into();
                 let cross_window_drag = self.cross_window_drag_payload(ix, cx);
-                let status_color = if active { active_fg } else { muted };
-                let status_width = Self::shell_status_width(
-                    window,
-                    shell_tag.as_ref(),
-                    &chrome_family,
-                    label_px * 0.8,
-                    TOP_TAB_STATUS_W,
-                    tab_w * 0.4,
-                );
-                let resting_status: Option<gpui::AnyElement> = match activity {
-                    SidebarActivity::Running => {
-                        items_running.set(true);
-                        let (track, head) =
-                            crate::gpui_shell::theme::sidebar_spinner_colors(cx, active);
-                        Some(Self::spinner(self.spinner_phase, track, head).into_any_element())
-                    },
-                    SidebarActivity::Paused => Some(
-                        Icon::new(IconName::Pause)
-                            .xsmall()
-                            .text_color(theme.warning)
-                            .into_any_element(),
-                    ),
-                    SidebarActivity::Done => Some(
-                        div().size(px(6.0)).rounded_full().bg(theme.primary).into_any_element(),
-                    ),
-                    SidebarActivity::Completed => Some(
-                        Icon::new(IconName::Check)
-                            .xsmall()
-                            .text_color(theme.success)
-                            .into_any_element(),
-                    ),
-                    SidebarActivity::CommandFailed => Some(
-                        Icon::new(IconName::TriangleAlert)
-                            .xsmall()
-                            .text_color(theme.danger)
-                            .into_any_element(),
-                    ),
-                    SidebarActivity::WaitingInput => Some(
-                        Self::waiting_hand(symbol_family.clone(), label_px, theme.primary)
-                            .into_any_element(),
-                    ),
-                    SidebarActivity::Attention => Some(
-                        Self::waiting_hand(symbol_family.clone(), label_px, theme.warning)
-                            .into_any_element(),
-                    ),
-                    SidebarActivity::Failed => Some(
-                        Icon::new(IconName::CircleX)
-                            .xsmall()
-                            .text_color(theme.danger)
-                            .into_any_element(),
-                    ),
-                    SidebarActivity::Idle => shell_tag.map(|tag| {
-                        Self::shell_status_label(
-                            tag,
-                            chrome_family.clone(),
-                            label_px * 0.8,
-                            status_color,
-                        )
-                        .into_any_element()
-                    }),
-                };
+                let resting_status = self.tab_activity_badge(activity, active, cx).or_else(|| {
+                    shell_tag.map(|tag| {
+                        Self::shell_status_label(tag, metadata_family.clone(), label_px * 0.8, shell_ink)
+                            .into_any_element()
+                    })
+                });
                 let strip = color.map(|color| gpui::Rgba {
                     r: color.r as f32 / 255.0,
                     g: color.g as f32 / 255.0,
@@ -278,14 +223,14 @@ impl NebulaWorkspace {
 
                 let row = h_flex()
                     .id(("top-tab", ix))
-                    .when_some(tooltip, |row, text| row.tooltip(move |window, cx| {
+                    .when_some(tooltip.filter(|_| self.tab_menu.is_none()), |row, text| row.tooltip(move |window, cx| {
                         super::tab_presentation::tooltip(text.clone(), window, cx)
                     }))
                     .debug_selector(|| format!("top-tab-{ix}"))
                     .group(hover_group.clone())
                     .relative()
                     .w(px(tab_w))
-                    .h(px(row_height))
+                    .h(row_height)
                     .flex_shrink_0()
                     .min_w_0()
                     .overflow_hidden()
@@ -300,13 +245,16 @@ impl NebulaWorkspace {
                     .font_weight(FontWeight::NORMAL)
                     .cursor_pointer()
                     // TitleBar 的父层是 WindowControlArea::Drag；tab 必须自己
-                    // 占住命中区，否则拖动标签会变成拖动窗口。
-                    .occlude()
-                    .when(active, |item| item.bg(active_bg).text_color(active_fg))
-                    .when(!active && !dragged, |item| {
-                        item.text_color(muted).hover(|style| style.bg(hover_bg))
+                    // 占住普通鼠标命中区，滚轮仍交给外层标签滚动容器。
+                    .block_mouse_except_scroll()
+                    .when(active, |item| {
+                        let item = item.text_color(active_fg);
+                        if let Some(glass) = glass { glass.apply(item) } else { item.bg(active_bg) }
                     })
-                    .when(!active && dragged, |item| item.text_color(muted).bg(hover_bg))
+                    .when(!active && !dragged, |item| {
+                        item.text_color(idle_title).hover(|style| style.bg(hover_bg))
+                    })
+                    .when(!active && dragged, |item| item.text_color(idle_title).bg(hover_bg))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.activate_top_tab(ix, window, cx);
@@ -328,6 +276,7 @@ impl NebulaWorkspace {
                                 pitch,
                                 offset: 0.0,
                                 active: false,
+                                force_tear_out: false,
                                 dock: None,
                             });
                         }),
@@ -372,68 +321,19 @@ impl NebulaWorkspace {
                             cx,
                         ))
                     })
-                    // 图标优先级与侧栏同源：先身份（跟随聚焦 pane），分屏标记
-                    // 只在没有身份图标时补位。理由见 sidebar.rs 同处注释。
-                    .when(is_settings, |row| {
-                        row.child(
-                            div()
-                                .w(px(TAB_LABEL_ICON_W))
-                                .flex_shrink_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Settings)
-                                        .small()
-                                        .text_color(if active { active_fg } else { muted }),
-                                ),
-                        )
-                    })
                     .when(pinned, |row| {
-                        row.child(Icon::default()
-                            .path(crate::gpui_shell::assets::nav::PIN)
-                            .size(px(TAB_LABEL_ICON_SIZE))
-                            .text_color(if active { active_fg } else { muted }))
-                    })
-                    .when_some(logo_image.clone(), |row, image| {
                         row.child(
-                            img(image)
-                                .size(px(TAB_LABEL_ICON_SIZE))
-                                .flex_shrink_0()
-                                .object_fit(ObjectFit::Contain),
+                            Icon::default()
+                                .path(crate::gpui_shell::assets::nav::PIN)
+                                .size(px(super::TAB_LABEL_ICON_SIZE))
+                                .text_color(if active { active_fg } else { muted }),
                         )
                     })
-                    .when_some(program_glyph, |row, glyph| {
-                        row.child(
-                            div()
-                                .w(px(if logo_pending { TAB_LABEL_ICON_SIZE } else { TAB_LABEL_ICON_W }))
-                                .flex_shrink_0()
-                                .font_family(symbol_family.clone())
-                                .text_size(px(label_px))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(if active { active_fg } else { muted })
-                                .child(glyph),
-                        )
-                    })
-                    .when(
-                        pane_count > 1
-                            && !is_settings
-                            && logo_image.is_none()
-                            && program_glyph.is_none(),
-                        |row| {
-                            row.child(
-                                div()
-                                    .w(px(TAB_LABEL_ICON_W))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(pane_header::split_glyph(
-                                        label_px * 0.78,
-                                        if active { active_fg } else { muted },
-                                    )),
-                            )
-                        },
-                    )
+                    .child(icon.leading_slot(
+                        format!("top-tab-icon-{ix}").into(),
+                        if active { active_fg } else { muted },
+                        None,
+                    ))
                     .child(match renaming {
                         Some(input) => div()
                             .flex_1()
@@ -458,12 +358,13 @@ impl NebulaWorkspace {
                             )
                             .into_any_element(),
                         None => div()
+                            .debug_selector(move || format!("top-tab-title-{ix}"))
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .font_family(chrome_family.clone())
                             .text_size(px(label_px))
-                            .font_weight(FontWeight::LIGHT)
+                            .font_weight(FontWeight::NORMAL)
                             .child(title)
                             .into_any_element(),
                     })
@@ -471,43 +372,46 @@ impl NebulaWorkspace {
                         row.child(
                             div()
                                 .id(("top-pane-count", ix))
+                                .debug_selector(move || format!("top-pane-count-{ix}"))
+                                .size(px(28.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.0))
+                                .hover(|style| style.bg(theme.muted.opacity(0.5)))
+                                .active(|style| style.bg(theme.muted))
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.cycle_pane_focus(ix, window, cx);
                                 }))
-                                .child(pane_header::split_badge(
-                                    pane_count,
+                                .child(pane_header::split_layout_icon(
+                                    &self.tabs[ix],
                                     label_px,
                                     if active { active_fg } else { muted },
-                                    if active { active_bg } else { theme.muted },
                                 )),
                         )
                     })
                     .child(
-                        Self::tab_status_slot(status_width)
+                        Self::tab_status_slot(TOP_TAB_STATUS_W)
                             .when_some(resting_status, |slot, status| {
                                 slot.child(
-                                    h_flex()
-                                        .absolute()
-                                        .inset_0()
-                                        .justify_end()
-                                        .items_center()
+                                    Self::tab_status_lane()
                                         .group_hover(hover_group.clone(), |item| item.invisible())
-                                        .child(status),
+                                        .child(if matches!(activity, SidebarActivity::Idle) {
+                                            status
+                                        } else {
+                                            Self::tab_status_icon(status).into_any_element()
+                                        }),
                                 )
                             })
                             .child(
-                                h_flex()
-                                    .absolute()
-                                    .inset_0()
-                                    .justify_end()
-                                    .items_center()
+                                Self::tab_status_lane()
                                     .invisible()
                                     .group_hover(hover_group, |slot| slot.visible())
                                     .when(tab_close_visible || settings_navigation, |slot| {
-                                            slot.child(
+                                            slot.child(Self::tab_status_icon(
                                                 Button::new(("top-close-tab", ix))
                                                     .debug_selector(move || format!("top-close-tab-{ix}"))
                                                     .disabled(pinned)
@@ -520,7 +424,7 @@ impl NebulaWorkspace {
                                                             this.close_top_tab(ix, window, cx);
                                                         },
                                                     )),
-                                            )
+                                            ))
                                         }),
                             ),
                     )
@@ -552,10 +456,6 @@ impl NebulaWorkspace {
                 }
             })
             .collect::<Vec<_>>();
-        self.spinner_visible.set(items_running.get());
-        if items_running.get() {
-            self.arm_activity_spinner_frame(window, cx);
-        }
 
         let menu_workspace = cx.entity().downgrade();
 
@@ -575,7 +475,7 @@ impl NebulaWorkspace {
                     // 看不见的入口——tab 一多，用户根本不知道右边还有东西。
                     .when(overflow, |bar| {
                         bar.child(
-                            div().h(px(row_height)).flex().items_center().child(
+                            div().h(row_height).flex().items_center().child(
                                 title_bar_panel_controls().h_auto().child(
                                     Button::new("top-tabs-prev")
                                         .icon(IconName::ChevronLeft)
@@ -603,13 +503,16 @@ impl NebulaWorkspace {
                             .w(px(tab_viewport_w))
                             .flex_shrink(1.0)
                             .min_w_0()
-                            .h(px(row_height))
+                            .h(row_height)
                             .overflow_hidden()
+                            // 保留内部滚动命中，截断外层原生标题栏 Drag 命中区。
+                            .occlude()
                             // 待命拖拽在越过 4px 前由此接收移动；激活后根罩层接管。
                             .on_mouse_move(cx.listener(|this, event, window, cx| {
                                 this.update_tab_drag(event, window, cx);
                             }))
-                            .on_scroll_wheel(cx.listener(Self::on_top_tabs_wheel))
+                            // 内层 GPUI scroller 是唯一偏移所有者；这里只消费事件。
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .child(
                                 h_flex()
                                     .id("top-tabs-scroll")
@@ -623,7 +526,7 @@ impl NebulaWorkspace {
                     )
                     .when(overflow, |bar| {
                         bar.child(
-                            div().h(px(row_height)).flex().items_center().child(
+                            div().h(row_height).flex().items_center().child(
                                 title_bar_panel_controls().h_auto().child(
                                     Button::new("top-tabs-next")
                                         .icon(IconName::ChevronRight)
@@ -645,7 +548,7 @@ impl NebulaWorkspace {
                         )
                     })
                     .child(
-                        top_tab_action_slot(self.density, top_new_tab_control(language, cx.listener(
+                        top_tab_action_slot(row_height, top_new_tab_control(language, cx.listener(
                             |this, _, window, cx| {
                                 this.add_terminal(window, cx);
                             },
@@ -653,7 +556,7 @@ impl NebulaWorkspace {
                     )
                     .child(
                         top_tab_action_slot(
-                            self.density,
+                            row_height,
                             top_tabs_menu_button(settings_active, language).dropdown_menu_with_anchor(
                                 gpui::Anchor::TopRight,
                                 move |menu, _, _| {
@@ -709,15 +612,20 @@ impl NebulaWorkspace {
             // 共享详情侧栏入口固定在其右侧。
             .child(div().h_full().flex_1().min_w_0())
             .child(
-                title_bar_panel_controls()
-                    .gap(px(8.0))
+                title_bar_right_controls()
+                    .child(self.render_terminal_find_button(settings_active, cx))
                     .child(
                         toolbar_button(
                             "top-toggle-command-manager",
                             Icon::new(Icon::empty())
                                 .path(crate::gpui_shell::assets::nav::COMMAND_MANAGER),
+                            false,
                         )
+                            .debug_selector(|| "command-manager-toggle".into())
                             .selected(self.command_manager_open)
+                            .when(self.command_manager_open, |button| {
+                                crate::gpui_shell::theme::selected_glass(button, cx)
+                            })
                             .tooltip(language.text(Message::ChromeCommandList))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_command_manager(window, cx);
@@ -728,24 +636,6 @@ impl NebulaWorkspace {
                     .child(self.render_right_sidebar_button(settings_active, cx)),
             )
             .into_any_element()
-    }
-
-    fn on_top_tabs_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let delta = event.delta.pixel_delta(px(TOP_TAB_MIN_W * 0.6));
-        let delta = horizontal_wheel_delta(f32::from(delta.x), f32::from(delta.y));
-        if delta == 0.0 {
-            return;
-        }
-        let mut offset = self.top_tabs_scroll.offset();
-        offset.x += px(delta);
-        self.top_tabs_scroll.set_offset(offset);
-        cx.stop_propagation();
-        cx.notify();
     }
 
     /// 翻页按钮的落点：一次一个 tab 步距，钳在可滚范围内。
@@ -815,12 +705,6 @@ mod tests {
         assert_eq!(tab_width(500.0, 10), TOP_TAB_MIN_W);
         assert_eq!(tab_width(0.0, 3), TOP_TAB_MAX_W);
         assert_eq!(tab_strip_width(200.0, 3), 608.0);
-    }
-
-    #[test]
-    fn wheel_uses_the_stronger_axis_for_horizontal_tabs() {
-        assert_eq!(horizontal_wheel_delta(2.0, -40.0), -40.0);
-        assert_eq!(horizontal_wheel_delta(24.0, -3.0), 24.0);
     }
 
     #[test]

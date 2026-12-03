@@ -8,7 +8,7 @@ use super::*;
 const USER_KEY_BINDING_SOURCE: gpui::KeyBindingMetaIndex = gpui::KeyBindingMetaIndex(1);
 const WORKSPACE_DEFAULT_SOURCE: gpui::KeyBindingMetaIndex = gpui::KeyBindingMetaIndex(2);
 
-/// 工作区静态默认绑定的 combo 集（[`init`] 的测试镜像）。
+/// 工作区静态默认绑定的候选 combo 集；注册前还会应用平台默认策略。
 #[cfg(test)]
 pub(super) const STATIC_DEFAULT_COMBOS: &[&str] = &[
     "ctrl-shift-t",
@@ -42,6 +42,7 @@ pub(super) const STATIC_DEFAULT_COMBOS: &[&str] = &[
     "ctrl-c",
     "ctrl-v",
     "ctrl-shift-v",
+    "shift-insert",
     "alt-enter",
     "ctrl-shift-o",
 ];
@@ -66,6 +67,23 @@ pub(super) fn gpui_binding_combo(combo: &str) -> String {
 /// 注册工作区快捷键；在 `gpui_component::init` 之后调用一次。
 pub(super) fn init(cx: &mut App) {
     cx.bind_keys(default_workspace_bindings());
+    let modifier = if crate::platform::Platform::current() == crate::platform::Platform::MacOS {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    cx.bind_keys([
+        KeyBinding::new(
+            &format!("{modifier}-shift-u"),
+            remote_files::UploadFiles,
+            Some(remote_files::KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            &format!("{modifier}-shift-d"),
+            remote_files::DownloadSelection,
+            Some(remote_files::KEY_CONTEXT),
+        ),
+    ]);
     // 平台判定复用已有入口；共享表不意味着给其他平台注册 ⌘ 快捷键。
     if crate::platform::Platform::current() == crate::platform::Platform::MacOS {
         bind_macos_command_keys(cx);
@@ -128,8 +146,22 @@ pub(super) fn default_workspace_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("alt-enter", ToggleFullscreen, None),
         KeyBinding::new("ctrl-shift-o", OpenQuickJump, None),
     ];
+    // Shift+Insert 是 Windows/Linux 终端的粘贴惯例（旧壳 winit 表
+    // `Insert+SHIFT → PasteSelection` 的 GPUI 对应物）。不绑的话按键会被
+    // 编成 `\x1b[2;2~` 发进 PTY，agent 输入框（Claude Code 等）收不到
+    // 粘贴；同一惯例也补进输入框上下文（重命名/对话框），与 ctrl-v 同
+    // 待遇。macOS 维持透传（旧壳默认即 Esc 序列，Mac 键盘也没有 Insert），
+    // 运行时判定不占平台 cfg 预算。
+    if std::env::consts::OS != "macos" {
+        bindings.push(KeyBinding::new(
+            "shift-insert",
+            PasteClipboard,
+            Some(crate::gpui_shell::terminal::KEY_CONTEXT),
+        ));
+        bindings.push(KeyBinding::new("shift-insert", gpui_component::input::Paste, Some("Input")));
+    }
     // Tab selection and rename use the same defaults displayed by Settings.
-    bindings.extend(crate::display::keymap::default_shortcuts().into_iter().filter_map(
+    bindings.extend(crate::display::keymap::GPUI.default_shortcuts().into_iter().filter_map(
         |(combo, action)| {
             if action == crate::config::Action::RenameTab {
                 return custom_workspace_binding(&combo, &action);
@@ -138,7 +170,19 @@ pub(super) fn default_workspace_bindings() -> Vec<KeyBinding> {
             Some(KeyBinding::new(&gpui_binding_combo(&combo), action, None))
         },
     ));
-    bindings.into_iter().map(default_binding_source).collect()
+    bindings
+        .into_iter()
+        .filter(|binding| {
+            binding.keystrokes().iter().all(|stroke| {
+                let stroke = stroke.inner();
+                stroke.key.chars().count() != 1
+                    || crate::display::keymap::gui_character_shortcut_enabled(
+                        crate::display::keymap::gpui_modifiers(&stroke.modifiers),
+                    )
+            })
+        })
+        .map(default_binding_source)
+        .collect()
 }
 
 fn default_binding_source(binding: KeyBinding) -> KeyBinding {
@@ -150,10 +194,8 @@ fn default_binding_source(binding: KeyBinding) -> KeyBinding {
     }
 }
 
-/// macOS 的原生修饰键是 ⌘：在 Ctrl 绑定之外**追加**一套 ⌘ 绑定，不替换。
-/// 追加而非替换有两个原因：Ctrl+Shift 组合在 Mac 终端里没有别的含义，留着
-/// 不碍事；而 ⌘C/⌘V 必须存在，否则 Mac 用户第一反应就是「复制粘贴坏了」。
-/// 终端里的 Ctrl+C 仍然是 SIGINT——这里只绑 ⌘，不碰 Ctrl 的语义。
+/// macOS 使用 ⌘ 承载字符类 GUI 默认键；仅 Control 的字符组合交给终端。
+/// 保留现有 Ctrl+Tab、Ctrl+Shift 和 Ctrl+Alt 导航组合及显式用户覆盖。
 ///
 /// 键位来自 `display::keymap::MACOS_COMMAND_ALIASES`：设置页的反查、解绑与
 /// 恢复读的是同一张表，两处不会再各自漂移。注册必须留在这里、且早于用户
@@ -186,6 +228,13 @@ pub(super) struct SelectTab {
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = nebula_workspace, no_json)]
 pub(super) struct QuitApp;
+
+/// 最小化当前窗口，macOS 上绑 ⌘M（`Action::Minimize` 的 GPUI 侧落点）。
+/// 与 QuitApp 同式：动作与其绑定适配臂同处维护；新动作不再进根文件的
+/// actions! 列表，workspace.rs 的行数棘轮得以保持基线。
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = nebula_workspace, no_json)]
+pub(super) struct MinimizeWindow;
 
 impl SelectTab {
     fn from_config(action: &crate::config::Action) -> Option<Self> {
@@ -263,6 +312,8 @@ fn workspace_binding_in_context(
             scope.or(Some(crate::gpui_shell::terminal::KEY_CONTEXT)),
         )),
         Action::ToggleFullscreen => Some(KeyBinding::new(&combo, ToggleFullscreen, scope)),
+        // ⌘M 最小化当前窗口：视图处理器调 gpui 的 minimize_window。
+        Action::Minimize => Some(KeyBinding::new(&combo, MinimizeWindow, scope)),
         Action::OpenQuickJump => Some(KeyBinding::new(&combo, OpenQuickJump, scope)),
         // macOS 的退出键走与托盘退出同一条路径：先落盘会话与草稿，再停 PTY。
         Action::Quit => Some(KeyBinding::new(&combo, QuitApp, scope)),
@@ -293,9 +344,11 @@ impl NebulaWorkspace {
         let mut current_bindings = Vec::new();
         for (combo, action) in raw {
             let Some(action) = crate::display::keymap::parse_action(&action) else { continue };
-            if crate::display::keymap::parse_combo(&combo).is_none() {
+            let Some(combo) = crate::display::keymap::parse_combo(&combo)
+                .and_then(|(mods, key)| crate::display::keymap::canonical_combo(mods, &key))
+            else {
                 continue;
-            }
+            };
             // Register at both workspace and terminal depth so a cleared default
             // cannot continue to intercept input through a more specific context.
             for scope in [None, Some(crate::gpui_shell::terminal::KEY_CONTEXT)] {

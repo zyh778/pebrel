@@ -47,11 +47,13 @@ mod app_icon;
 mod assistant_answer;
 mod atomic_file;
 mod backup_remote;
+mod bearer_token;
 mod brand;
 mod chemistry;
 mod cli;
 mod clipboard;
 mod codex_config;
+mod command_lenses;
 mod completion;
 mod completion_context;
 mod config;
@@ -82,6 +84,7 @@ mod input;
 #[path = "i18n/outcomes.rs"]
 mod localized_status;
 mod logging;
+mod luau;
 #[cfg(target_os = "macos")]
 mod macos;
 mod markdown;
@@ -91,6 +94,8 @@ mod migrate;
 mod mobile_connection;
 mod motion;
 mod mux;
+mod native_result_model;
+mod native_view_cli;
 mod nebula_history;
 mod notify;
 #[cfg(windows)]
@@ -100,6 +105,7 @@ mod plugins;
 #[cfg(all(unix, feature = "legacy-shell"))]
 mod polling;
 mod process_tree;
+mod prompt_suggestions;
 mod provider_test;
 mod proxy_test;
 mod remote_dirs;
@@ -118,6 +124,7 @@ mod scheduler;
 #[cfg(test)]
 mod scientific_corpus;
 mod scrollbar;
+mod serial_session;
 mod session;
 mod shell_detect;
 mod ssh;
@@ -226,13 +233,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "gpui-shell")]
     if wants_gpui_shell(&options) {
         let terminal_options = &options.window_options.terminal_options;
-        let initial_cwd = terminal_options
-            .resolved_working_directory()
-            .filter(|path| path.is_dir())
-            .and_then(|path| std::path::absolute(path).ok());
         // `--shell <id>`（右键菜单「在 Pebrel 中打开（Ubuntu）」用它）一路带到
         // 首个标签；缺省仍然用设置里的默认 shell。
         let shell_id = terminal_options.shell_id();
+        let requested_shell = terminal_options.command().map(Into::into).or_else(|| {
+            crate::gpui_shell::workspace::shell_launch::startup_shell(shell_id.clone())
+        });
+        let initial_cwd = terminal_options.resolved_working_directory().and_then(|path| {
+            platform::launch_directory::validate(
+                path,
+                platform::launch_directory::is_wsl(requested_shell.as_ref()),
+            )
+        });
         platform::startup::prepare_gui();
         let _log_file = logging::initialize(&options).expect("Unable to initialize logger");
         // 显式点名的 shell 解析不了就别开窗：悄悄换回默认 shell 是这条路径最该
@@ -265,11 +277,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             terminal_options.command(),
             shell_id,
             options.config_file.clone(),
+            options.launched_at_login,
+            terminal_options.hold,
         );
         return Ok(());
     }
 
     match options.subcommands {
+        Some(Subcommands::Predict(options)) => {
+            std::process::exit(prompt_suggestions::launcher::run(options))
+        },
         Some(Subcommands::Ctl(options)) => runtime_api::run_cli(options)?,
         // Resource-verb commands are thin aliases over `ctl`, speaking the same
         // serialized protocol (see `runtime_api::shortcuts`).
@@ -283,11 +300,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(Subcommands::Migrate(options)) => migrate::migrate(options),
         Some(Subcommands::Config(options)) => std::process::exit(config_cli::run(options)),
         Some(Subcommands::Plugin(options)) => std::process::exit(plugins::cli::run(options)),
+        #[cfg(feature = "gpui-shell")]
         Some(Subcommands::Theme(options)) => {
             std::process::exit(theme_library::package::cli::run(options))
         },
+        Some(Subcommands::View(options)) => std::process::exit(native_view_cli::run(options)),
         #[cfg(windows)]
         Some(Subcommands::NotifyTest) => std::process::exit(crate::notify::notify_test()),
+        #[cfg(windows)]
+        Some(Subcommands::PrepareWslHooks { args }) => {
+            crate::platform::wsl_hooks::prepare_nested(&args);
+        },
         Some(Subcommands::SetupAi(options)) => {
             #[cfg(windows)]
             if let Some(distro) = &options.wsl {
@@ -516,6 +539,8 @@ fn nebula(mut options: Options) -> Result<(), Box<dyn Error>> {
     #[cfg(windows)]
     tray::shutdown();
 
+    directory_history::shutdown();
+
     // `Processor` must be dropped before calling `FreeConsole`.
     //
     // This is needed for ConPTY backend. Otherwise a deadlock can occur.
@@ -569,7 +594,7 @@ fn try_hand_over_to_resident(options: &Options) -> bool {
     }
     let terminal_options = &options.window_options.terminal_options;
     // 这些入口从不交接；提前返回，避免为独立命令启动新增设置读取和目录检查。
-    if options.daemon || terminal_options.command().is_some() {
+    if options.daemon || terminal_options.command().is_some() || terminal_options.hold {
         return false;
     }
     let shell_id = terminal_options.shell_id();
@@ -596,7 +621,19 @@ fn resident_launch_directory(
     options: &cli::TerminalOptions,
     settings: &nebula_settings::RuntimeSettings,
 ) -> Option<std::path::PathBuf> {
-    platform::startup::resident_launch_directory(options.resolved_working_directory(), settings)
+    #[cfg(feature = "gpui-shell")]
+    let shell = options.command().map(Into::into).or_else(|| {
+        crate::gpui_shell::workspace::shell_launch::startup_shell(
+            options.shell_id().or_else(|| settings.shell.clone()),
+        )
+    });
+    #[cfg(not(feature = "gpui-shell"))]
+    let shell = options.command().map(Into::into);
+    platform::startup::resident_launch_directory(
+        options.resolved_working_directory(),
+        settings,
+        platform::launch_directory::is_wsl(shell.as_ref()),
+    )
 }
 
 #[cfg(test)]

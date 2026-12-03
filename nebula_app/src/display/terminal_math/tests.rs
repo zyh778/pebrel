@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "tests/inline_projection.rs"]
+mod inline_projection;
+
 fn overlay_with_source_style(flags: Flags, foreground: Rgb, background: Rgb) -> FormulaOverlay {
     let mut overlay =
         scan_grid(&TextGrid::from_rows(&[r"$$E=mc^2$$"])).into_iter().next().expect("test formula");
@@ -20,18 +23,6 @@ fn overlay_with_source_style(flags: Flags, foreground: Rgb, background: Rgb) -> 
     overlay
 }
 
-fn compact_prepared(cells: usize) -> Option<PreparedFormula> {
-    Some(PreparedFormula {
-        fitted_pixel_size: TEST_FONT_PX,
-        display_style: false,
-        bleed_top: 0.0,
-        bleed_bottom: 0.0,
-        box_right: 0.0,
-        centered: true,
-        compact_cells: Some(cells),
-    })
-}
-
 fn sources(rows: &[&str]) -> Vec<(String, bool)> {
     scan_grid(&TextGrid::from_rows(rows))
         .into_iter()
@@ -44,146 +35,6 @@ fn grid_at(rows: &[&str], absolute_top: usize, scrolled_out: usize) -> TextGrid 
     grid.absolute_top = absolute_top;
     grid.scrolled_out = scrolled_out;
     grid
-}
-
-#[test]
-fn compact_projection_moves_only_render_coordinates() {
-    let grid = TextGrid::from_rows(&["pre $x^2$ suffix"]);
-    let original = grid.rows.clone();
-    let overlays = scan_grid(&grid);
-    assert_eq!(overlays.len(), 1);
-    let span = overlays[0].spans[0];
-    let projection = LineProjection::build(&overlays, &[compact_prepared(2)]);
-
-    assert!(projection.project_cell(Point::new(0, Column(span.start)), 80).is_none());
-    let suffix = projection
-        .project_cell(Point::new(0, Column(span.end)), 80)
-        .expect("suffix remains visible");
-    assert_eq!(suffix.column.0, span.start + 2);
-    assert_eq!(grid.rows, original, "projection must not mutate terminal cells");
-}
-
-#[test]
-fn compact_projection_retains_background_under_visual_formula_box() {
-    let grid = TextGrid::from_rows(&["pre $x^2$ suffix"]);
-    let overlays = scan_grid(&grid);
-    let span = overlays[0].spans[0];
-    let projection = LineProjection::build(&overlays, &[compact_prepared(2)]);
-
-    let first = projection
-        .project_formula_background(Point::new(0, Column(span.start)), 80)
-        .expect("first visual formula cell keeps its background");
-    let second = projection
-        .project_formula_background(Point::new(0, Column(span.start + 1)), 80)
-        .expect("second visual formula cell keeps its background");
-    assert_eq!(first.column.0, span.start);
-    assert_eq!(second.column.0, span.start + 1);
-    assert!(
-        projection.project_formula_background(Point::new(0, Column(span.start + 2)), 80).is_none(),
-        "source cells beyond the compact formula width must not create a background strip"
-    );
-}
-
-#[test]
-fn disabled_projection_keeps_fixed_columns() {
-    let grid = TextGrid::from_rows(&["pre $x^2$                         sidebar"]);
-    let overlays = scan_grid(&grid);
-    let span = overlays[0].spans[0];
-    let prepared = [compact_prepared(2)];
-    let mut state = TerminalMathState::default();
-
-    state.update_projection(&overlays, &prepared, false);
-
-    let source = state
-        .project_formula_background(Point::new(0, Column(span.start)), 80)
-        .expect("formula background remains at its TUI column");
-    let sidebar_column = grid.rows[0].iter().position(|cell| *cell == Some('s')).unwrap();
-    let sidebar = state
-        .project_cell(Point::new(0, Column(sidebar_column)), 80)
-        .expect("sidebar remains visible");
-    assert_eq!(source.column.0, span.start);
-    assert_eq!(sidebar.column.0, sidebar_column);
-}
-
-#[test]
-fn compact_projection_discards_overlapping_streaming_candidate() {
-    let grid = TextGrid::from_rows(&["pre $x^2$ suffix"]);
-    let outer = scan_grid(&grid).remove(0);
-    let outer_span = outer.spans[0];
-    let mut inner = outer.clone();
-    inner.spans[0].start += 1;
-    inner.spans[0].end -= 1;
-    let mut state = TerminalMathState::default();
-    let retained = state.update_projection_with_survivors(
-        &[inner, outer],
-        &[compact_prepared(1), compact_prepared(2)],
-        true,
-    );
-    let projection = state.projection_snapshot();
-
-    assert_eq!(projection.spans.len(), 1);
-    assert_eq!(projection.spans[0].source_start, outer_span.start);
-    assert_eq!(projection.spans[0].source_end, outer_span.end);
-    assert_eq!(retained, [false, true], "GPUI must drop the same overlapping candidate");
-}
-
-#[test]
-fn compact_projection_accumulates_multiple_formula_shifts() {
-    let grid = TextGrid::from_rows(&["a $x^2$ b $y^2$ c"]);
-    let overlays = scan_grid(&grid);
-    assert_eq!(overlays.len(), 2);
-    let prepared = [compact_prepared(2), compact_prepared(2)];
-    let projection = LineProjection::build(&overlays, &prepared);
-    let last = overlays[1].spans[0];
-    let source_reduction: usize =
-        overlays.iter().map(|overlay| overlay.spans[0].end - overlay.spans[0].start - 2).sum();
-
-    let suffix = projection
-        .project_cell(Point::new(0, Column(last.end)), 80)
-        .expect("suffix remains visible");
-    assert_eq!(suffix.column.0, last.end - source_reduction);
-}
-
-#[test]
-fn formula_hit_testing_returns_source_boundaries() {
-    let grid = TextGrid::from_rows(&["pre $x^2$ suffix"]);
-    let overlays = scan_grid(&grid);
-    let span = overlays[0].spans[0];
-    let projection = LineProjection::build(&overlays, &[compact_prepared(2)]);
-
-    let (left, left_side) =
-        projection.source_from_visual(Point::new(0, Column(span.start)), Side::Left);
-    let (right, right_side) =
-        projection.source_from_visual(Point::new(0, Column(span.start + 1)), Side::Right);
-    assert_eq!((left.column.0, left_side), (span.start, Side::Left));
-    assert_eq!((right.column.0, right_side), (span.end - 1, Side::Right));
-}
-
-#[test]
-fn formula_hit_testing_preserves_nonzero_viewport_origin() {
-    let grid = TextGrid::from_rows(&["pre $x^2$ suffix"]);
-    let overlays = scan_grid(&grid);
-    let span = overlays[0].spans[0];
-    let mut state = TerminalMathState::default();
-    state.update_projection(&overlays, &[compact_prepared(2)], true);
-    let viewport_origin = Line(-7);
-
-    let (left, left_side) = state.source_point(
-        Point::new(viewport_origin, Column(span.start)),
-        Side::Left,
-        viewport_origin,
-    );
-    let (suffix, suffix_side) = state.source_point(
-        Point::new(viewport_origin, Column(span.start + 2)),
-        Side::Left,
-        viewport_origin,
-    );
-
-    assert_eq!((left.line, left.column.0, left_side), (viewport_origin, span.start, Side::Left));
-    assert_eq!(
-        (suffix.line, suffix.column.0, suffix_side),
-        (viewport_origin, span.end, Side::Left)
-    );
 }
 
 fn remember_visible(state: &mut TerminalMathState, grid: &TextGrid) {
@@ -666,7 +517,7 @@ fn active_cli_input_logical_line_is_never_persisted_as_math_output() {
 
     let mut state = TerminalMathState::default();
     state.synchronize_grid(&grid);
-    assert!(state.scan_visible_grid(&grid, Some(&active_rows)).is_none());
+    state.scan_visible_grid(&grid, Some(&active_rows));
 
     let overlays = state.visible_overlays(&grid);
     assert_eq!(overlays.len(), 1);
@@ -674,14 +525,21 @@ fn active_cli_input_logical_line_is_never_persisted_as_math_output() {
 }
 
 #[test]
-fn unmatched_display_delimiter_on_live_input_does_not_start_history_reconstruction() {
-    let grid = TextGrid::from_rows(&["prompt $$"]);
-    let active_rows = grid.logical_rows_containing(0).expect("cursor row");
-    let mut state = TerminalMathState::default();
-    state.synchronize_grid(&grid);
+fn clipped_display_formula_leaves_active_or_masked_source_rows_untouched() {
+    use nebula_terminal::term::test::mock_term;
 
-    assert!(state.scan_visible_grid(&grid, Some(&active_rows)).is_none());
-    assert!(state.pending_display.is_none());
+    let mut term = mock_term("ordinary terminal output\r\n\\[\r\nx^2\r\n\\]\r\nprompt");
+    term.set_presentation_origin(Some(Line(2)));
+    let size = test_size(term.columns() as f32, 2.0);
+    for (cursor, masked) in [(Some(Point::new(0, Column(0))), false), (None, true)] {
+        let mut state = TerminalMathState::default();
+        let overlays =
+            scan_visible(&mut state, &term, &size, &[], false, cursor, Rgb::default(), |row| {
+                !masked || row != 0
+            });
+        assert!(overlays.is_empty());
+        assert!(state.formulas.is_empty());
+    }
 }
 
 #[test]
@@ -883,6 +741,14 @@ fn explicit_delimiters_still_require_content_evidence() {
     assert_eq!(sources(&["$a/b$"]), vec![("a/b".into(), false)]);
 }
 
+#[test]
+fn escaped_parentheses_render_uppercase_variables_with_numeric_subscripts() {
+    assert_eq!(sources(&[r"│ \(R_0\)，大半径 │"]), vec![("R_0".into(), false)]);
+    for literal in [r"\(PATH_0\)", "$R_0$", "(R_0)"] {
+        assert!(sources(&[literal]).is_empty(), "{literal} should stay literal");
+    }
+}
+
 /// 普通 shell 里真实出现过的形状，一个都不许变成公式。
 /// 每一行都对应实测过的误报（见 PR #55 review）。
 #[test]
@@ -902,6 +768,24 @@ fn ordinary_shell_output_stays_literal() {
     // BRE 捕获组：`\(…\)` 撞 sed/grep 的日常写法。
     assert!(sources(&[r"sed 's/\(abc\)/x/' input.txt"]).is_empty());
     assert!(sources(&[r"grep '\(foo\|bar\)' log.txt"]).is_empty());
+}
+
+#[test]
+fn issue686_directory_listing_never_borrows_the_next_shell_prompt() {
+    for command in ["ls", "ls -l", "pwd"] {
+        let prompt = format!("(base) [user@host gmx_run_1000]$ {command}");
+        assert!(
+            sources(&[
+                &prompt,
+                "compact  files  gmx_run_1000  log.lammps  shake_1",
+                "(base) [user@host gmx_run_1000]$ ls",
+            ])
+            .is_empty(),
+            "shell command and filenames must stay literal: {command}"
+        );
+    }
+    assert_eq!(sources(&["formula $x^2", "+ y^2$ tail"]).len(), 1);
+    assert_eq!(sources(&[r"formula $ \frac{1}{2} $ ends"]).len(), 1);
 }
 
 /// 终端软折行和 AI 的硬折行都可接数学片段，但硬折行不能穿过普通正文。
@@ -971,6 +855,26 @@ fn unclosed_bare_delimiters_stay_within_budget() {
 fn single_dollar_accepts_only_explicit_math_shapes() {
     assert_eq!(sources(&["$x$ $x_1$ $2+2$ $a/b$ $x=y$ $f(x)$ $f(x)=0$"]).len(), 7);
     assert_eq!(sources(&[r"$\frac{1}{2}$ $\sin x$ $x^2$"]).len(), 3);
+}
+
+#[test]
+fn inline_dollar_at_the_right_edge_only_checks_neighbors_on_the_same_logical_line() {
+    use nebula_terminal::term::test::mock_term;
+
+    let term = mock_term("$x^2$\r\nnext ");
+    let size = test_size(5.0, 2.0);
+    let mut state = TerminalMathState::default();
+    let overlays =
+        scan_visible(&mut state, &term, &size, &[], false, None, Rgb::default(), |_| true);
+    assert_eq!(overlays.len(), 1, "a hard newline terminates the current formula");
+    assert_eq!(overlays[0].source.as_ref(), "x^2");
+
+    // An actual continuation still counts, as does a word on the same row.
+    let mut wrapped = TextGrid::from_rows(&["$x^2$", "next "]);
+    wrapped.wrapped[0] = true;
+    assert!(scan_grid(&wrapped).is_empty());
+    assert!(sources(&["$x^2$next"]).is_empty());
+    assert!(sources(&["echo $1$2"]).is_empty());
 }
 
 #[test]
@@ -1050,58 +954,68 @@ fn persisted_formula_survives_partial_scroll_without_rescaling_its_bounds() {
 }
 
 #[test]
+fn display_formula_is_clipped_on_its_first_frame_at_either_viewport_edge() {
+    use nebula_terminal::term::test::mock_term;
+
+    for (open, close) in [(r"\[", r"\]"), ("$$", "$$")] {
+        let mut term = mock_term(&format!(
+            "a line of ordinary terminal output\r\nprose\r\n{open}\r\nx^2 + \\frac{{1}}{{2}}\r\n{close}\r\ntail\r\nprompt"
+        ));
+        for (origin, lines, first_row, last_row) in [(1, 3, 1, 3), (3, 3, -1, 1), (3, 1, -1, 1)] {
+            term.set_presentation_origin(Some(Line(origin)));
+            let size = test_size(term.columns() as f32, lines as f32);
+            let mut state = TerminalMathState::default();
+            let overlays =
+                scan_visible(&mut state, &term, &size, &[], false, None, Rgb::default(), |_| true);
+
+            assert_eq!(overlays.len(), 1, "{open} at viewport origin {origin}");
+            assert_eq!(overlays[0].source.as_ref(), r"x^2 + \frac{1}{2}");
+            assert_eq!(overlays[0].spans.first().map(|span| span.row), Some(first_row));
+            assert_eq!(overlays[0].spans.last().map(|span| span.row), Some(last_row));
+            let prepared = prepare_overlays(&mut state, &overlays, &size, TEST_FONT_PX, 1.0);
+            let plan = plan_overlay_draw(
+                &mut state,
+                &overlays[0],
+                prepared[0].as_ref().expect("the full formula must fit"),
+                &size,
+                1.0,
+            )
+            .expect("a visible portion of the formula must remain paintable");
+            if first_row < 0 {
+                assert_eq!(plan.clip_top, 0.0);
+            }
+            if last_row >= lines {
+                assert_eq!(plan.clip_bottom, size.height());
+            }
+        }
+    }
+}
+
+#[test]
 fn streamed_display_formula_completes_after_opening_scrolls_into_history() {
+    use nebula_terminal::event::VoidListener;
+    use nebula_terminal::event_loop::StreamProcessor;
+    use nebula_terminal::term::test::mock_term;
+
+    let mut term = mock_term(&format!("{}\r\n\r\n\r\n", " ".repeat(48)));
+    let size = test_size(term.columns() as f32, term.screen_lines() as f32);
     let mut state = TerminalMathState::default();
-    let opening = grid_at(
-        &[
-            "$$                      ",
-            r"\begin{aligned}         ",
-            r"f(x) &= x^2 \\          ",
-            "h(x) &= x^3            ",
-        ],
-        40,
-        0,
+    let mut stream = StreamProcessor::default();
+    stream.feed(
+        &mut term,
+        &VoidListener,
+        b"$$\r\n\\begin{aligned}\r\nf(x) &= x^2 \\\\\r\nh(x) &= x^3",
     );
-    state.synchronize_grid(&opening);
-    assert!(state.scan_visible_grid(&opening, None).is_none());
+    let before = scan_visible(&mut state, &term, &size, &[], false, None, Rgb::default(), |_| true);
+    assert!(before.is_empty());
 
-    let visible_tail = grid_at(
-        &[
-            r"g(x) &= x+1            ",
-            r"\end{aligned}           ",
-            "$$                      ",
-            "tail                    ",
-        ],
-        44,
-        0,
-    );
-    state.synchronize_grid(&visible_tail);
-    let history_anchor = state
-        .scan_visible_grid(&visible_tail, None)
-        .expect("closing delimiter requests the pending opening from history");
-    assert_eq!(history_anchor, FormulaAnchor { row: 40, column: 0 });
-
-    let history = grid_at(
-        &[
-            "$$                      ",
-            r"\begin{aligned}         ",
-            r"f(x) &= x^2 \\          ",
-            "h(x) &= x^3            ",
-            "g(x) &= x+1            ",
-            r"\end{aligned}           ",
-            "$$                      ",
-            "tail                    ",
-        ],
-        40,
-        0,
-    );
-    assert!(state.complete_pending_from_history(&history));
-
-    let overlays = state.visible_overlays(&visible_tail);
-    assert_eq!(overlays.len(), 1);
-    assert!(overlays[0].source.contains("f(x)"));
-    assert_eq!(overlays[0].spans.first().map(|span| span.row), Some(-4));
-    assert_eq!(overlays[0].spans.last().map(|span| span.row), Some(2));
+    stream.feed(&mut term, &VoidListener, b"\r\n\\end{aligned}\r\n$$\r\nprompt");
+    assert_eq!(term.grid().history_size(), 3);
+    let after = scan_visible(&mut state, &term, &size, &[], false, None, Rgb::default(), |_| true);
+    assert_eq!(after.len(), 1);
+    assert!(after[0].source.contains("f(x)"));
+    assert_eq!(after[0].spans.first().map(|span| span.row), Some(-3));
+    assert_eq!(after[0].spans.last().map(|span| span.row), Some(2));
 }
 
 #[test]
@@ -1137,31 +1051,23 @@ fn tui_redraw_blank_interim_frame_keeps_the_persisted_formula() {
 }
 
 #[test]
-fn orphan_closing_delimiter_recovers_the_formula_from_history() {
+fn clipped_closer_does_not_consume_the_next_display_formula() {
+    use nebula_terminal::term::test::mock_term;
+
+    let mut term = mock_term(
+        "ordinary terminal output\r\n$$\r\nx^2\r\n$$\r\ny^2 + z^2\r\n$$\r\na^2 + b^2\r\n$$\r\nprompt",
+    );
+    term.set_presentation_origin(Some(Line(3)));
+    let size = test_size(term.columns() as f32, 5.0);
     let mut state = TerminalMathState::default();
-    // Viewport starts below the formula opener: only the closing `$$` is
-    // visible (e.g. the persisted copy was evicted by a redraw glitch).
-    let visible = grid_at(&["$$   ", "tail "], 45, 0);
-    state.synchronize_grid(&visible);
-    assert!(state.scan_visible_grid(&visible, None).is_none());
-
-    let anchor = state
-        .scan_visible_grid(&visible, None)
-        .expect("stable orphan delimiter requests one history pass");
-    assert_eq!(anchor, FormulaAnchor { row: 45, column: 0 });
-
-    let history = grid_at(&["$$   ", "x^2  ", "$$   ", "tail "], 43, 0);
-    assert!(state.complete_pending_from_history(&history));
-
-    let overlays = state.visible_overlays(&visible);
-    assert_eq!(overlays.len(), 1);
-    assert_eq!(overlays[0].source.as_ref(), "x^2");
-    assert_eq!(overlays[0].spans.first().map(|span| span.row), Some(-2));
-
-    // The attempt is consumed: the same orphan never re-triggers, even
-    // though the scanner keeps reporting it as unmatched every frame.
-    assert!(state.scan_visible_grid(&visible, None).is_none());
-    assert!(state.scan_visible_grid(&visible, None).is_none());
+    for _ in 0..2 {
+        let overlays =
+            scan_visible(&mut state, &term, &size, &[], false, None, Rgb::default(), |_| true);
+        let sources: Vec<_> = overlays.iter().map(|overlay| overlay.source.as_ref()).collect();
+        assert_eq!(sources, ["x^2", "a^2 + b^2"]);
+        assert_eq!(overlays[0].spans.last().map(|span| span.row), Some(0));
+        assert_eq!(overlays[1].spans.first().map(|span| span.row), Some(2));
+    }
 }
 
 #[test]
@@ -1693,4 +1599,101 @@ fn measure_scan_and_compile_cost() {
             source.chars().take(28).map(|c| if c == '\n' { ' ' } else { c }).collect();
         println!("compile {head:<30} {per_compile:?} cold (cache hit is a map lookup)");
     }
+}
+
+#[test]
+fn image_projection_preserves_erased_tiles_row_offsets_and_clipping() {
+    use nebula_terminal::inline_image::ImageRun;
+    let projection = LineProjection {
+        spans: vec![ProjectionSpan {
+            source_index: 0,
+            row: 0,
+            source_start: 0,
+            source_end: 6,
+            visual_cells: 4,
+            reflow_limit: None,
+            reflow_content_end: None,
+            shift_before: 0,
+            shift_after: -2,
+        }],
+    };
+    let runs = [
+        ImageRun {
+            id: 1,
+            row: 0,
+            column: 6,
+            source_row: 0,
+            source_column: 0,
+            columns: 1,
+            placement: None,
+        },
+        ImageRun {
+            id: 1,
+            row: 0,
+            column: 8,
+            source_row: 0,
+            source_column: 2,
+            columns: 2,
+            placement: None,
+        },
+        ImageRun {
+            id: 1,
+            row: 1,
+            column: 6,
+            source_row: 1,
+            source_column: 0,
+            columns: 4,
+            placement: None,
+        },
+    ];
+    let projected = projection.project_image_runs(&runs, 9);
+    let geometry: Vec<_> = projected
+        .iter()
+        .map(|r| (r.row, r.column, r.source_row, r.source_column, r.columns))
+        .collect();
+    assert_eq!(geometry, [(0, 4, 0, 0, 1), (0, 6, 0, 2, 2), (1, 6, 1, 0, 3)]);
+    // Pointer and selection inverse mapping agrees with the image's source grid.
+    assert_eq!(
+        projection.source_from_visual(Point::new(0, Column(4)), Side::Left),
+        (Point::new(0, Column(6)), Side::Left)
+    );
+    assert_eq!(
+        projection.source_from_visual(Point::new(0, Column(8)), Side::Left),
+        (Point::new(0, Column(10)), Side::Left)
+    );
+    // No formula (including a failed rasterization) restores original columns.
+    let restored = LineProjection::default().project_image_runs(&runs, 20);
+    assert_eq!(restored.iter().map(|r| r.column).collect::<Vec<_>>(), [6, 8, 6]);
+}
+
+#[test]
+fn expanded_formula_clips_image_without_changing_texture_origin() {
+    use nebula_terminal::inline_image::ImageRun;
+    let projection = LineProjection {
+        spans: vec![ProjectionSpan {
+            source_index: 0,
+            row: 0,
+            source_start: 0,
+            source_end: 3,
+            visual_cells: 6,
+            reflow_limit: None,
+            reflow_content_end: None,
+            shift_before: 0,
+            shift_after: 3,
+        }],
+    };
+    let runs = [ImageRun {
+        id: 1,
+        row: 0,
+        column: 4,
+        source_row: 2,
+        source_column: 2,
+        columns: 4,
+        placement: None,
+    }];
+    let projected = projection.project_image_runs(&runs, 9);
+    assert_eq!(projected.len(), 1);
+    let r = &projected[0];
+    assert_eq!((r.column, r.source_row, r.source_column, r.columns), (7, 2, 2, 2));
+    assert!(projection.project_image_runs(&runs, 7).is_empty());
 }

@@ -145,12 +145,12 @@ fn theme_sample_values(colors: ThemeSampleColors, token: bool, compact: bool) ->
             .h(px(if compact { 68.0 } else { 76.0 }))
             .px(px(8.0))
             .py(px(7.0))
-            .rounded(px(3.0))
+            .rounded(px(6.0))
             .border_1()
             .border_color(ink.opacity(0.10))
             .bg(background)
             .font(crate::font_install::gpui_font_with_fallbacks(
-                "Maple Mono Normal NF CN, Cascadia Code, Consolas, monospace",
+                crate::font_install::SYSTEM_MONO_FONT_FAMILY,
             ))
             .text_size(px(if compact { 9.5 } else { 10.0 }))
             .line_height(gpui::relative(1.5))
@@ -372,12 +372,12 @@ impl SettingsPane {
                     v_flex().w_full().p(px(if compact { 6.0 } else { 8.0 })).child(sample).child(
                         h_flex()
                             .mt(px(8.0))
+                            .px(px(2.0))
                             .justify_between()
                             .gap(px(3.0))
-                            .text_size(px(if compact { 10.0 } else { 11.5 }))
+                            .text_size(px(if compact { 10.5 } else { 12.0 }))
                             .text_color(colors.ink)
-                            .font_medium()
-                            .when(selected, |caption| caption.font_semibold())
+                            .font_weight(gpui::FontWeight::NORMAL)
                             .child(div().truncate().child(picker.choice_label(choice, language)))
                             .child(if selected {
                                 Icon::new(IconName::Check)
@@ -422,11 +422,15 @@ impl SettingsPane {
                     .child(language.format(Message::ThemeEditorLibraryError, &[("error", error)]))
             })
         };
-        let grid_column = v_flex()
-            .w(px(grid_width))
-            .gap(px(8.0))
-            .when_some(picker_status, |column, status| column.child(status))
-            .child(grid);
+        let grid_column = if picker.filter == super::theme_community::COMMUNITY_FILTER {
+            self.community_list(grid_width, compact, cx)
+        } else {
+            v_flex()
+                .w(px(grid_width))
+                .gap(px(8.0))
+                .when_some(picker_status, |column, status| column.child(status))
+                .child(grid)
+        };
         let (is_light, original_foreground, preview) = match draft {
             AppearanceSelection::Theme(name) => (
                 chrome_theme(name).palette().is_light,

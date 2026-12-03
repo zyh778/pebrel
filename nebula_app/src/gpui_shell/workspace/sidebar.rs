@@ -1,89 +1,30 @@
+use super::sidebar_groups::SidebarTabRow;
 use super::*;
 use crate::gpui_shell::widgets::toolbar_button;
 use crate::i18n::Message;
 
-/// 左栏标签分区的临时折叠状态。
-#[derive(Default)]
-pub(super) struct SidebarSections {
-    /// 只折叠 TABS 分区，不改变整个左栏的开关。
-    pub(super) tabs_collapsed: bool,
-    /// 每台主机的标签组独立折叠；键使用已冻结的会话身份，不随当前焦点漂移。
-    pub(super) host_collapsed: HashMap<TabHostGroup, bool>,
-}
-
-/// 侧栏标签的主机身份。所有本地终端和应用内文档归入本机组，SSH 按目的地分组。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum TabHostGroup {
-    Local,
-    Ssh(String),
-}
-
-impl TabHostGroup {
-    /// 生成组标题；SSH 目的地本身也是连接启动时用户确认过的主机身份。
-    fn label(&self, language: crate::i18n::UiLanguage) -> SharedString {
-        match self {
-            Self::Local => language.text(crate::i18n::Message::WorkspaceLocalHost).into(),
-            Self::Ssh(destination) => destination.clone().into(),
-        }
-    }
-}
-
-/// 按首次出现顺序聚合主机身份，供侧栏布局和纯单测共用。
-fn group_host_indices(
-    hosts: impl IntoIterator<Item = TabHostGroup>,
-) -> Vec<(TabHostGroup, Vec<usize>)> {
-    let mut groups: Vec<(TabHostGroup, Vec<usize>)> = Vec::new();
-    for (ix, host) in hosts.into_iter().enumerate() {
-        if let Some((_, tabs)) = groups.iter_mut().find(|(candidate, _)| *candidate == host) {
-            tabs.push(ix);
-        } else {
-            groups.push((host, vec![ix]));
-        }
-    }
-    groups
-}
-
-/// 标签栏实际绘制的行，包含主机组标题和组内标签。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum SidebarTabRow {
-    Group { host: TabHostGroup, count: usize },
-    Tab(usize),
-}
-
-/// 折叠箭头的固定布局槽。图标是 SVG，不应借任一字体的 advance 决定留白。
-const TABS_DISCLOSURE_SLOT_W: f32 = 24.0;
-
-/// `SidebarActivity::WaitingInput` / `Attention` 共用的字位：Nerd Font
-/// `nf-fa-hand_paper_o`（开掌）。已核对打包字体
-/// `assets/fonts/MapleMonoNormal-NF-CN-Regular.ttf` 的 cmap 覆盖这个码位；换字体
-/// 前先核，否则会掉成豆腐块。
-const WAITING_INPUT_GLYPH: &str = "\u{f256}";
+/// 状态图形与 hover 关闭按钮共用的方形槽，中心不随图形宽度改变。
+const TAB_STATUS_ICON_SIDE: f32 = 24.0;
+const SIDEBAR_TAB_LEADING_INSET: f32 = 12.0;
+const SIDEBAR_TAB_TRAILING_INSET: f32 = 6.0;
+const SIDEBAR_TAB_CLOSE_SIDE: f32 = 22.0;
+const TAB_STATUS_SYMBOL_PX: f32 = 14.0;
 
 /// 侧栏新建入口的生产命中区；鼠标测试直接复用，避免只验证一个近似按钮。
 pub(super) fn sidebar_new_tab_control(
     header_group: SharedString,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    sidebar_new_tab_control_with_id("sidebar-new-tab".into(), header_group, on_click)
-}
-
-/// 主机组各自拥有独立的加号元素身份，避免 GPUI 把多个组的按钮状态合并。
-fn sidebar_new_tab_control_with_id(
-    id: SharedString,
-    header_group: SharedString,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
     h_flex()
-        .id(id)
-        .size(px(SIDEBAR_PLUS_SIZE))
+        .id("sidebar-new-tab")
+        .size(px(SIDEBAR_HEADER_ACTION))
         .flex_shrink_0()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .invisible()
         .group_hover(header_group, |button| button.visible())
-        // 标题整行也可点击折叠；必须在按下阶段截断，不能等 Click
-        // 才处理，否则父行已经收到同一次起手。
+        // Header controls own the entire gesture, including mouse-down.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
 }
@@ -111,194 +52,37 @@ pub(super) fn resting_activity(
     }
 }
 
+fn sidebar_status_slot() -> gpui::Div {
+    h_flex()
+        .relative()
+        .h_full()
+        .min_w(px(SIDEBAR_TAB_CLOSE_SIDE))
+        .max_w(px(TAB_STATUS_SLOT_W))
+        .flex_shrink_0()
+        .justify_end()
+}
+
+/// The activity and close glyphs share the center of the close hit target.
+/// Shell labels use the natural width and trailing edge of the outer slot.
+fn sidebar_status_glyph_lane() -> gpui::Div {
+    h_flex()
+        .absolute()
+        .right_0()
+        .top_0()
+        .bottom_0()
+        .w(px(SIDEBAR_TAB_CLOSE_SIDE))
+        .justify_center()
+        .items_center()
+}
+
 impl NebulaWorkspace {
-    /// 从 Tab 元数据读取稳定主机身份；恢复旧快照时缺少 launch 的标签诚实归入本机。
-    pub(super) fn tab_host_group(&self, ix: usize) -> TabHostGroup {
-        match self.meta(ix).launch {
-            Some(crate::session::LaunchSession::Ssh { host }) => TabHostGroup::Ssh(host),
-            _ => TabHostGroup::Local,
-        }
-    }
-
-    /// 将标签按主机分组，组顺序按首次出现顺序，组内保留用户现有顺序。
-    pub(super) fn tab_groups(&self) -> Vec<(TabHostGroup, Vec<usize>)> {
-        group_host_indices((0..self.tabs.len()).map(|ix| self.tab_host_group(ix)))
-    }
-
-    /// 把主机标题与组内标签展平成滚动列表；顶层 TABS 折叠仍由既有状态控制。
-    pub(super) fn sidebar_tab_rows(&self) -> Vec<SidebarTabRow> {
-        let mut rows = Vec::new();
-        for (host, tabs) in self.tab_groups() {
-            let collapsed =
-                self.sidebar_sections.host_collapsed.get(&host).copied().unwrap_or(false);
-            rows.push(SidebarTabRow::Group { host, count: tabs.len() });
-            if !collapsed {
-                rows.extend(tabs.into_iter().map(SidebarTabRow::Tab));
-            }
-        }
-        rows
-    }
-
-    /// 当前标签在分组滚动列表中的位置，用于激活、拖拽和滚动窗口保持一致。
-    pub(super) fn sidebar_tab_row_index(&self, tab_ix: usize) -> Option<usize> {
-        self.sidebar_tab_rows()
-            .iter()
-            .position(|row| matches!(row, SidebarTabRow::Tab(ix) if *ix == tab_ix))
-    }
-
-    /// 将拖拽落点映射到最近的真实标签行；组标题本身不成为排序目标。
-    pub(super) fn sidebar_tab_at_row(&self, row_ix: usize) -> Option<usize> {
-        self.sidebar_tab_rows()
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, row)| match row {
-                SidebarTabRow::Tab(tab_ix) => Some((ix.abs_diff(row_ix), *tab_ix)),
-                SidebarTabRow::Group { .. } => None,
-            })
-            .min_by_key(|(distance, _)| *distance)
-            .map(|(_, tab_ix)| tab_ix)
-    }
-
-    /// 切换单个主机组，并让菜单/滚动布局在下一帧重新取量。
-    fn toggle_tab_group(&mut self, host: TabHostGroup, cx: &mut Context<Self>) {
-        let collapsed = self.sidebar_sections.host_collapsed.entry(host).or_default();
-        *collapsed = !*collapsed;
-        self.tab_menu = None;
-        self.clamp_tabs_scroll();
-        cx.notify();
-    }
-
-    /// 组内加号始终创建当前主机的终端，不继承另一个主机的聚焦 Tab。
-    fn add_terminal_for_group(
-        &mut self,
-        host: TabHostGroup,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match host {
-            TabHostGroup::Ssh(destination) => {
-                let cwd = self
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(ix, _)| {
-                        self.tab_host_group(*ix) == TabHostGroup::Ssh(destination.clone())
-                    })
-                    .find_map(|(_, tab)| tab.focused_view())
-                    .and_then(|view| view.read(cx).remote_cwd());
-                self.add_ssh_terminal_at(destination, cwd, window, cx);
-            },
-            TabHostGroup::Local => {
-                let cwd = Self::startup_directory().or_else(|| {
-                    self.tabs
-                        .iter()
-                        .enumerate()
-                        .filter(|(ix, _)| self.tab_host_group(*ix) == TabHostGroup::Local)
-                        .find_map(|(_, tab)| tab.focused_view())
-                        .and_then(|view| view.read(cx).local_cwd())
-                });
-                let launch = shell_launch::configured_local_launch(cx);
-                self.add_terminal_with(launch, cwd, None, window, cx);
-            },
-        }
-    }
-
-    /// 组标题的加号使用独立元素 id，避免多个主机组共享同一个 GPUI 元素状态。
-    fn render_tab_group_header(
-        &self,
-        row_ix: usize,
-        host: TabHostGroup,
-        count: usize,
-        row_w: f32,
-        row_height: f32,
-        label_px: f32,
-        chrome_family: SharedString,
-        muted: gpui::Hsla,
-        faint: gpui::Hsla,
-        hover_bg: gpui::Hsla,
-        muted_fill: gpui::Hsla,
-        foreground: gpui::Hsla,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let collapsed = self.sidebar_sections.host_collapsed.get(&host).copied().unwrap_or(false);
-        let hover_group: SharedString = format!("sidebar-tab-group-hover-{row_ix}").into();
-        let toggle_host = host.clone();
-        let add_host = host.clone();
-        let language = crate::gpui_shell::config::ui_language(cx);
-        let host_label = host.label(language);
-        let count: SharedString = count.to_string().into();
-        h_flex()
-            .id(("sidebar-tab-group", row_ix))
-            .debug_selector(move || format!("sidebar-tab-group-{row_ix}"))
-            .group(hover_group.clone())
-            .w(px(row_w))
-            .h(px(row_height))
-            .px_2()
-            .items_center()
-            .cursor_pointer()
-            .text_color(muted)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_tab_group(toggle_host.clone(), cx);
-            }))
-            .child(
-                Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
-                    .xsmall()
-                    .text_color(muted),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .font_family(chrome_family.clone())
-                    .text_size(px(label_px * SIDEBAR_TAG_SCALE))
-                    .child(host_label),
-            )
-            .child(
-                h_flex()
-                    .h(px((label_px * 1.12 * SIDEBAR_TAG_SCALE * 1.18).max(11.0)))
-                    .min_w(px(label_px * 0.62 + 8.0))
-                    .px_2()
-                    .justify_center()
-                    .items_center()
-                    .rounded_full()
-                    .bg(muted_fill)
-                    .text_size(px(label_px * SIDEBAR_TAG_SCALE))
-                    .text_color(faint)
-                    .child(count),
-            )
-            .child(
-                sidebar_new_tab_control_with_id(
-                    format!("sidebar-tab-group-new-{row_ix}").into(),
-                    hover_group,
-                    cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.add_terminal_for_group(add_host.clone(), window, cx);
-                    }),
-                )
-                .debug_selector(move || format!("sidebar-tab-group-new-{row_ix}"))
-                .rounded_md()
-                .text_color(muted)
-                .hover(|button| button.bg(hover_bg).text_color(foreground))
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(
-                        language.text(crate::i18n::Message::WorkspaceNewTerminalForHost),
-                    )
-                    .build(window, cx)
-                })
-                .child(Icon::new(IconName::Plus).with_size(px(SIDEBAR_HEADER_ICON))),
-            )
-            .into_any_element()
-    }
-
     pub(super) fn shell_status_label(
         tag: SharedString,
         family: SharedString,
         size_px: f32,
         color: gpui::Hsla,
     ) -> gpui::Div {
-        // As in 1.7, short labels keep their intrinsic width and align right in
-        // the status row. Only a long label is clipped to the available space.
+        // Keep short labels intrinsic and truncate long labels inside their lane.
         div()
             .max_w_full()
             .min_w_0()
@@ -311,196 +95,220 @@ impl NebulaWorkspace {
     }
 
     pub(super) fn tab_status_slot(width: f32) -> gpui::Div {
-        // Nerd Font ink can extend beyond its advance. Keep the 1.7 slot
-        // unclipped; the enclosing tab still clips at its own outer boundary.
         div().relative().w(px(width)).h_full().flex_shrink_0()
     }
 
-    /// Reserve the shaped shell label's width, capped to leave room for the title.
-    pub(super) fn shell_status_width(
-        window: &Window,
-        tag: Option<&SharedString>,
-        family: &SharedString,
-        size_px: f32,
-        minimum: f32,
-        maximum: f32,
-    ) -> f32 {
-        let Some(tag) = tag else { return minimum };
-        let line = window.text_system().shape_line(
-            tag.clone(),
-            px(size_px),
-            &[gpui::TextRun {
-                len: tag.len(),
-                font: gpui::font(family.clone()),
-                color: gpui::Hsla::default(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }],
-            None,
-        );
-        f32::from(line.width).ceil().clamp(minimum, maximum.max(minimum))
+    pub(super) fn tab_status_icon(icon: impl IntoElement) -> gpui::Div {
+        h_flex()
+            .size(px(TAB_STATUS_ICON_SIDE))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .child(icon)
     }
 
-    /// 旧壳 `icons::push_spinner` 的 canvas 复刻：暗轨道 + 绕行亮弧（占
-    /// 整圈 1/3），半径 5.5、笔画 0.30r，中性灰（spinner 表达「还在跑」，
-    /// 不抢品牌色）。phase 由 render 侧的帧循环推进。
-    pub(super) fn spinner(phase: f32, track: gpui::Rgba, head: gpui::Rgba) -> impl IntoElement {
+    pub(super) fn tab_status_lane() -> gpui::Div {
+        h_flex().absolute().inset_0().justify_center().items_center()
+    }
+
+    pub(super) fn tab_activity_badge(
+        &self,
+        activity: SidebarActivity,
+        active: bool,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let theme = cx.theme();
+        let symbol = |name, color| {
+            Icon::new(name).size(px(TAB_STATUS_SYMBOL_PX)).text_color(color).into_any_element()
+        };
+        Some(match activity {
+            SidebarActivity::Idle => return None,
+            SidebarActivity::Running => {
+                let (track, head) = crate::gpui_shell::theme::sidebar_spinner_colors(cx, active);
+                Self::spinner(self.spinner_phase, track, head, cx.weak_entity()).into_any_element()
+            },
+            SidebarActivity::Paused => symbol(IconName::Pause, theme.warning),
+            SidebarActivity::Done => {
+                div().size(px(7.0)).rounded_full().bg(theme.primary).into_any_element()
+            },
+            SidebarActivity::Completed => symbol(IconName::Check, theme.success),
+            SidebarActivity::CommandFailed => symbol(IconName::TriangleAlert, theme.danger),
+            SidebarActivity::WaitingInput => {
+                Self::waiting_hand(13.0, theme.primary).into_any_element()
+            },
+            SidebarActivity::Attention => {
+                Self::waiting_hand(13.0, theme.warning).into_any_element()
+            },
+            SidebarActivity::Failed => symbol(IconName::CircleX, theme.danger),
+        })
+    }
+
+    /// 静态细轨道加 30% 的旋转弧。SVG 的缓存身份只含路径和像素尺寸，
+    /// 每帧复用 alpha mask，仅更新矩阵；不重新生成路径或逐点混色。
+    pub(super) fn spinner(
+        phase: f32,
+        track: gpui::Rgba,
+        head: gpui::Rgba,
+        workspace: gpui::WeakEntity<Self>,
+    ) -> impl IntoElement {
         canvas(
-            move |_, _, _| {},
-            move |bounds, _, window, _| {
-                let ox = f32::from(bounds.origin.x);
-                let oy = f32::from(bounds.origin.y);
-                let side = f32::from(bounds.size.width);
-                let (cx, cy) = (ox + side * 0.5, oy + side * 0.5);
-                let radius = 5.5_f32;
-                let stroke = (radius * 0.30).max(1.0);
-                // 点铺在轨道中线上：外缘正好落在 radius 上。
-                let mid = radius - stroke * 0.5;
-                // 与旧壳 `push_spinner` 完全同式：相邻圆点约重叠 50%，既不
-                // 留珠链缝，也不以过密叠加制造额外模糊。
-                let steps =
-                    ((mid * std::f32::consts::TAU / (stroke * 0.5)).ceil() as usize).clamp(24, 96);
-                const ARC: f32 = 0.34;
-                for step in 0..steps {
-                    let at = step as f32 / steps as f32;
-                    let angle = at * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-                    let behind = (phase - at).rem_euclid(1.0);
-                    let t = (1.0 - behind / ARC).clamp(0.0, 1.0);
-                    // 旧壳在 RGB 域插值，不在 HSL 域绕色相；两端均已预合成
-                    // 为不透明色，圆点相交处不会积累 alpha。
-                    let mix = |a: f32, b: f32| a + (b - a) * t;
-                    let c: gpui::Hsla = gpui::Rgba {
-                        r: mix(track.r, head.r),
-                        g: mix(track.g, head.g),
-                        b: mix(track.b, head.b),
-                        a: 1.0,
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                // 两处 status 容器的 hover 都用 invisible()：GPUI 的 Hidden
+                // 分支跳过子元素 paint，根本不会走到这里。折叠/滚动则由
+                // 当前 content mask 裁定；不要改成仍会调用 paint 的 opacity(0)。
+                if bounds.intersect(&window.content_mask().bounds).is_empty() {
+                    return;
+                }
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.spinner_visible.set(true);
+                    workspace.arm_activity_spinner_frame(window, cx);
+                });
+                // SVG mask 按宽度等比栅格化；吸附后仍须保持物理像素正方形，
+                // 否则 16×17 的边界会让实际 sprite 中心与旋转中心错开。
+                let side = window.pixel_snap(bounds.size.width.min(bounds.size.height));
+                let origin =
+                    window.pixel_snap_point(bounds.center() - gpui::point(side / 2.0, side / 2.0));
+                let bounds = Bounds::new(origin, size(side, side));
+                let center = bounds.center();
+                let scale = window.scale_factor();
+                let transform = gpui::TransformationMatrix::unit()
+                    .translate(center.scale(scale))
+                    .rotate(gpui::radians(phase * std::f32::consts::TAU))
+                    .translate(center.scale(-scale));
+                for (path, matrix, color) in [
+                    ("icons/nebula-spinner-track.svg", gpui::TransformationMatrix::unit(), track),
+                    ("icons/nebula-spinner-arc.svg", transform, head),
+                ] {
+                    if let Err(error) =
+                        window.paint_svg(bounds, path.into(), None, matrix, color.into(), cx)
+                    {
+                        log::warn!("cannot draw activity spinner: {error}");
                     }
-                    .into();
-                    let x0 = cx + mid * angle.cos() - stroke * 0.5;
-                    let y0 = cy + mid * angle.sin() - stroke * 0.5;
-                    // 旧壳不对组成圆环的每个点单独做像素吸附。圆周点本来就落
-                    // 在连续坐标上，强制取整会让相邻点忽近忽远、半径跳变，低
-                    // DPI 下尤其容易显成锯齿珠链；交给 GPUI 统一抗锯齿才与
-                    // `icons::push_spinner` 的几何一致。
-                    window.paint_quad(
-                        gpui::fill(
-                            Bounds::new(gpui::point(px(x0), px(y0)), size(px(stroke), px(stroke))),
-                            c,
-                        )
-                        .corner_radii(px(stroke * 0.5)),
-                    );
                 }
             },
         )
-        .size(px(11.0))
+        .size(px(12.0))
     }
 
-    /// 「有人在等你动手」的徽章：使用 Nerd Font 开掌 `nf-fa-hand_paper_o`
-    /// （U+F256）。`WaitingInput`（命令停在交互提示）与 `Attention`（agent 卡在
-    /// 授权/提问）共用这一个形状，因为它们要求用户做的事是同一件。
-    ///
-    /// 用**字体字形**而不是旧壳 `display::ui::icons::push_hand`：那一版是手推
-    /// quad、五指靠挖空撑形，小尺寸下指缝糊成一团读不出「手」，用户 08-02 判掉
-    /// 了（`display/chrome.rs` 里那段注释和被注掉的调用还留着）。这个码位在打包
-    /// 字体 `MapleMonoNormal-NF-CN-Regular.ttf` 里是字体设计师画的描边轮廓，
-    /// 指缝属于轮廓本身、有正经笔重，缩到徽章尺寸不塌——和被否掉的那版不是同
-    /// 一种东西。
-    ///
-    /// 形状表达语义、颜色表达严重度：停在 `[y/n]` 是常态，取 `primary`；agent
-    /// 卡在授权上会把整个回合堵住，取 `warning`。警示形状（⚠ 三角）留给失败，
-    /// 不能拿去表示「问你一句」。
-    pub(super) fn waiting_hand(
-        family: SharedString,
-        size_px: f32,
-        color: gpui::Hsla,
-    ) -> impl IntoElement {
-        div()
-            .font_family(family)
-            .text_size(px(size_px))
-            .font_weight(FontWeight::NORMAL)
+    /// 保留打包字体 U+F256 的开掌轮廓，用其墨迹边界居中。
+    /// 原字形宽 866 units、advance 600；按文字排版会向右溢出且受基线影响。
+    /// 等输入与授权/提问共用手掌，颜色继续表达严重度。
+    pub(super) fn waiting_hand(size_px: f32, color: gpui::Hsla) -> impl IntoElement {
+        gpui::svg()
+            .path("icons/nebula-waiting-hand.svg")
+            .size(px(size_px))
+            .flex_shrink_0()
             .text_color(color)
-            .child(WAITING_INPUT_GLYPH)
     }
 
-    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let header_group: SharedString = "sidebar-tabs-header-hover".into();
+        let grouping_control = self.sidebar_group_control(header_group.clone(), cx);
         let row_height = tab_scroll::tab_row_height(self.density);
         let row_pitch = self.tab_row_pitch();
         // 复制主题快照，允许下面的组标题回调独立借用 `cx` 创建交互监听。
         let theme = cx.theme().clone();
         let muted = theme.muted_foreground;
-        // 数量 chip 数字：旧壳独用 ink_faint（比 ink_dim 再暗一档），chip 背
-        // 景 surface 洗色不变——数字不该和标题抢层级。
         let faint = crate::gpui_shell::theme::faint_ink(cx);
-        let active_bg = theme.sidebar_accent;
-        let active_fg = theme.sidebar_accent_foreground;
+        // 选中 tab 与内容板同材质地浮起（浮起底 + 极淡环线与投影），读作
+        // “它就是右边那块”；不再用强调色水洗。
+        let active_bg = crate::gpui_shell::theme::raised_fill(cx);
+        let active_shadow = crate::gpui_shell::theme::raised_shadow(cx);
+        let glass = crate::gpui_shell::theme::selection_glass(cx);
+        let (active_fg, idle_title, shell_ink) = crate::gpui_shell::theme::tab_text_colors(cx);
         let hover_bg = theme.list_hover;
         let dark = theme.is_dark();
-        // 路径标签沿用稳定的等宽字体；程序图标是 Nerd Font 字位，固定走随
-        // 安装包提供的 Maple。字号由独立的界面字号设置控制。
+        // 标题使用界面字体，状态短标保留等宽字体。
         let settings = cx.try_global::<crate::gpui_shell::config::Settings>();
         let tab_close_visible = settings.map(|settings| settings.tab_close_visible).unwrap_or(true);
         let tab_reveal = settings
             .map(|settings| settings.tab_reveal)
             .unwrap_or(nebula_settings::TabRevealName::Slide);
-        let chrome_family = theme.mono_font_family.clone();
-        let symbol_family: SharedString = crate::font_install::REQUIRED_FONT_FAMILY.into();
-        // 界面字号独立于终端缩放。
+        let chrome_family = theme.font_family.clone();
+        let metadata_family = theme.mono_font_family.clone();
+        // Preserve the prototype's type hierarchy when the UI font size changes.
+        let ui_scale = f32::from(theme.font_size) / 14.0;
         let label_px = settings.map(|settings| settings.ui_font_size_px).unwrap_or(15.0);
+        let tag_px = 11.0 * ui_scale;
 
+        let rows = self.sidebar_tab_rows(cx);
+        let language = crate::gpui_shell::config::ui_language(cx);
         // 受约束拖拽的渲染参数：激活后被拖行骑指针位移，落点槽位由位移换算。
-        let drag =
-            self.tab_drag.as_ref().filter(|d| d.active && d.axis == TabDragAxis::Vertical).map(
-                |d| {
-                    (
-                        self.sidebar_tab_row_index(d.source).unwrap_or(d.source),
-                        self.sidebar_tab_row_index(self.drag_slot(d, self.tabs.len()))
-                            .unwrap_or(d.source),
-                        d.offset,
-                    )
-                },
-            );
-        let items_running = std::cell::Cell::new(false);
+        let drag = self
+            .tab_drag
+            .as_ref()
+            .filter(|d| d.active && d.axis == TabDragAxis::Vertical)
+            .and_then(|d| {
+                let target = Self::sidebar_drag_slot(d, &rows);
+                Some((rows.index_of(d.source)?, rows.index_of(target)?, d.offset))
+            });
 
-        // 折叠只裁剪槽位，不改窗口算法：旧壳 `tabs_avail` 与 `tabs_open`
-        // 分开——折起来时行矩形为零，但可用高度仍按面板剩余算。
-        let (tabs_scroll, tabs_show) = self.tabs_visible_window();
+        let (tabs_scroll, tabs_show) = self.tabs_visible_window(rows.len());
         // 行的确定宽度：侧栏宽 − 侧栏 p_2 两边 − 列表右侧滚动条留白。
         // 与下面 `label_avail` 同一份减法口径，两者不能各算一套。
-        let row_w = (self.sidebar_width - 16.0 - tab_scroll::TAB_SCROLL_GUTTER).max(1.0);
-        let items = self
-            .sidebar_tab_rows()
-            .into_iter()
-            .enumerate()
-            .filter(|(row_ix, _)| tab_scroll::index_visible(*row_ix, tabs_scroll, tabs_show))
-            .map(|(row_ix, row)| {
-                if let SidebarTabRow::Group { host, count } = row {
-                    return self.render_tab_group_header(
-                        row_ix,
-                        host,
-                        count,
-                        row_w,
-                        row_height,
-                        label_px,
-                        chrome_family.clone(),
-                        muted,
-                        faint,
-                        hover_bg,
-                        theme.muted,
-                        theme.foreground,
-                        cx,
-                    );
-                }
-                let SidebarTabRow::Tab(ix) = row else { unreachable!() };
+        // 再左右各让 1px：列表容器 overflow_hidden，选中行的浮起环线贴边会被裁掉。
+        let row_w = (self.sidebar_width - 16.0 - tab_scroll::TAB_SCROLL_GUTTER - 2.0).max(1.0);
+        let items = (tabs_scroll..tabs_scroll + tabs_show)
+            .filter_map(|slot| rows.row(slot).map(|item| (slot, item)))
+            .map(|(slot, item)| {
+                let ix = match item {
+                    SidebarTabRow::Tab(ix) => ix,
+                    SidebarTabRow::Group { group, count, collapsed } => {
+                        let label = group.label(language);
+                        let title = group.directory_path().unwrap_or_else(|| label.clone());
+                        let group_hover: SharedString = format!("sidebar-group-hover-{slot}").into();
+                        let line = || div().flex_1().min_w(px(12.0)).h(px(1.0)).bg(theme.border)
+                            .group_hover(group_hover.clone(), |line| line.bg(muted));
+                        return Button::new(("sidebar-tab-group", slot))
+                            .debug_selector(move || format!("sidebar-tab-group-{slot}"))
+                            .group(group_hover.clone())
+                            .text()
+                            .w(px(row_w))
+                            .h(px(row_height))
+                            .px_0()
+                            .cursor_pointer()
+                            .aria_label(label.clone())
+                            .tooltip(title)
+                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                                this.toggle_sidebar_tab_group(group.clone(), event.modifiers().alt, cx);
+                            }))
+                            .child(h_flex().w_full().px_2().gap_2().items_center()
+                                .child(line())
+                                .child(h_flex().id("sidebar-group-label").min_w_0().gap(px(6.0))
+                                    .text_color(muted)
+                                    .group_hover(group_hover.clone(), |label| label.text_color(active_fg))
+                                    .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
+                                        .size(px(10.0)).flex_shrink_0())
+                                    .child(div().max_w(px(row_w * 0.50)).truncate()
+                                        .font_family(chrome_family.clone())
+                                        .text_size(px(10.5 * ui_scale)).font_weight(FontWeight::SEMIBOLD)
+                                        .child(label))
+                                    .child(div().font_family(metadata_family.clone())
+                                        .text_size(px(10.5 * ui_scale)).text_color(faint)
+                                        .child(count.to_string())))
+                                .child(line()))
+                            .into_any_element();
+                    },
+                    SidebarTabRow::Divider => {
+                        return h_flex()
+                            .id(("sidebar-tab-divider", slot))
+                            .debug_selector(move || format!("sidebar-tab-divider-{slot}"))
+                            .w(px(row_w)).h(px(row_height)).px_2().gap_2().items_center()
+                            .child(div().flex_1().h(px(1.0)).bg(theme.border))
+                            .child(div().font_family(chrome_family.clone())
+                                .text_size(px(10.5 * ui_scale)).font_weight(FontWeight::SEMIBOLD)
+                                .text_color(faint).child(language.text(Message::ChromeTabGroupingDividerLabel)))
+                            .child(div().flex_1().h(px(1.0)).bg(theme.border))
+                            .into_any_element();
+                    },
+                };
                 let active = ix == self.active;
                 let TabPresentation {
                     title,
                     tooltip,
-                    is_settings,
                     activity,
-                    logo_image,
-                    logo_pending,
-                    program_glyph,
+                    icon,
                     shell_tag,
                     color: tab_color,
                     renaming,
@@ -509,99 +317,32 @@ impl NebulaWorkspace {
                     pinned,
                 } = self.tab_presentation(ix, cx, dark);
                 let hover_group: SharedString = format!("sidebar-tab-hover-{ix}").into();
-                let has_program_glyph = program_glyph.is_some();
-                let status_width = Self::shell_status_width(
-                    window,
-                    shell_tag.as_ref(),
-                    &chrome_family,
-                    label_px * SIDEBAR_TAG_SCALE,
-                    TAB_STATUS_SLOT_W,
-                    row_w * 0.45,
-                );
                 let cross_window_drag = self.cross_window_drag_payload(ix, cx);
-                // 用户明确设置过的标签色：行左侧一条竖光条（旧壳 strip，位置与
-                // 尺寸同源：左内缩 4、上下各留 7、宽 2.5）。默认标签不占这层
-                // 视觉层级。
+                // 用户明确设置过的标签色：行左侧一条竖光条（上下各留 7、宽 2.5，
+                // 与旧壳 strip 同源）。默认标签不占这层视觉层级。
+                //
+                // Keep the color strip at the edge and the icon/text inside the row inset.
                 let strip = tab_color.map(|color| gpui::Rgba {
                     r: color.r as f32 / 255.0,
                     g: color.g as f32 / 255.0,
                     b: color.b as f32 / 255.0,
                     a: 1.0,
                 });
-                let status_color = if active { active_fg } else { muted };
-                let resting_status: Option<gpui::AnyElement> = match activity {
-                    SidebarActivity::Running => {
-                        items_running.set(true);
-                        let (track, head) =
-                            crate::gpui_shell::theme::sidebar_spinner_colors(cx, active);
-                        Some(Self::spinner(self.spinner_phase, track, head).into_any_element())
-                    },
-                    SidebarActivity::Paused => Some(
-                        Icon::new(IconName::Pause)
-                            .xsmall()
-                            .text_color(theme.warning)
-                            .into_any_element(),
-                    ),
-                    // 回合完成、等下一条指令：旧壳蓝点语义——不转圈，留一个
-                    // 「有结果没看」的痕迹。
-                    SidebarActivity::Done => Some(
-                        div().size(px(6.0)).rounded_full().bg(theme.primary).into_any_element(),
-                    ),
-                    // 刚完成：先闪一个对勾做确认，`COMPLETION_FLASH` 之后沉降
-                    // 成上面那个圆点（同一件事的两个阶段，不是两种语义）。
-                    SidebarActivity::Completed => Some(
-                        Icon::new(IconName::Check)
-                            .xsmall()
-                            .text_color(theme.success)
-                            .into_any_element(),
-                    ),
-                    // 上一条命令非 0 退出：⚠ 三角就是给失败的，形状本身在所有
-                    // 终端/编辑器里都这么读。pane 级故障用下面的 ✕，两者不同。
-                    SidebarActivity::CommandFailed => Some(
-                        Icon::new(IconName::TriangleAlert)
-                            .xsmall()
-                            .text_color(theme.danger)
-                            .into_any_element(),
-                    ),
-                    // 停在 [y/n]/口令/Press ENTER 上：也要你动手，但这是常态，
-                    // 用 Attention 的警示形状去喊会把真正要紧的那个喊废。
-                    SidebarActivity::WaitingInput => Some(
-                        Self::waiting_hand(symbol_family.clone(), label_px, theme.primary)
-                            .into_any_element(),
-                    ),
-                    // 停在授权/提问上：同样是「有人在等你」，所以跟
-                    // `WaitingInput` 用同一个手掌——形状表达语义。差别走颜色轴：
-                    // 它会把整个回合卡住，值得 warning。⚠ 三角留给失败，拿它表
-                    // 示「问你一句」会跟所有终端/编辑器的既有读法冲突。
-                    SidebarActivity::Attention => Some(
-                        Self::waiting_hand(symbol_family.clone(), label_px, theme.warning)
-                            .into_any_element(),
-                    ),
-                    SidebarActivity::Failed => Some(
-                        Icon::new(IconName::CircleX)
-                            .xsmall()
-                            .text_color(theme.danger)
-                            .into_any_element(),
-                    ),
-                    SidebarActivity::Idle => shell_tag.map(|tag| {
-                        Self::shell_status_label(
-                            tag,
-                            chrome_family.clone(),
-                            label_px * SIDEBAR_TAG_SCALE,
-                            status_color,
-                        )
-                        .into_any_element()
-                    }),
-                };
+                let resting_status = self.tab_activity_badge(activity, active, cx).or_else(|| {
+                    shell_tag.map(|tag| {
+                        Self::shell_status_label(tag, metadata_family.clone(), tag_px, shell_ink)
+                            .into_any_element()
+                    })
+                });
                 // 三类行位移（旧壳 tab_drag_draw_y 的语义）：被拖行骑指针，
                 // 源与落点之间的行向反方向让一个槽位，其余不动。存储顺序在
                 // 拖拽期间不变，释放时一次性提交。
                 let (dragged, shift) = match drag {
-                    Some((src, _, _)) if row_ix == src => (true, 0.0),
-                    Some((src, tgt, _)) if src < tgt && row_ix > src && row_ix <= tgt => {
+                    Some((src, _, _)) if slot == src => (true, 0.0),
+                    Some((src, tgt, _)) if src < tgt && slot > src && slot <= tgt => {
                         (false, -row_pitch)
                     },
-                    Some((src, tgt, _)) if src > tgt && row_ix >= tgt && row_ix < src => {
+                    Some((src, tgt, _)) if src > tgt && slot >= tgt && slot < src => {
                         (false, row_pitch)
                     },
                     _ => (false, 0.0),
@@ -609,7 +350,7 @@ impl NebulaWorkspace {
                 let row = h_flex()
                 .id(("sidebar-tab", ix))
                 .debug_selector(move || format!("sidebar-tab-{ix}"))
-                .when_some(tooltip, |row, text| row.tooltip(move |window, cx| {
+                .when_some(tooltip.filter(|_| self.tab_menu.is_none()), |row, text| row.tooltip(move |window, cx| {
                     tab_presentation::tooltip(text.clone(), window, cx)
                 }))
                 .group(hover_group.clone())
@@ -623,11 +364,13 @@ impl NebulaWorkspace {
                 // （用户 08-19 报的侧栏 tab 宽度乱跳）。双击重命名"看起来正常"
                 // 只是因为 Input 恰好把容器撑满，不是宽度真的对了。
                 .w(px(row_w))
+                .ml(px(1.0))
                 // 内容再宽也不许把行撑开：截断后的标题若比测量值宽一两像素，
                 // 撑开的行会重新引入上面那个症状。
                 .overflow_hidden()
                 .gap_2()
-                .px_2()
+                .pl(px(SIDEBAR_TAB_LEADING_INSET))
+                .pr(px(SIDEBAR_TAB_TRAILING_INSET))
                 .h(px(row_height))
                 .items_center()
                 // 旧壳 pill 圆角 = UI_CORNER_RADIUS_LOGICAL(8)，rounded_md(6)
@@ -637,11 +380,17 @@ impl NebulaWorkspace {
                 // tab chrome 使用终端 Regular face，所有子文本从这里继承常规字重。
                 .font_weight(FontWeight::NORMAL)
                 .cursor_pointer()
-                .when(active, |item| item.bg(active_bg).text_color(active_fg))
-                .when(!active && !dragged, |item| {
-                    item.text_color(muted).hover(|style| style.bg(hover_bg))
+                .when(active, |item| {
+                    if let Some(glass) = glass {
+                        glass.apply(item.text_color(active_fg))
+                    } else {
+                        item.bg(active_bg).shadow(active_shadow.clone()).text_color(active_fg)
+                    }
                 })
-                .when(!active && dragged, |item| item.text_color(muted).bg(hover_bg))
+                .when(!active && !dragged, |item| {
+                    item.text_color(idle_title).hover(|style| style.bg(hover_bg))
+                })
+                .when(!active && dragged, |item| item.text_color(idle_title).bg(hover_bg))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.activate_tab(ix, window, cx);
                 }))
@@ -664,6 +413,7 @@ impl NebulaWorkspace {
                             pitch: row_pitch,
                             offset: 0.0,
                             active: false,
+                            force_tear_out: false,
                             dock: None,
                         });
                     }),
@@ -684,7 +434,7 @@ impl NebulaWorkspace {
                     row.child(
                         div()
                             .absolute()
-                            .left(px(4.0))
+                            .left_0()
                             .top(px(7.0))
                             .w(px(2.5))
                             .h(px(row_height - 14.0))
@@ -706,60 +456,13 @@ impl NebulaWorkspace {
                         cx,
                     ))
                 })
-                // 行首图标的优先级：**先身份、后形态**。AI 品牌图 / 程序字位
-                // 表达「这个 tab 里在跑什么」，它必须跟随聚焦 pane；2×2
-                // 分屏标记只在没有身份可显示时补位。
-                // 反过来（分屏就一律画 grid）会让 claude 分屏之后标签上再也
-                // 看不出跑着 claude——用户 08-23 报的「侧边 tab 不跟随激活
-                // tab 变化」就是这个。数量由尾部胶囊表达，不必和图标抢槽位。
-                .when(is_settings, |row| {
-                    row.child(
-                        div().w(px(TAB_LABEL_ICON_W)).flex_shrink_0().flex().justify_center().child(
-                            Icon::new(IconName::Settings)
-                                .small()
-                                .text_color(if active { active_fg } else { muted }),
-                        ),
-                    )
-                })
-                .when_some(logo_image.clone(), |row, image| {
-                    row.child(
-                        img(image)
-                            .size(px(TAB_LABEL_ICON_SIZE))
-                            .flex_shrink_0()
-                            .object_fit(ObjectFit::Contain),
-                    )
-                })
-                .when_some(program_glyph, |row, glyph| {
-                    row.child(
-                        div()
-                            .w(px(if logo_pending { TAB_LABEL_ICON_SIZE } else { TAB_LABEL_ICON_W }))
-                            .flex_shrink_0()
-                            .font_family(symbol_family.clone())
-                            .text_size(px(label_px))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(if active { active_fg } else { muted })
-                            .child(glyph),
-                    )
-                })
-                .when(
-                    pane_count > 1 && !is_settings && logo_image.is_none() && !has_program_glyph,
-                    |row| {
-                        row.child(
-                            div()
-                                .w(px(TAB_LABEL_ICON_W))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(pane_header::split_glyph(
-                                    label_px * 0.78,
-                                    if active { active_fg } else { muted },
-                                )),
-                        )
-                    },
-                )
+                .child(icon.leading_slot(
+                    format!("sidebar-tab-icon-{ix}").into(),
+                    if active { active_fg } else { muted },
+                    (!active).then(|| (hover_group.clone(), active_fg)),
+                ))
                 // GPUI truncates the actual shaped title within its flex column.
-                .child(match renaming {
+                .child(h_flex().flex_1().min_w_0().h_full().gap_1().child(match renaming {
                     Some(input) => div()
                         .flex_1()
                         .min_w_0()
@@ -781,13 +484,12 @@ impl NebulaWorkspace {
                         )
                         .into_any_element(),
                     None => div()
-                        .flex_1()
+                        .id(("sidebar-tab-title", ix))
+                        .debug_selector(move || format!("sidebar-tab-title-{ix}"))
                         .min_w_0()
                         .font_family(chrome_family.clone())
                         .text_size(px(label_px))
-                        // 标签标题本身使用 Light；活动态只换前景/背景色，
-                        // 不再靠更粗字重强调，避免选中行看起来突然加粗。
-                        .font_weight(FontWeight::LIGHT)
+                        .font_weight(FontWeight::NORMAL)
                         .truncate()
                         .child(title)
                         .into_any_element(),
@@ -796,61 +498,69 @@ impl NebulaWorkspace {
                     row.child(
                         div()
                             .id(("sidebar-pane-count", ix))
+                            .debug_selector(move || format!("sidebar-pane-count-{ix}"))
+                            .size(px(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .hover(|style| style.bg(theme.muted.opacity(0.5)))
+                            .active(|style| style.bg(theme.muted))
                             .flex_shrink_0()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.cycle_pane_focus(ix, window, cx);
                             }))
-                            .child(pane_header::split_badge(
-                                pane_count,
+                            .child(pane_header::split_layout_icon(
+                                &self.tabs[ix],
                                 label_px,
                                 if active { active_fg } else { muted },
-                                if active { active_bg } else { theme.muted },
                             )),
                     )
-                })
-                .child(
-                    Self::tab_status_slot(status_width)
+                }))
+                .when(resting_status.is_some() || tab_close_visible, |row| row.child(
+                    sidebar_status_slot()
                         .when_some(resting_status, |slot, status| {
-                            slot.child(
-                                h_flex()
-                                    .absolute()
-                                    .inset_0()
-                                    .justify_end()
-                                    .items_center()
-                                    .group_hover(hover_group.clone(), |item| item.invisible())
-                                    .child(status),
-                            )
+                            let lane = if activity == SidebarActivity::Idle {
+                                h_flex().min_w_0().max_w_full()
+                            } else {
+                                sidebar_status_glyph_lane()
+                                    .debug_selector(move || format!("sidebar-tab-activity-{ix}"))
+                            };
+                            slot.child(lane.when(tab_close_visible, |lane| {
+                                lane.group_hover(hover_group.clone(), |item| item.invisible())
+                            }).child(status))
                         })
-                        .child(
-                            // 关闭按钮跟状态徽章共用同一个居中槽位：位置由
-                            // flex 给出，不再硬写 top 偏移。
-                            h_flex()
-                                .absolute()
-                                .inset_0()
-                                .justify_end()
-                                .items_center()
-                                .invisible()
-                                .group_hover(hover_group, |slot| slot.visible())
-                                .when(tab_close_visible, |slot| {
-                                        slot.child(
-                                            Button::new(("close-tab", ix))
-                                                .debug_selector(move || format!("close-tab-{ix}"))
-                                                .disabled(pinned)
-                                                .icon(IconName::Close)
-                                                .ghost()
-                                                .xsmall()
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.request_close_tab(ix, window, cx);
-                                                    },
-                                                )),
-                                        )
-                                    }),
-                        ),
-                )
+                        .when(tab_close_visible, |slot| {
+                            slot.child(
+                                sidebar_status_glyph_lane()
+                                    .invisible()
+                                    .group_hover(hover_group, |slot| slot.visible())
+                                    .child(
+                                        Button::new(("close-tab", ix))
+                                            .debug_selector(move || format!("sidebar-close-tab-{ix}"))
+                                            .disabled(pinned)
+                                            .custom(
+                                                gpui_component::button::ButtonCustomVariant::new(cx)
+                                                    .foreground(if active { active_fg } else { muted })
+                                                    .hover(theme.foreground.opacity(0.10))
+                                                    .active(theme.foreground.opacity(0.16)),
+                                            )
+                                            .size(px(SIDEBAR_TAB_CLOSE_SIDE))
+                                            .px_0()
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .aria_label(language.text(crate::i18n::Message::CommonClose))
+                                            .child(Icon::new(IconName::Close).size(px(14.0)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.request_close_tab(ix, window, cx);
+                                            })),
+                                    ),
+                            )
+                        }),
+                ))
                 // 右键只记锚点：菜单由 workspace 根上唯一一份宿主画。挂
                 // `.context_menu()` 会让每个标签行都渲染同一个 PopupMenu，
                 // 阴影按标签数叠厚（见 `tab_menu.rs` 模块头）。
@@ -894,20 +604,19 @@ impl NebulaWorkspace {
             })
             .collect::<Vec<_>>();
 
-        let header_group: SharedString = "sidebar-tabs-header-hover".into();
         let count: SharedString = self.tabs.len().to_string().into();
 
         let sidebar = v_flex()
+            .debug_selector(|| "workspace-sidebar".into())
             .w(px(self.sidebar_width))
             .h_full()
             .flex_shrink_0()
             // workspace 根保持透明，侧栏自己只铺一层壳色；否则终端卡会
             // 叠到根底色上，把 Acrylic 的目标透明度二次增浓。
-            .bg(theme.background)
-            // 上边距为零：侧栏 / 终端卡 / 右侧抽屉三列顶边一律贴 chrome 下沿
-            // （用户 08-26 裁定「左侧 tab 抬到和文件树顶部一致」）。左右和底部
-            // 仍是旧壳的 8px。
+            .bg(crate::gpui_shell::theme::tab_bar_background(cx))
+            // The sidebar surface meets the title bar; its content starts below it.
             .px_2()
+            .pt(px(8.0))
             .pb_2()
             .gap(px(tab_scroll::tab_row_gap(self.density)))
             // 待命阶段（未过阈值）的指针跟踪；激活后由根部罩层独占接管。
@@ -916,72 +625,38 @@ impl NebulaWorkspace {
             }))
             .child(
                 h_flex()
-                    .id("sidebar-tabs-toggle")
+                    .id("sidebar-tabs-header")
+                    .debug_selector(|| "sidebar-tabs-header".into())
                     .group(header_group.clone())
                     .w_full()
                     .h(px(row_height))
                     .pb_1()
-                    // 旧壳标题文字从 panel_x + 16px 起；侧栏根已有 8px
-                    // padding，这里再补 8px，箭头不会贴住左边缘。
-                    .pl_2()
+                    .pl(px(SIDEBAR_TAB_LEADING_INSET))
                     .items_center()
-                    .cursor_pointer()
-                    // `ChromeHit::TabsSection` 命中整条 tabs_header。监听必须
-                    // 挂在标题行根节点，右侧空白区同样可以折叠，而不是只有
-                    // 箭头、标题和数量这一小段能点。
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_tabs_section(cx);
-                    }))
                     .child(
-                        // 箭头、TABS 和计数仍作为一个排版段；折叠命中已经
-                        // 提升到外层整行。右侧 +/⋯ 自己停止冒泡。
                         h_flex()
                             .h_full()
                             .items_center()
+                            .gap(px(6.0))
                             .font_family(chrome_family.clone())
                             .pr_1()
                             .child(
-                                // 折叠三角用组件库线性 Chevron（lucide 细线），
-                                // 不再用 Nerd Font 实心字位——后者在侧栏标题
-                                // 上偏重、和右侧 +/⋯ 的 SVG 不一套语言。
                                 h_flex()
-                                    .w(px(TABS_DISCLOSURE_SLOT_W))
-                                    .h_full()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .child(
-                                        Icon::new(if self.sidebar_sections.tabs_collapsed {
-                                            IconName::ChevronRight
-                                        } else {
-                                            IconName::ChevronDown
-                                        })
-                                        .xsmall()
-                                        .text_color(muted),
-                                    ),
+                                    .id("sidebar-tabs-caption")
+                                    .role(gpui::Role::Label)
+                                    .aria_label("TABS")
+                                    .gap(px(0.9 * ui_scale))
+                                    .text_size(px(11.0 * ui_scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .children(["T", "A", "B", "S"]),
                             )
                             .child(
                                 div()
-                                    .text_size(px(label_px * SIDEBAR_TITLE_SCALE))
+                                    .font_family(metadata_family.clone())
+                                    .text_size(px(10.0 * ui_scale))
                                     .font_weight(FontWeight::NORMAL)
-                                    .text_color(muted)
-                                    .child("TABS"),
-                            )
-                            .child(
-                                // chip 尺寸贴旧壳公式：h = max(cell_h×0.82×1.18, 11)
-                                // ≈ 18-19px（不是 22），1 位数宽 max(adv+8, h×1.25)。
-                                // 数字 ink_faint。
-                                h_flex()
-                                    .ml_2()
-                                    .h(px((label_px * 1.22 * SIDEBAR_TITLE_SCALE * 1.18).max(11.0)))
-                                    .min_w(px(label_px * 0.62 + 8.0))
-                                    .px_2()
-                                    .justify_center()
-                                    .items_center()
-                                    .rounded_full()
-                                    .bg(theme.muted)
-                                    .text_size(px(label_px * SIDEBAR_TITLE_SCALE))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(faint)
+                                    .text_color(faint.opacity(0.72))
                                     .child(count),
                             ),
                     )
@@ -1001,33 +676,40 @@ impl NebulaWorkspace {
                                         this.add_terminal(window, cx);
                                     }),
                                 )
-                                    .rounded_md()
+                                    .rounded(px(8.0))
                                     .text_color(muted)
                                     .hover(|button| button.bg(hover_bg).text_color(theme.foreground))
                                     .tooltip(|window, cx| {
                                         gpui_component::tooltip::Tooltip::new(
-                                            "新建终端 (Ctrl+Shift+T)",
+                                            crate::gpui_shell::config::ui_language(cx)
+                                                .text(crate::i18n::Message::ChromeNewTerminalCtrlShiftT),
                                         )
                                         .build(window, cx)
                                     })
                                     .child(
-                                        Icon::new(IconName::Plus).with_size(px(SIDEBAR_HEADER_ICON)),
+                                        div()
+                                            .debug_selector(|| "sidebar-new-tab-icon".into())
+                                            .size(px(SIDEBAR_HEADER_ICON))
+                                            .child(Icon::new(IconName::Plus).with_size(px(SIDEBAR_HEADER_ICON))),
                                     ),
                             )
+                            .child(grouping_control)
                             .child(
                                 h_flex()
                                     .id("sidebar-tabs-menu")
-                                    .w(px(SIDEBAR_MENU_W))
-                                    .h(px(SIDEBAR_PLUS_SIZE))
+                                    .size(px(SIDEBAR_HEADER_ACTION))
                                     .flex_shrink_0()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_md()
+                                    .rounded(px(8.0))
                                     .cursor_pointer()
                                     .text_color(muted)
                                     .hover(|button| button.bg(hover_bg).text_color(theme.foreground))
                                     .tooltip(|window, cx| {
-                                        gpui_component::tooltip::Tooltip::new("新建终端 (Ctrl+K)")
+                                        gpui_component::tooltip::Tooltip::new(
+                                            crate::gpui_shell::config::ui_language(cx)
+                                                .text(crate::i18n::Message::ChromeNewTerminalCtrlK),
+                                        )
                                             .build(window, cx)
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1041,70 +723,30 @@ impl NebulaWorkspace {
                             ),
                     ),
             )
-            .child(self.render_tabs_section(items, cx));
-        self.spinner_visible.set(items_running.get());
-        if items_running.get() {
-            self.arm_activity_spinner_frame(window, cx);
-        }
+            .child(self.wrap_tabs_scroll_list(items, rows.len(), cx));
         sidebar
     }
 
-    /// 与旧壳 `nebula_tabs_section_open` 同义：点标题整行折叠/展开。
-    /// 卷帘只裁剪槽位，视口高度在动画期间冻结，避免量到裁剪高后把溢出
-    /// 列表锁成一行滚动区。
-    fn toggle_tabs_section(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_sections.tabs_collapsed = !self.sidebar_sections.tabs_collapsed;
-        // 卷帘一动，菜单锚定的那一行就不在原处了。
-        self.tab_menu = None;
-        self.tabs_fold_armed = true;
-        self.tabs_fold_seq = self.tabs_fold_seq.wrapping_add(1).max(1);
-        let seq = self.tabs_fold_seq;
-        self.tabs_fold_frozen = true;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(250)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.tabs_fold_seq == seq {
-                    this.tabs_fold_frozen = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
+    fn sidebar_fold_widths(&self, cx: &App) -> Option<(f32, f32)> {
+        if cx.reduce_motion() || tab_reveal_instant(cx) || !self.sidebar_fold_armed {
+            return None;
+        }
+        let width = self.sidebar_closing_width.unwrap_or(self.sidebar_width);
+        Some(if self.sidebar_collapsed { (width, 0.0) } else { (0.0, width) })
     }
 
-    /// Tab 列表槽位。展开时列表是侧栏 `v_flex` 的 `flex_1` 子项，视口等于
-    /// 面板剩余高度（旧壳 `tabs_avail`）。折叠动画只按**上次量到的剩余
-    /// 高度**卷帘，绝不按全部行高，也不把裁剪高度写回窗口。
-    fn render_tabs_section<I>(&self, items: I, cx: &mut Context<Self>) -> gpui::AnyElement
-    where
-        I: IntoIterator,
-        I::Item: IntoElement,
-    {
-        let collapsed = self.sidebar_sections.tabs_collapsed;
-        let list =
-            self.wrap_tabs_scroll_list(items.into_iter().map(|item| item.into_any_element()), cx);
-        if collapsed && !self.tabs_fold_frozen {
-            return div().into_any_element();
-        }
-        if !self.tabs_fold_armed || !self.tabs_fold_frozen {
-            return if collapsed { div().into_any_element() } else { list };
-        }
-        let slot_h = self.tabs_viewport_h;
-        let (from, to) = if collapsed { (slot_h, 0.0) } else { (0.0, slot_h) };
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_hidden()
-            .child(list)
+    fn animate_sidebar_width(
+        &self,
+        element: gpui::Div,
+        id: &'static str,
+        (from, to): (f32, f32),
+        apply_width: impl Fn(gpui::Div, f32) -> gpui::Div + 'static,
+    ) -> gpui::AnyElement {
+        element
             .with_animation(
-                ("tabs-fold", collapsed as usize),
+                (id, self.sidebar_collapsed as usize),
                 Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
-                move |slot, t| {
-                    let height = from + (to - from) * t;
-                    if !collapsed && t >= 1.0 { slot } else { slot.max_h(px(height)) }
-                },
+                move |element, t| apply_width(element, from + (to - from) * t),
             )
             .into_any_element()
     }
@@ -1113,102 +755,112 @@ impl NebulaWorkspace {
     /// response=0.14 的 swift-out 弹簧；内容保持固定宽、由槽位裁剪，
     /// 终端卡随 flex 布局自然滑移收编空间（对齐旧壳"卡骑在折叠动画上"
     /// 的观感）。动画按方向换 key 重启，端点随运行时设置变化。
-    pub(super) fn render_sidebar_slot(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let collapsed = self.sidebar_collapsed;
-        if tab_reveal_instant(cx) || !self.sidebar_fold_armed {
-            return if collapsed {
+    pub(super) fn render_sidebar_slot(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(widths) = self.sidebar_fold_widths(cx) else {
+            return if self.sidebar_collapsed {
                 div().into_any_element()
             } else {
-                self.render_sidebar(window, cx).into_any_element()
+                self.render_sidebar(cx).into_any_element()
             };
-        }
-        let width = self.sidebar_closing_width.unwrap_or(self.sidebar_width);
-        let (from, to) = if collapsed { (width, 0.0) } else { (0.0, width) };
-        div()
-            .h_full()
-            .flex_shrink_0()
-            .overflow_hidden()
-            .child(self.render_sidebar(window, cx))
-            .with_animation(
-                ("sidebar-fold", collapsed as usize),
-                Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
-                move |slot, t| slot.w(px(from + (to - from) * t)),
-            )
-            .into_any_element()
+        };
+        self.animate_sidebar_width(
+            div().h_full().flex_shrink_0().overflow_hidden().child(self.render_sidebar(cx)),
+            "sidebar-fold",
+            widths,
+            |slot, width| slot.w(px(width)),
+        )
     }
 
-    /// 侧栏模式的标题栏：左边侧栏开关 + 齿轮，右边共享详情侧栏，中间在侧栏
-    /// 折叠时顶上活动 tab 的名字。与顶部 tab 模式的 [`Self::render_top_title_bar`]
-    /// 对称——两种布局各自持有自己那条标题带的全部内容。
+    /// 侧栏模式的标题在终端区上方，位于侧栏右缘和右侧工具之间。
     pub(super) fn render_sidebar_title_bar(
         &self,
         settings_active: bool,
+        leading_inset: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         // 颜色先取出来：`cx.theme()` 不可变借着 cx，后面每个 `cx.listener`
         // 都要可变借，混在一个表达式里借用检查过不去。
-        let secondary = cx.theme().secondary;
-        let settings_active_bg = cx.theme().sidebar_accent;
-        let settings_active_fg = cx.theme().sidebar_accent_foreground;
-        let sidebar_visible = !self.sidebar_collapsed && !self.reader_focus_active(cx);
+        let settings_accent = cx.theme().primary;
+        let (settings_fill, settings_border) =
+            if cx.theme().is_dark() { (0.16, 0.34) } else { (0.14, 0.30) };
+        let reader_focus = self.reader_focus_active(cx);
+        let sidebar_visible = !self.sidebar_collapsed && !reader_focus;
+        let sidebar_icon = if sidebar_visible {
+            Icon::new(Icon::empty()).path(crate::gpui_shell::assets::nav::SIDEBAR_EXPANDED)
+        } else {
+            Icon::new(IconName::PanelLeft)
+        };
         let language = crate::gpui_shell::config::ui_language(cx);
         let port_forward_button = self.render_port_forward_button(cx);
+        let broadcast_button = self.render_toolbar_broadcast(cx);
+        let left_tools = h_flex()
+            .debug_selector(|| "titlebar-left-tools".into())
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .occlude()
+            .child(
+                toolbar_button("toggle-sidebar", sidebar_icon, settings_active)
+                    .aria_label(language.text(Message::ChromeToggleSidebar))
+                    .tooltip(language.text(Message::ChromeToggleSidebar))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.reader_focus_active(cx) {
+                            this.clear_reader_focus(cx);
+                        } else {
+                            this.sidebar_collapsed = !this.sidebar_collapsed;
+                        }
+                        this.sidebar_fold_armed = !tab_reveal_instant(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                toolbar_button("open-settings", IconName::Settings, false)
+                    .debug_selector(|| "open-settings".into())
+                    .rounded(px(6.0))
+                    .toggled(settings_active)
+                    .when(settings_active, |button| {
+                        button
+                            .bg(settings_accent.opacity(settings_fill))
+                            .border_1()
+                            .border_color(settings_accent.opacity(settings_border))
+                            .text_color(settings_accent)
+                    })
+                    .tooltip(language.text(Message::ChromeSettingsShortcut))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_settings(window, cx);
+                    })),
+            );
+        let left = h_flex().child(left_tools);
+        // Two 32px buttons and their 8px gap still fit when the sidebar is hidden.
+        // A narrow window may shrink the reserved width before crowding the right tools.
+        let fit_sidebar = move |left: gpui::Div, width: f32| {
+            left.w(px((width - leading_inset).max(72.0))).min_w(px(72.0))
+        };
+        let left = if settings_active || reader_focus {
+            left.into_any_element()
+        } else if let Some(widths) = self.sidebar_fold_widths(cx) {
+            self.animate_sidebar_width(left, "sidebar-title-fold", widths, fit_sidebar)
+        } else if sidebar_visible {
+            fit_sidebar(left, self.sidebar_width).into_any_element()
+        } else {
+            left.into_any_element()
+        };
         h_flex()
             .size_full()
-            .items_center()
-            .justify_between()
+            .child(left)
+            .when(!settings_active, |row| row.child(self.render_active_pane_title(cx)))
+            .when(settings_active, |row| row.child(div().flex_1()))
             .child(
-                h_flex()
-                    // Keep toolbar gaps independent of the UI font/rem size.
-                    .gap(px(8.0))
-                    .items_center()
-                    .occlude()
-                    .child(
-                        toolbar_button("toggle-sidebar", IconName::PanelLeft)
-                            .disabled(settings_active)
-                            // 侧栏是开关而非一次性动作：展开期间必须持续显示
-                            // 选中底，和旧壳 `left_sidebar_visible()` 同义。
-                            .selected(sidebar_visible)
-                            // Ghost 的全局 selected 使用 hover_strong，静态底比
-                            // 旧壳亮一档；仅此按钮覆写回旧壳 surface。
-                            .when(sidebar_visible, |button| button.bg(secondary))
-                            .tooltip(language.text(Message::ChromeToggleSidebar))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.reader_focus_active(cx) {
-                                    this.clear_reader_focus(cx);
-                                } else {
-                                    this.sidebar_collapsed = !this.sidebar_collapsed;
-                                }
-                                this.sidebar_fold_armed = !tab_reveal_instant(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        toolbar_button("open-settings", IconName::Settings)
-                            .selected(settings_active)
-                            .when(settings_active, |button| {
-                                button.bg(settings_active_bg).text_color(settings_active_fg)
-                            })
-                            .tooltip(language.text(Message::ChromeSettingsShortcut))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_settings(window, cx);
-                            })),
-                    ),
-            )
-            .child(self.render_collapsed_tab_title(cx))
-            .child(
-                title_bar_panel_controls()
-                    .gap(px(8.0))
+                window_titlebar::title_bar_right_controls()
+                    .when_some(broadcast_button, |controls, button| controls.child(button))
+                    .child(self.render_terminal_find_button(settings_active, cx))
                     .child(
                         toolbar_button(
                             "toggle-command-manager",
                             Icon::new(Icon::empty())
                                 .path(crate::gpui_shell::assets::nav::COMMAND_MANAGER),
+                            false,
                         )
+                        .debug_selector(|| "command-manager-toggle".into())
                         .selected(self.command_manager_open)
                         .tooltip(language.text(Message::ChromeCommandList))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1221,121 +873,11 @@ impl NebulaWorkspace {
             )
             .into_any_element()
     }
-
-    /// 折叠态的活动 tab 名（旧壳 `chrome.rs` ~2129：侧栏收起后顶栏居中画活动
-    /// tab 名，"没有侧栏也知道自己在哪"）。
-    ///
-    /// 弹性容器 + `absolute` 覆盖层的组合是刻意的：容器用 `flex_1` 抢下两侧
-    /// 工具之间的空档，文字走覆盖层不参与布局——既不会把左右按钮挤歪，也不
-    /// 吃鼠标事件，标题栏本身的拖窗和双击最大化照旧。
-    fn render_collapsed_tab_title(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let slot = div().relative().flex_1().min_w_0().h_full();
-        if self.settings_open {
-            return slot.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(cx.theme().foreground)
-                    .child(crate::gpui_shell::config::ui_language(cx).pick("设置", "Settings")),
-            );
-        }
-        if !self.sidebar_collapsed || self.tabs.is_empty() {
-            return slot;
-        }
-        let theme = cx.theme();
-        let (ink, dim, badge_fill) = (theme.foreground, theme.muted_foreground, theme.muted);
-        let dark = theme.is_dark();
-        let settings = cx.try_global::<crate::gpui_shell::config::Settings>();
-        let chrome_family = theme.mono_font_family.clone();
-        let symbol_family: SharedString = crate::font_install::REQUIRED_FONT_FAMILY.into();
-        let label_px = settings.map(|settings| settings.ui_font_size_px).unwrap_or(15.0);
-        let TabPresentation {
-            title,
-            logo_image,
-            logo_pending,
-            program_glyph,
-            pane_count,
-            local_administrator,
-            ..
-        } = self.tab_presentation(self.active, cx, dark);
-        slot.child(
-            h_flex()
-                .absolute()
-                .inset_0()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                // 两侧工具靠 flex 天然让位，这点内缩只是别让长标题贴到按钮上。
-                .px_4()
-                // 权限属于整个会话，先于程序身份呈现，且不被 AI 图标替换。
-                .when(local_administrator, |row| {
-                    row.child(tab_presentation::administrator_badge(
-                        "collapsed-title-admin".into(),
-                        cx,
-                    ))
-                })
-                .when_some(logo_image, |row, image| {
-                    row.child(
-                        img(image)
-                            .size(px(TAB_LABEL_ICON_SIZE))
-                            .flex_shrink_0()
-                            .object_fit(ObjectFit::Contain),
-                    )
-                })
-                .when_some(program_glyph, |row, glyph| {
-                    row.child(
-                        div()
-                            .when(logo_pending, |slot| slot.w(px(TAB_LABEL_ICON_SIZE)))
-                            .flex_shrink_0()
-                            .font_family(symbol_family)
-                            .text_size(px(label_px))
-                            .text_color(dim)
-                            .child(glyph),
-                    )
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(chrome_family)
-                        .text_size(px(label_px))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(ink)
-                        .child(title),
-                )
-                // 折叠态没有侧栏行可看，分屏数量只能挂在这里；> 1 才画。
-                .when(pane_count > 1, |row| {
-                    row.child(pane_header::split_badge(pane_count, label_px, dim, badge_fill))
-                }),
-        )
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn host_groups_keep_first_seen_order_and_collect_noncontiguous_tabs() {
-        let groups = group_host_indices([
-            TabHostGroup::Local,
-            TabHostGroup::Ssh("alpha".into()),
-            TabHostGroup::Local,
-            TabHostGroup::Ssh("beta".into()),
-            TabHostGroup::Ssh("alpha".into()),
-        ]);
-        assert_eq!(
-            groups,
-            vec![
-                (TabHostGroup::Local, vec![0, 2]),
-                (TabHostGroup::Ssh("alpha".into()), vec![1, 4]),
-                (TabHostGroup::Ssh("beta".into()), vec![3]),
-            ]
-        );
-    }
 
     #[cfg(feature = "gpui-test-support")]
     mod layout {
@@ -1361,15 +903,15 @@ mod tests {
                     .debug_selector(|| "status-probe-row".to_owned())
                     .w(px(200.0))
                     .h(px(tab_scroll::tab_row_height(nebula_settings::DensityName::Standard)))
-                    .px_2()
+                    .pr(px(SIDEBAR_TAB_TRAILING_INSET))
                     .overflow_hidden()
                     .child(div().flex_1())
                     .child(
-                        NebulaWorkspace::tab_status_slot(TAB_STATUS_SLOT_W)
+                        sidebar_status_slot()
                             .id("status-probe-slot")
                             .debug_selector(|| "status-probe-slot".to_owned())
                             .child(
-                                h_flex().absolute().inset_0().justify_end().items_center().child(
+                                h_flex().min_w_0().max_w_full().child(
                                     NebulaWorkspace::shell_status_label(
                                         self.label.clone(),
                                         ".SystemUIFont".into(),
@@ -1395,7 +937,7 @@ mod tests {
         }
 
         #[gpui::test]
-        fn short_shells_align_right_long_shells_fit_and_glyph_ink_keeps_row_padding(
+        fn shell_tags_align_to_the_trailing_edge_and_keep_row_padding(
             cx: &mut gpui::TestAppContext,
         ) {
             cx.update(gpui_component::init);
@@ -1412,13 +954,17 @@ mod tests {
                     let slot = visual.debug_bounds("status-probe-slot").unwrap();
                     let text = visual.debug_bounds("status-probe-label").unwrap();
                     assert!(text.size.width <= slot.size.width);
-                    assert_eq!(
-                        text.right(),
-                        slot.right(),
-                        "shell labels retain the 1.7 right edge"
+                    assert!((text.right() - slot.right()).abs() <= px(1.0));
+                    assert!((text.center().y - slot.center().y).abs() <= px(1.0));
+                    assert!(
+                        (row.right() - slot.right() - px(SIDEBAR_TAB_TRAILING_INSET)).abs()
+                            <= px(1.0)
                     );
                     if label == "sh" {
-                        assert!(text.size.width < slot.size.width, "short labels stay intrinsic");
+                        assert!(
+                            text.size.width < px(TAB_STATUS_SLOT_W),
+                            "short labels stay intrinsic"
+                        );
                     }
                     let clip = recorded.borrow().expect("status paint mask");
                     assert!(clip.right() > slot.right(), "glyph overhang must retain row padding");

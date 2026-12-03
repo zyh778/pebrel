@@ -4,7 +4,6 @@
 //! 从而让渲染与键盘处理保持传输层无关。
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,19 +32,28 @@ pub(crate) use exec::encode_powershell_script;
 mod forward;
 mod integration;
 mod lifecycle;
+mod pane_connection;
+mod pool;
+mod remote_os;
+mod resume;
 mod route;
-mod transcript;
+mod sftp;
 pub(crate) use forward::{LocalForward, open_local_forward};
 pub(crate) use integration::setup_cli as setup_ai_cli;
+pub use pane_connection::PaneConnection;
+#[cfg(test)]
+use pool::PooledSession;
+use pool::{connection_pool, evict_pooled_session};
+pub use resume::{ResumeTarget, TmuxActivity};
 use route::{ResolvedRoute, RouteTransport};
-pub use transcript::TranscriptReader;
 
-/// Remote terminals have no pre-primed ConPTY handshake or host row anchoring.
+/// Direct SSH carries enhanced keyboard input without ConPTY's translation, handshake
+/// or host row anchoring, regardless of the desktop's operating system.
 pub(crate) fn terminal_config(
     mut config: nebula_terminal::term::Config,
 ) -> nebula_terminal::term::Config {
-    config.suppress_bringup_da1 = false;
     config.conpty_resize = false;
+    config.kitty_keyboard = true;
     config
 }
 
@@ -74,8 +82,20 @@ struct OpenedTransport {
 pub trait SshEventHost:
     nebula_terminal::event::EventListener + Clone + Send + Sync + 'static
 {
-    /// A read capability belongs to this pane's live authenticated transport.
-    fn ssh_transcript_reader(&self, _reader: Option<TranscriptReader>) {}
+    /// Access is scoped to this pane's live authenticated transport.
+    fn ssh_pane_connection(&self, _connection: Option<PaneConnection>) {}
+
+    fn ssh_host_icon(&self, _icon: Option<String>) {}
+
+    /// Last positively identified target survives transport loss; only a confirmed shell clears it.
+    fn ssh_resume_target(&self, _target: Option<ResumeTarget>) {}
+
+    /// An observation belongs to this channel's currently active remote pane.
+    fn ssh_tmux_activity(&self, _activity: Option<TmuxActivity>) {}
+
+    /// A terminal multiplexer client owns this channel's PTY, whether or not
+    /// its server can be queried from the authenticated account.
+    fn ssh_multiplexer_client(&self, _present: bool) {}
 
     /// 连接阶段变化（连接卡片/横幅的数据源）。默认丢弃。
     fn ssh_stage(&self, stage: SshStage) {
@@ -591,6 +611,24 @@ impl client::Handler for ClientHandler {
             },
         }
     }
+
+    // A pane only sees its channel vanish; keep the transport cause
+    // (keepalive timeout, socket error, server disconnect) in the log.
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(info) => {
+                info!("SSH 连接 {}:{} 已关闭: {info:?}", self.host, self.port);
+                Ok(())
+            },
+            client::DisconnectReason::Error(error) => {
+                warn!("SSH 连接 {}:{} 异常断开: {error:?}", self.host, self.port);
+                Err(error)
+            },
+        }
+    }
 }
 
 pub(crate) fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
@@ -608,24 +646,6 @@ pub(crate) fn runtime() -> io::Result<&'static tokio::runtime::Runtime> {
         Ok(runtime) => Ok(runtime),
         Err(err) => Err(io::Error::other(format!("SSH Runtime 初始化失败: {err}"))),
     }
-}
-
-struct PooledSession {
-    session: SharedSession,
-    destination: String,
-    id: u64,
-}
-
-impl PooledSession {
-    fn new(session: SharedSession, destination: String) -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Self { session, destination, id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
-    }
-}
-
-fn connection_pool() -> &'static tokio::sync::Mutex<HashMap<String, PooledSession>> {
-    static POOL: OnceLock<tokio::sync::Mutex<HashMap<String, PooledSession>>> = OnceLock::new();
-    POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
 /// 启动 SSH Pane。地址解析和认证在共享 Runtime 中执行，避免阻塞窗口线程。
@@ -648,10 +668,29 @@ pub fn spawn_session_at<H: SshEventHost>(
     terminal: Arc<FairMutex<Term<H>>>,
     event_proxy: H,
 ) -> io::Result<EventLoopSender> {
+    spawn_session_resuming(
+        destination,
+        initial_remote_cwd,
+        None,
+        initial_size,
+        terminal,
+        event_proxy,
+    )
+}
+
+pub fn spawn_session_resuming<H: SshEventHost>(
+    destination: String,
+    initial_remote_cwd: Option<String>,
+    resume_target: Option<ResumeTarget>,
+    initial_size: WindowSize,
+    terminal: Arc<FairMutex<Term<H>>>,
+    event_proxy: H,
+) -> io::Result<EventLoopSender> {
     let (sender, receiver) = EventLoopSender::standalone()?;
     runtime()?.spawn(lifecycle::run(
         destination,
         initial_remote_cwd,
+        resume_target,
         initial_size,
         terminal,
         event_proxy,
@@ -672,31 +711,13 @@ fn initial_remote_cd_command(path: Option<&str>) -> Option<Vec<u8>> {
     Some(format!("cd '{quoted}'\r").into_bytes())
 }
 
-async fn evict_pooled_session(key: &str, session: &SharedSession) -> bool {
-    let mut pool = connection_pool().lock().await;
-    let matches = pool.get(key).is_some_and(|pooled| Arc::ptr_eq(&pooled.session, session));
-    if matches {
-        pool.remove(key);
-    }
-    matches
-}
-
 async fn authenticated_session<H: SshEventHost>(
     destination: &SshDestination,
     profile: &crate::ssh_profiles::SshProfileAuth,
     progress: Option<&H>,
 ) -> Result<SharedSession, SessionError> {
-    Ok(authenticated_session_at(destination, profile, progress, 0).await?.session)
-}
-
-async fn authenticated_session_at<H: SshEventHost>(
-    destination: &SshDestination,
-    profile: &crate::ssh_profiles::SshProfileAuth,
-    progress: Option<&H>,
-    depth: u8,
-) -> Result<AcquiredSession, SessionError> {
-    let route = resolve_connection_route(destination, profile, depth, None).await?;
-    authenticated_route(&route, progress, false, true).await
+    let route = resolve_connection_route(destination, profile, 0, None).await?;
+    Ok(authenticated_route(&route, progress, false, true).await?.session)
 }
 
 async fn resolve_connection_route(
@@ -741,28 +762,29 @@ async fn authenticated_route<H: SshEventHost>(
     allow_host_key_prompt: bool,
 ) -> Result<AcquiredSession, SessionError> {
     let key = route.pool_key();
-    let existing = if unattended {
-        None
-    } else {
-        connection_pool().lock().await.get(&key).map(|entry| entry.session.clone())
-    };
-    if let Some(existing) = existing {
-        if !existing.is_closed() {
-            info!("复用已认证 SSH 连接: {key}");
-            return Ok(AcquiredSession {
-                key,
-                session: existing,
-                reused: true,
-                jump_sessions: Vec::new(),
-            });
-        }
-        evict_pooled_session(&key, &existing).await;
+    if !unattended && let Some(cached) = pool::cached(&key).await {
+        return Ok(cached);
     }
+    let fresh = fresh_route(route, progress, unattended, allow_host_key_prompt, key).await?;
+    if !unattended && let Some(cached) = pool::publish(&fresh, &route.destination.original).await {
+        return Ok(cached);
+    }
+    Ok(fresh)
+}
 
+async fn fresh_route<H: SshEventHost>(
+    route: &ResolvedRoute,
+    progress: Option<&H>,
+    unattended: bool,
+    allow_host_key_prompt: bool,
+    key: String,
+) -> Result<AcquiredSession, SessionError> {
+    // Same budget as the managed OpenSSH launch. 15 s × 3 ended idle panes
+    // after one minute of server silence that OpenSSH survives (#816).
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(15)),
-        keepalive_max: 3,
+        keepalive_interval: Some(crate::ssh::SERVER_ALIVE_INTERVAL),
+        keepalive_max: crate::ssh::SERVER_ALIVE_COUNT_MAX,
         ..Default::default()
     });
     report_stage(progress, SshStage::Connect);
@@ -783,31 +805,12 @@ async fn authenticated_route<H: SshEventHost>(
         authenticate(&mut transport.session, &route.destination, &route.profile).await?;
     }
 
-    let session = Arc::new(transport.session);
-    if unattended {
-        return Ok(AcquiredSession {
-            key,
-            session,
-            reused: false,
-            jump_sessions: transport.jump_sessions,
-        });
-    }
-    let mut pool = connection_pool().lock().await;
-    if let Some(existing) = pool.get(&key).map(|entry| entry.session.clone()) {
-        if !existing.is_closed() {
-            return Ok(AcquiredSession {
-                key,
-                session: existing,
-                reused: true,
-                jump_sessions: Vec::new(),
-            });
-        }
-    }
-    pool.insert(
-        key.clone(),
-        PooledSession::new(session.clone(), route.destination.original.clone()),
-    );
-    Ok(AcquiredSession { key, session, reused: false, jump_sessions: transport.jump_sessions })
+    Ok(AcquiredSession {
+        key,
+        session: Arc::new(transport.session),
+        reused: false,
+        jump_sessions: transport.jump_sessions,
+    })
 }
 
 #[cfg(test)]
@@ -1121,17 +1124,14 @@ pub(crate) async fn open_sftp(
     }
 
     // SFTP 面板自己有加载态，不参与终端 pane 的连接卡片。
-    let session = authenticated_session(&destination, &profile, None::<&NoopSshEventHost>).await?;
-    let channel = lifecycle::network("SFTP channel", session.channel_open_session()).await?;
-    channel.request_subsystem(true, "sftp").await?;
-    // 显式给参数而不是用上游默认值：默认单包 256 KiB 会让每个 READ/WRITE 都
-    // 顶满一个巨型请求（部分服务端在这个尺寸上会静默出错），而默认在途写
-    // 请求只有 8 个，高时延链路上填不满管道。判据见 `ssh_sftp::limits`。
-    Ok(russh_sftp::client::SftpSession::new_with_config(
-        channel.into_stream(),
-        crate::ssh_sftp::limits::session_config(),
-    )
-    .await?)
+    let route = resolve_connection_route(&destination, &profile, 0, None).await?;
+    sftp::open_on_route(&route).await
+}
+
+async fn sftp_on_session(
+    session: &ClientSession,
+) -> Result<russh_sftp::client::SftpSession, SessionError> {
+    sftp::open(session).await
 }
 
 // ---- 「测试连接」（SSH 编辑器页脚，spec ui-redesign 稿一） ----
@@ -1898,7 +1898,7 @@ fn clear_secret(secret: &mut Option<Vec<u8>>) {
 }
 
 fn remote_hook_token() -> io::Result<String> {
-    crate::ai_hook::remote::new_token()
+    crate::bearer_token::generate()
 }
 
 fn render_error<H: SshEventHost>(

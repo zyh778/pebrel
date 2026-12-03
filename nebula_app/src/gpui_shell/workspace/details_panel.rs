@@ -282,8 +282,7 @@ impl NebulaWorkspace {
         let active = self.side_panel.open
             && self.details_panel.ai_chat_open
             && !self.reader_focus_active(cx);
-        toolbar_button("toggle-ai-chat", IconName::Bot)
-            .disabled(disabled)
+        toolbar_button("toggle-ai-chat", IconName::Bot, disabled)
             .selected(active)
             .when(active, |button| button.bg(cx.theme().secondary))
             .tooltip(crate::gpui_shell::config::ui_language(cx).text(Message::AiChatTitle))
@@ -298,11 +297,16 @@ impl NebulaWorkspace {
         cx: &mut Context<Self>,
     ) -> Button {
         let visible = self.side_panel.open && !self.reader_focus_active(cx);
-        toolbar_button("toggle-right-sidebar", IconName::PanelRight)
-            .disabled(disabled)
-            .selected(visible)
-            .when(visible, |button| button.bg(cx.theme().secondary))
-            .tooltip(crate::gpui_shell::config::ui_language(cx).text(Message::EditorRightSidebar))
+        let icon = if visible {
+            Icon::new(Icon::empty()).path(crate::gpui_shell::assets::nav::SIDEBAR_RIGHT_EXPANDED)
+        } else {
+            Icon::new(IconName::PanelRight)
+        };
+        let label = crate::gpui_shell::config::ui_language(cx).text(Message::EditorRightSidebar);
+        toolbar_button("toggle-right-sidebar", icon, disabled)
+            .debug_selector(|| "toggle-right-sidebar".to_owned())
+            .aria_label(label)
+            .tooltip(label)
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.reader_focus_active(cx) {
                     this.clear_reader_focus(cx);
@@ -411,16 +415,14 @@ impl NebulaWorkspace {
         ));
         tabs.push((5, "side-panel-gpu", language.text(Message::GpuMonitorTitle), IconName::Cpu));
         tabs.push((6, "side-panel-ai", language.text(Message::AiChatTitle), IconName::Bot));
-        let label_limit = (width
-            - 16.0
-            - (tabs.len() + 1) as f32 * HEADER_CONTROL_SIZE
-            - tabs.len() as f32 * 2.0)
-            .max(0.0);
+        let label_limit =
+            (width - 16.0 - tabs.len() as f32 * HEADER_CONTROL_SIZE - tabs.len() as f32 * 2.0)
+                .max(0.0);
         let selected = self.details_tab(cx);
         let previous = self.details_panel.previous_tab;
         let serial = self.details_panel.transition;
         let background = cx.theme().secondary;
-        // 文档入口较多时标签横向滚动，关闭按钮始终留在右侧可点击区域。
+        // 文档与监控入口较多时标签横向滚动，保持单一方形命中目标。
         let mut header = h_flex()
             .id("workspace-details-tabs")
             .flex_1()
@@ -500,27 +502,7 @@ impl NebulaWorkspace {
             .flex_shrink_0()
             .px(px(8.0))
             .gap(px(2.0))
-            .child(header)
-            .child(
-                Button::new("workspace-details-close")
-                    .debug_selector(|| "workspace-details-close".to_owned())
-                    .ghost()
-                    .size(px(HEADER_CONTROL_SIZE))
-                    .flex_shrink_0()
-                    .icon(Icon::new(IconName::PanelRightClose).size(px(16.0)))
-                    .tooltip(language.text(Message::EditorDetailsClose))
-                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.modifiers == gpui::Modifiers::default()
-                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                        {
-                            view.toggle_side_panel(view.side_panel.view, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.toggle_side_panel(view.side_panel.view, cx)
-                    })),
-            )
+            .child(header.child(div().flex_1()))
             .into_any_element()
     }
 
@@ -579,7 +561,11 @@ impl NebulaWorkspace {
             .relative()
             .w(px(width))
             .h_full()
-            .pb(px(crate::gpui_shell::theme::PaneCardStyle::current(cx).margin.bottom))
+            .pb(px(if remote && matches!(self.side_panel.view, PanelView::Files) {
+                0.0
+            } else {
+                crate::gpui_shell::theme::PaneCardStyle::current(cx).margin.bottom
+            }))
             .child(self.render_details_header(width, window, cx))
             .child(div().flex_1().min_h_0().w_full().child(panel).with_animation(
                 ("details-content", self.details_panel.transition),
@@ -669,6 +655,10 @@ impl NebulaWorkspace {
         )
     }
 
+    pub(super) fn details_panel_resizing(&self) -> bool {
+        self.details_panel.resize.is_some()
+    }
+
     pub(super) fn update_details_panel_resize(
         &mut self,
         event: &gpui::MouseMoveEvent,
@@ -676,8 +666,13 @@ impl NebulaWorkspace {
         cx: &mut Context<Self>,
     ) {
         let Some(drag) = &mut self.details_panel.resize else { return };
-        if event.pressed_button != Some(MouseButton::Left) || !window.is_window_active() {
+        if !window.is_window_active() {
             self.cancel_details_panel_resize(cx);
+            return;
+        }
+        // Non-client moves can omit button state while capture is still active.
+        // Only MouseUp commits the drag; Escape or window deactivation cancels it.
+        if event.pressed_button != Some(MouseButton::Left) {
             return;
         }
         let maximum = panel_width(MAX_WIDTH, f32::from(window.viewport_size().width));

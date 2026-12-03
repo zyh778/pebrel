@@ -6,10 +6,12 @@ use std::sync::mpsc::Receiver;
 
 // Keep the terminal entity off the layout tree so tests control each viewport
 // and PTY event explicitly, while using real GPUI tasks and terminal parsing.
-struct Surface;
+struct Surface {
+    focus: FocusHandle,
+}
 impl Render for Surface {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full()
+        div().id("terminal-test-surface").size_full().track_focus(&self.focus)
     }
 }
 
@@ -20,6 +22,7 @@ impl TerminalView {
         self.session = Some(session);
         self.error = None;
         self.exited = None;
+        self.retain_failed_session = false;
         self.exec_context = None;
         self.suggest.suggest_env = crate::display::SuggestEnv::Wsl { distro: "Debian".into() };
         receiver
@@ -62,6 +65,33 @@ pub(in crate::gpui_shell::terminal) fn open(
     open_at(cx, None)
 }
 
+#[gpui::test]
+fn claude_permission_mode_survives_hooks_snapshot_and_resume(cx: &mut TestAppContext) {
+    let (view, window, _receiver) = open(cx);
+    view.update(window, |view, cx| {
+        view.agent_activity.begin_command(true);
+        for (mode, expected) in [
+            (Some("bypassPermissions"), "bypassPermissions"),
+            (None, "bypassPermissions"),
+            (Some("plan"), "plan"),
+            (Some("default"), "default"),
+        ] {
+            let mut payload = serde_json::json!({"hook_event_name":"UserPromptSubmit", "session_id":"saved-claude"});
+            if let Some(mode) = mode {
+                payload["permission_mode"] = mode.into();
+            }
+            let wire = format!("nebula-hook/1 source=claude pane={}\n{payload}", view.pane_id);
+            let event = crate::ai_hook::parse_remote_envelope(wire.as_bytes(), Some(view.pane_id)).unwrap();
+            assert!(view.handle_ai_hook(&event, cx));
+            let snapshot = serde_json::to_vec(&view.session_agent().unwrap()).unwrap();
+            let saved: crate::session::AgentSession = serde_json::from_slice(&snapshot).unwrap();
+            assert_eq!(saved.resume_command().unwrap(), format!("claude --resume saved-claude --permission-mode {expected}"));
+        }
+        let old: crate::session::AgentSession = serde_json::from_str(r#"{"source":"claude","session_id":"old"}"#).unwrap();
+        assert_eq!(old.resume_command().as_deref(), Some("claude --resume old"));
+    });
+}
+
 fn open_at(
     cx: &mut TestAppContext,
     cwd: Option<std::path::PathBuf>,
@@ -89,8 +119,11 @@ fn open_at(
             )
         });
         let receiver = view.update(cx, |view, _| view.install_completion_test_session());
+        // 测试直接发送按键前也需聚焦终端；只挂接焦点，不让真实布局改变手动设置的网格。
+        let focus = view.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
         result = Some((view, receiver));
-        Root::new(cx.new(|_| Surface), window, cx)
+        Root::new(cx.new(|_| Surface { focus }), window, cx)
     });
     let (view, receiver) = result.unwrap();
     (view, window, receiver)
@@ -114,10 +147,51 @@ fn refresh_completion_from_grid(view: &mut TerminalView, cx: &mut Context<Termin
             &view.suggest.line_buf,
             &view.suggest.suggest_env,
         )
+        .or_else(|| {
+            view.suggest
+                .completion_popup_requested
+                .then(|| view.suggest.completion_prefix_from_raw_grid(&term, cursor))
+                .flatten()
+        })
         .map(|line| line.input);
         (line, Some((cursor.line.0 as usize, cursor.column.0)))
     };
     view.refresh_suggestion_from_snapshot(line, anchor, cx);
+}
+
+#[gpui::test]
+fn command_history_clear_invalidates_other_windows_and_cancels_pending_results(
+    cx: &mut TestAppContext,
+) {
+    use crate::gpui_shell::completion_history::ClearState;
+    let (first, window, _first_input) = open(cx);
+    window.run_until_parked();
+    first.update(window, |view, _| {
+        view.suggest.begin_completion_query("old query".into(), false);
+        view.suggest.suggestion = "old recorded command".into();
+        view.suggest.completion_popup_requested = true;
+    });
+    let (second, window, _second_input) = open(cx);
+    window.run_until_parked();
+    let cancellation = second.update(window, |view, cx| {
+        view.ghost_enabled = true;
+        view.completion_style = crate::display::CompletionStyle::Hybrid;
+        view.refresh_suggestion_from_snapshot(Some("systemc".into()), Some((0, 7)), cx);
+        let cancellation = view.suggestion_task.as_ref().unwrap().cancellation();
+        cx.set_global(ClearState::Finished(Ok(())));
+        cancellation
+    });
+    window.run_until_parked();
+    assert!(cancellation.is_cancelled());
+    for view in [first, second] {
+        view.read_with(window, |view, _| {
+            assert!(view.suggestion_task.is_none());
+            assert!(view.suggest.suggestion.is_empty());
+            assert!(!view.suggest.completion_query_matches("old query"));
+            assert!(view.suggest.completion_items.is_empty());
+            assert!(!view.suggest.completion_popup_requested);
+        });
+    }
 }
 
 #[gpui::test]
@@ -303,6 +377,56 @@ fn issue_353_history_uses_echoed_command_and_refreshes_on_all_platforms(cx: &mut
 }
 
 #[gpui::test]
+fn nested_path_completion_after_native_tab_keeps_the_shell_in_control(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    let (view, window, receiver) = open(cx);
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.suggest.suggest_env = crate::display::SuggestEnv::Local;
+            view.completion_style = crate::display::CompletionStyle::Inline;
+            // Some shell integrations report prompt start without OSC 133;B.
+            view.session.as_ref().unwrap().term.lock().nebula_add_prompt_mark();
+            feed(view, b"> ");
+            view.ghost_enabled = false;
+            view.replace_text_in_range(None, "cd lin", window, cx);
+            feed(view, b"cd lin");
+            view.on_terminal_tab(&TerminalTab, window, cx);
+            assert!(view.suggest.line_buf.is_empty());
+            // The shell completed the parent directory; only subsequent typing
+            // is present in the mirror when Pebrel next considers a suggestion.
+            feed(view, b"gting/");
+            view.ghost_enabled = true;
+            view.replace_text_in_range(None, "li", window, cx);
+            feed(view, b"li");
+            refresh_completion_from_grid(view, cx);
+            assert!(view.suggest.screen_line.is_empty(), "a path suffix is not a command line");
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            assert!(view.suggest.suggestion.is_empty());
+            assert!(view.suggest.completion_items.is_empty());
+            view.on_terminal_tab(&TerminalTab, window, cx);
+        })
+    });
+    // A prompt marker may precede its editor capability report. Let the normal
+    // bounded query fallback deliver Tab when this shell never reports one.
+    window.run_until_parked();
+    window.executor().advance_clock(std::time::Duration::from_secs(1));
+    window.run_until_parked();
+    let input: Vec<u8> = receiver
+        .try_iter()
+        .filter_map(|message| match message {
+            Msg::Input(bytes) => Some(bytes.into_owned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(input, b"cd lin\tli\t", "both Tabs must reach the native editor unchanged");
+}
+
+#[gpui::test]
 fn completion_never_accepts_a_candidate_for_partial_pty_echo(cx: &mut TestAppContext) {
     use gpui::EntityInputHandler as _;
     let directory = tempfile::tempdir().unwrap();
@@ -351,12 +475,18 @@ fn completion_mode_hybrid_lists_without_writing_and_cancels_pending_results(
 ) {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("mode-candidate.txt"), b"").unwrap();
+    std::fs::write(directory.path().join("mode-choice.txt"), b"").unwrap();
+    crate::completion::record_command(
+        &crate::nebula_history::HistoryScope::Local,
+        "nvim mode-cached.txt",
+        directory.path().to_str().unwrap(),
+    );
     let (view, window, receiver) = open_at(cx, Some(directory.path().to_path_buf()));
     view.update(window, |view, cx| {
         view.suggest.suggest_env = crate::display::SuggestEnv::Local;
         view.ghost_enabled = true;
         view.completion_style = crate::display::CompletionStyle::Hybrid;
-        feed(view, "❯ cat mode-c".as_bytes());
+        feed(view, "❯ nvim mode-c".as_bytes());
         refresh_completion_from_grid(view, cx);
     });
     window.run_until_parked();
@@ -386,6 +516,12 @@ fn completion_mode_hybrid_lists_without_writing_and_cancels_pending_results(
     );
     view.update(window, |view, cx| {
         assert_eq!(view.suggest.completion_items[0].insert, "andidate.txt");
+        assert_eq!(view.suggest.completion_items[1].insert, "hoice.txt");
+        assert_eq!(view.suggest.completion_items.len(), 2);
+        assert_eq!(view.suggest.completion_selected, Some(0));
+        assert!(view.handle_completion_key("tab", cx));
+        assert_eq!(view.suggest.completion_selected, Some(1));
+        assert!(view.handle_completion_key("tab", cx));
         assert_eq!(view.suggest.completion_selected, Some(0));
         crate::display::nebula_input_char(&mut view.suggest, 'a');
         feed(view, b"a");
@@ -495,7 +631,10 @@ fn issue_358_history_popup_matches_a_command_prefix_without_a_trailing_space(
             feed(view, format!("\x1b[2J\x1b[H❯ {command}").as_bytes());
             view.commit_line(cx);
             view.process_event(Event::CommandStart, cx);
-            view.process_event(Event::CommandDone { exit_code: Some(0) }, cx);
+            view.process_event(
+                Event::CommandDone { exit_code: Some(0), empty_prompt_zone: false },
+                cx,
+            );
         }
         feed(view, "\x1b[2J\x1b[H❯ cls".as_bytes());
         view.ghost_enabled = true;
@@ -540,6 +679,141 @@ fn issue_358_history_popup_matches_a_command_prefix_without_a_trailing_space(
             assert_eq!(input, b";notepad", "accept the candidate without submitting the command");
         });
     });
+}
+
+#[gpui::test]
+fn hybrid_tab_opens_history_behind_native_prediction_without_writing(cx: &mut TestAppContext) {
+    let (view, window, receiver) = open(cx);
+    view.update(window, |view, cx| {
+        let scope = crate::nebula_history::HistoryScope::Wsl("issue358-prediction".into());
+        view.suggest.suggest_env = crate::display::SuggestEnv::Shell { scope };
+        for command in ["cls;calc", "cls;notepad"] {
+            feed(view, format!("\x1b[2J\x1b[H❯ {command}").as_bytes());
+            view.commit_line(cx);
+            view.process_event(Event::CommandStart, cx);
+            view.process_event(
+                Event::CommandDone { exit_code: Some(0), empty_prompt_zone: false },
+                cx,
+            );
+        }
+        view.ghost_enabled = true;
+        view.completion_style = crate::display::CompletionStyle::Hybrid;
+        feed(view, "\x1b[2J\x1b[H❯ ".as_bytes());
+        refresh_completion_from_grid(view, cx);
+        crate::display::nebula_input_text(&mut view.suggest, "cls");
+        feed(view, b"cls\x1b[90m;notepad\x1b[0m\x1b[8D");
+        refresh_completion_from_grid(view, cx);
+        assert!(view.suggest.screen_line.is_empty(), "normal capture rejects shell prediction");
+    });
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| view.on_terminal_tab(&TerminalTab, window, cx));
+    });
+    window.run_until_parked();
+    view.update(window, |view, cx| {
+        assert_eq!(view.suggest.screen_line, "cls");
+        assert_eq!(view.suggest.completion_items.len(), 2);
+        assert!(receiver.try_iter().all(|message| !matches!(message, Msg::Input(_))));
+        refresh_completion_from_grid(view, cx);
+        assert!(view.suggest.completion_popup_requested, "the next frame keeps the list open");
+    });
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.on_key_down(
+                &KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let input: Vec<u8> = receiver
+        .try_iter()
+        .filter_map(|message| match message {
+            Msg::Input(bytes) => Some(bytes.into_owned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(input, b";notepad", "acceptance excludes the prediction and never submits");
+}
+
+#[gpui::test]
+fn hybrid_tab_with_a_native_editor_queries_it_instead_of_the_mirror(cx: &mut TestAppContext) {
+    let (view, window, receiver) = open(cx);
+    view.update(window, |view, cx| {
+        view.ghost_enabled = true;
+        view.completion_style = crate::display::CompletionStyle::Hybrid;
+        view.completion_editor.advertise("fixture");
+        feed(view, "❯ ".as_bytes());
+        view.session.as_ref().unwrap().term.lock().nebula_add_prompt_mark();
+        refresh_completion_from_grid(view, cx);
+        crate::display::nebula_input_text(&mut view.suggest, "cls");
+        feed(view, b"cls\x1b[90m;notepad\x1b[0m\x1b[8D");
+        refresh_completion_from_grid(view, cx);
+        {
+            let term = view.session.as_ref().unwrap().term.lock();
+            let cursor = term.grid().cursor.point;
+            assert!(view.suggest.completion_prefix_from_raw_grid(&term, cursor).is_some());
+        }
+    });
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| view.on_terminal_tab(&TerminalTab, window, cx));
+    });
+    view.update(window, |view, _| {
+        assert!(view.completion_editor.is_querying());
+        assert!(view.suggest.screen_line.is_empty(), "the mirror does not answer first");
+        assert_eq!(
+            receiver.try_iter().filter(|message| matches!(message, Msg::Input(_))).count(),
+            1,
+            "only the native editor query reaches the PTY"
+        );
+    });
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| view.on_terminal_tab(&TerminalTab, window, cx));
+    });
+    view.update(window, |view, _| {
+        assert!(view.completion_editor.is_querying());
+        assert!(receiver.try_iter().all(|message| !matches!(message, Msg::Input(_))));
+    });
+}
+
+#[gpui::test]
+fn hybrid_tab_yields_after_cursor_edit_or_history_even_when_typed_prefix_matches(
+    cx: &mut TestAppContext,
+) {
+    for key in ["home", "up", "ctrl-r"] {
+        let (view, window, receiver) = open(cx);
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.ghost_enabled = true;
+                view.completion_style = crate::display::CompletionStyle::Hybrid;
+                crate::display::nebula_input_text(&mut view.suggest, "existing");
+                feed(view, "❯ existing".as_bytes());
+                refresh_completion_from_grid(view, cx);
+                view.on_key_down(
+                    &KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse(key).unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+                receiver.try_iter().for_each(drop);
+                // A frame before the control key echoes must not restore trust.
+                refresh_completion_from_grid(view, cx);
+                crate::display::nebula_input_text(&mut view.suggest, "cls");
+                feed(view, "\x1b[2J\x1b[H❯ clsexisting\x1b[8D".as_bytes());
+                refresh_completion_from_grid(view, cx);
+                view.on_terminal_tab(&TerminalTab, window, cx);
+                assert!(!view.suggest.completion_popup_requested, "{key} invalidates mirror trust");
+                assert!(receiver.try_iter().any(|message| matches!(message, Msg::Input(_))));
+            });
+        });
+    }
 }
 
 #[gpui::test]
@@ -614,7 +888,7 @@ fn ended_command_does_not_leave_osc_progress_running(cx: &mut TestAppContext) {
             view.process_event(Event::CommandStart, cx);
             view.process_event(Event::Progress { state: 3, value: None }, cx);
             assert_eq!(view.sidebar_activity(), SidebarActivity::Running);
-            view.process_event(Event::CommandDone { exit_code }, cx);
+            view.process_event(Event::CommandDone { exit_code, empty_prompt_zone: false }, cx);
             let expected = if exit_code.is_some_and(|code| code != 0) {
                 SidebarActivity::CommandFailed
             } else {
@@ -662,7 +936,7 @@ fn ssh_tab_name_and_hover_preserve_host_identity_across_remote_titles(cx: &mut T
         view.ssh_label = Some("SG-1 新加坡".into());
         view.process_event(Event::CwdReport("/srv/project".into()), cx);
         view.process_event(Event::Title("NEBULA|/srv/project|main|htop".into()), cx);
-        assert_eq!(view.tab_label(), "SG-1 新加坡");
+        assert_eq!(view.tab_label(cx), "SG-1 新加坡");
         assert_eq!(
             view.tab_tooltip("SG-1 新加坡"),
             "SG-1 新加坡\nroot@192.0.2.10:2222\n/srv/project\nhtop"
@@ -671,23 +945,86 @@ fn ssh_tab_name_and_hover_preserve_host_identity_across_remote_titles(cx: &mut T
             view.tab_tooltip("手动命名").starts_with("手动命名\nSG-1 新加坡\nroot@192.0.2.10:2222")
         );
         view.ssh_label = None;
-        assert_eq!(view.tab_label(), "root@192.0.2.10:2222");
+        assert_eq!(view.tab_label(cx), "root@192.0.2.10:2222");
     });
 }
 
 #[gpui::test]
-fn ai_tab_hover_shows_full_directory_and_reported_task_but_not_stale_task(cx: &mut TestAppContext) {
+fn ai_tab_name_shows_reported_task_and_restores_directory_on_exit(cx: &mut TestAppContext) {
     let (view, window, _) = open(cx);
     view.update(window, |view, cx| {
         view.process_event(Event::CwdReport("/home/test/很长的项目目录".into()), cx);
-        view.running_program = Some("codex".into());
-        view.process_event(Event::Title("修复 SSH 标签名称".into()), cx);
-        assert_eq!(view.tab_label(), "很长的项目目录");
-        let hover = view.tab_tooltip(&view.tab_label());
+        for program in ["codex", "claude", "pi", "opencode", "qoder"] {
+            view.running_program = Some(program.into());
+            assert_eq!(
+                view.tab_label(cx),
+                "很长的项目目录",
+                "a new task must not inherit an old title"
+            );
+            view.process_event(Event::Title("修复 SSH 标签名称".into()), cx);
+            assert_eq!(view.tab_label(cx), "修复 SSH 标签名称", "{program}");
+            let hover = view.tab_tooltip(&view.tab_label(cx));
+            assert!(hover.contains("/home/test/很长的项目目录"));
+            assert!(hover.contains("修复 SSH 标签名称"));
+            view.process_event(
+                Event::CommandDone { exit_code: Some(0), empty_prompt_zone: false },
+                cx,
+            );
+            assert_eq!(view.tab_label(cx), "很长的项目目录");
+            assert!(!view.tab_tooltip(&view.tab_label(cx)).contains("修复 SSH 标签名称"));
+        }
+    });
+}
+
+#[gpui::test]
+fn static_tab_titles_keep_the_directory_while_hover_names_the_ai_task(cx: &mut TestAppContext) {
+    let (view, window, _) = open(cx);
+    view.update(window, |view, cx| {
+        view.process_event(Event::CwdReport("/home/test/很长的项目目录".into()), cx);
+        view.running_program = Some("pi".into());
+        view.process_event(Event::Title("VALE".into()), cx);
+        cx.global_mut::<Settings>().static_tab_titles = false;
+        assert_eq!(view.tab_label(cx), "VALE");
+
+        cx.global_mut::<Settings>().static_tab_titles = true;
+        assert_eq!(view.tab_label(cx), "很长的项目目录");
+        let hover = view.tab_tooltip(&view.tab_label(cx));
         assert!(hover.contains("/home/test/很长的项目目录"));
-        assert!(hover.contains("修复 SSH 标签名称"));
-        view.process_event(Event::CommandDone { exit_code: Some(0) }, cx);
-        assert!(!view.tab_tooltip(&view.tab_label()).contains("修复 SSH 标签名称"));
+        assert!(hover.contains("VALE"), "the running task is still visible: {hover}");
+
+        cx.global_mut::<Settings>().static_tab_titles = false;
+        assert_eq!(view.tab_label(cx), "VALE");
+
+        cx.global_mut::<Settings>().static_tab_titles = true;
+        view.process_event(Event::CommandDone { exit_code: Some(0), empty_prompt_zone: false }, cx);
+        assert_eq!(view.tab_label(cx), "很长的项目目录");
+    });
+}
+
+#[gpui::test]
+fn ai_task_name_preserves_remote_identity_in_hover_and_shell_fallback(cx: &mut TestAppContext) {
+    let (view, window, _) = open(cx);
+    view.update(window, |view, cx| {
+        view.ssh_destination = Some("root@192.0.2.10:2222".into());
+        view.ssh_label = Some("SG-1 新加坡".into());
+        view.cwd = "/srv/project".into();
+        view.running_program = Some("claude".into());
+        for title in ["", "shell", "claude", "Claude Code", "/srv/project", "root@192.0.2.10:2222"]
+        {
+            view.process_event(Event::Title(title.into()), cx);
+            assert_eq!(view.tab_label(cx), "SG-1 新加坡", "{title}");
+        }
+        view.process_event(Event::Title("修复登录失败".into()), cx);
+        assert_eq!(view.tab_label(cx), "修复登录失败");
+        assert_eq!(
+            view.tab_tooltip(&view.tab_label(cx)),
+            "修复登录失败\nSG-1 新加坡\nroot@192.0.2.10:2222\n/srv/project\nclaude · 修复登录失败"
+        );
+        view.process_event(Event::CommandDone { exit_code: Some(0), empty_prompt_zone: false }, cx);
+        assert_eq!(view.tab_label(cx), "SG-1 新加坡");
+        view.running_program = Some("htop".into());
+        view.process_event(Event::Title("ordinary application title".into()), cx);
+        assert_eq!(view.tab_label(cx), "SG-1 新加坡");
     });
 }
 
@@ -701,7 +1038,7 @@ fn review_regression_cold_resume_survives_initial_prompt_and_clears_on_exit(
         view.seed_ai_session("codex".into(), "saved-42".into(), cx);
         assert!(receiver.try_recv().is_err(), "do not submit into shell initialization");
         assert_eq!(view.session_agent().unwrap().session_id.as_deref(), Some("saved-42"));
-        view.process_event(Event::CommandDone { exit_code: Some(0) }, cx);
+        view.process_event(Event::CommandDone { exit_code: Some(0), empty_prompt_zone: false }, cx);
         assert!(view.pending_shell_command.is_some());
         feed(view, b"\x1b]133;A\x07hello@host:/home/hello$ ");
         view.process_event(Event::Wakeup, cx);
@@ -710,7 +1047,7 @@ fn review_regression_cold_resume_survives_initial_prompt_and_clears_on_exit(
         assert!(view.ai_session.is_none(), "submission is not confirmation");
         assert!(matches!(receiver.try_recv().unwrap(), Msg::Input(bytes) if bytes.as_ref() == b"codex resume saved-42"));
         // The initial shell edge cannot consume the pending Enter or identity.
-        view.process_event(Event::CommandDone { exit_code: Some(0) }, cx);
+        view.process_event(Event::CommandDone { exit_code: Some(0), empty_prompt_zone: false }, cx);
         assert!(view.recovery.awaiting_confirmation);
         feed(view, b"codex resume saved-42");
         view.flush_pending_runtime_submit(cx);
@@ -723,7 +1060,7 @@ fn review_regression_cold_resume_survives_initial_prompt_and_clears_on_exit(
         event.pane = Some(view.pane_id);
         assert!(view.handle_ai_hook(&event, cx));
         assert_eq!(view.ai_session.as_ref().unwrap().session_id, "saved-42");
-        view.process_event(Event::CommandDone { exit_code: Some(0) }, cx);
+        view.process_event(Event::CommandDone { exit_code: Some(0), empty_prompt_zone: false }, cx);
         assert!(view.running_program.is_none());
         assert!(view.ai_session.is_none(), "both foreground fields must clear together");
         assert!(view.runtime_agent().is_none());
@@ -800,6 +1137,7 @@ fn failed_cold_resume_keeps_target_for_retry(cx: &mut TestAppContext) {
     window.update(|_, cx| {
         view.update(cx, |view, cx| {
             let saved = crate::session::AgentSession {
+                permission_mode: None,
                 source: "codex".into(),
                 session_id: Some("saved-42".into()),
                 session_file: None,
@@ -812,7 +1150,10 @@ fn failed_cold_resume_keeps_target_for_retry(cx: &mut TestAppContext) {
             view.flush_pending_runtime_submit(cx);
             view.process_event(Event::CommandStart, cx);
             feed(view, b"\r\nNo session found matching 'saved-42'\r\n");
-            view.process_event(Event::CommandDone { exit_code: Some(1) }, cx);
+            view.process_event(
+                Event::CommandDone { exit_code: Some(1), empty_prompt_zone: false },
+                cx,
+            );
             assert!(view.ai_session.is_none());
             assert_eq!(view.session_agent(), Some(saved));
             assert!(view.recovery.awaiting_confirmation);
@@ -841,6 +1182,36 @@ fn review_regression_saved_identity_without_a_resume_command_is_not_live(cx: &mu
             assert!(view.running_program.is_none());
         })
     });
+}
+
+#[gpui::test]
+fn structural_layout_during_startup_commits_without_the_window_grace(cx: &mut TestAppContext) {
+    let (view, window, receiver) = open(cx);
+    window.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.mark_structural_resize();
+            view.set_layout(
+                point(px(0.0), px(0.0)),
+                px(10.0),
+                px(20.0),
+                size(px(1200.0), px(700.0)),
+                1.0,
+                cx,
+            );
+        });
+    });
+    let sizes: Vec<_> = receiver
+        .try_iter()
+        .filter_map(|message| match message {
+            Msg::Resize(size) => Some((size.num_cols, size.num_lines)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizes, [(120, 35)], "explicit layout precedes the next input immediately");
+    window.run_until_parked();
+    window.executor().advance_clock(TerminalView::STARTUP_GRID_GRACE);
+    window.run_until_parked();
+    assert!(!receiver.try_iter().any(|message| matches!(message, Msg::Resize(_))));
 }
 
 #[gpui::test]
@@ -914,6 +1285,7 @@ fn shutdown_waits_for_missing_native_identity_but_keeps_a_known_target(cx: &mut 
 fn different_native_session_cannot_confirm_or_erase_a_pending_resume() {
     use super::startup_command::SessionRecovery;
     let saved = crate::session::AgentSession {
+        permission_mode: None,
         source: "pi".into(),
         session_id: Some("saved".into()),
         session_file: None,
@@ -922,6 +1294,7 @@ fn different_native_session_cannot_confirm_or_erase_a_pending_resume() {
     recovery.target = Some(saved.clone());
     recovery.awaiting_confirmation = true;
     assert!(!recovery.confirm(crate::session::AgentSession {
+        permission_mode: None,
         session_id: Some("unrelated".into()),
         ..saved.clone()
     }));
@@ -937,6 +1310,7 @@ fn native_acknowledgements_keep_known_files_when_a_bridge_omits_the_path() {
     use super::startup_command::SessionRecovery;
     for source in ["claude", "codex", "pi", "omp", "gemini", "opencode", "kimi"] {
         let saved = crate::session::AgentSession {
+            permission_mode: None,
             source: source.into(),
             session_id: Some("saved-conversation".into()),
             session_file: Some("/sessions/conversation.jsonl".into()),
@@ -967,6 +1341,7 @@ fn cold_resume_normalizes_codex_identity_before_waiting_for_native_confirmation(
         let path = format!(r"C:\Users\user\.codex\sessions\rollout-date-{thread}.jsonl");
         view.restore_agent(
             crate::session::AgentSession {
+                permission_mode: None,
                 source: "codex".into(),
                 session_id: Some("obsolete-hook-group".into()),
                 session_file: Some(path.clone()),
@@ -1013,6 +1388,7 @@ fn cold_resume_of_supported_clis_waits_for_the_shell_and_preserves_each_target(
         let (view, window, receiver) = open(cx);
         view.update(window, |view, cx| {
             let saved = crate::session::AgentSession {
+                permission_mode: None,
                 source: source.into(),
                 session_id: Some("saved-conversation".into()),
                 session_file: None,
@@ -1039,6 +1415,7 @@ fn cold_resume_of_supported_clis_waits_for_the_shell_and_preserves_each_target(
 fn file_only_recovery_requires_the_provider_to_confirm_that_file() {
     use super::startup_command::SessionRecovery;
     let saved = crate::session::AgentSession {
+        permission_mode: None,
         source: "pi".into(),
         session_id: None,
         session_file: Some("/sessions/selected.jsonl".into()),
@@ -1047,6 +1424,7 @@ fn file_only_recovery_requires_the_provider_to_confirm_that_file() {
     recovery.target = Some(saved.clone());
     recovery.awaiting_confirmation = true;
     assert!(!recovery.confirm(crate::session::AgentSession {
+        permission_mode: None,
         source: "pi".into(),
         session_id: Some("unrelated".into()),
         session_file: None,
@@ -1054,6 +1432,7 @@ fn file_only_recovery_requires_the_provider_to_confirm_that_file() {
     assert!(recovery.awaiting_confirmation);
     assert_eq!(recovery.target, Some(saved.clone()));
     assert!(recovery.confirm(crate::session::AgentSession {
+        permission_mode: None,
         session_id: Some("selected-native-id".into()),
         ..saved
     }));
@@ -1068,6 +1447,7 @@ fn cold_resume_preserves_codex_id_with_a_legacy_native_file(cx: &mut TestAppCont
             Some(view.pane_id),
         ).unwrap();
         let reported = crate::session::AgentSession {
+            permission_mode: None,
             source: event.source,
             session_id: event.session_id,
             session_file: event.session_file,
@@ -1090,12 +1470,37 @@ fn cold_resume_preserves_codex_id_with_a_legacy_native_file(cx: &mut TestAppCont
     });
 }
 
+#[gpui::test]
+fn codex_snapshot_without_an_id_queues_the_native_picker_at_the_shell_prompt(
+    cx: &mut TestAppContext,
+) {
+    let (view, window, receiver) = open(cx);
+    view.update(window, |view, cx| {
+        let saved = crate::session::AgentSession {
+            permission_mode: None,
+            source: "codex".into(),
+            session_id: None,
+            session_file: None,
+        };
+        view.restore_agent(saved.clone(), cx);
+        assert!(receiver.try_iter().all(|message| !matches!(message, Msg::Input(_))));
+        feed(view, b"\x1b]133;A\x07user@host:~$ ");
+        view.process_event(Event::Wakeup, cx);
+        assert!(receiver.try_iter().any(|message| {
+            matches!(message, Msg::Input(bytes) if bytes.as_ref() == b"codex resume")
+        }));
+        assert!(view.recovery_pending());
+        assert_eq!(view.session_agent(), Some(saved));
+    });
+}
+
 fn submit_codex_restore(
     view: &mut TerminalView,
     receiver: &Receiver<Msg>,
     cx: &mut Context<TerminalView>,
 ) -> crate::session::AgentSession {
     let saved = crate::session::AgentSession {
+        permission_mode: None,
         source: "codex".into(),
         session_id: Some("saved-missing".into()),
         session_file: None,
@@ -1118,7 +1523,7 @@ fn missing_codex_target_opens_the_native_chooser_and_confirms_the_users_choice(
     view.update(window, |view, cx| {
         let saved = submit_codex_restore(view, &receiver, cx);
         feed(view, b"\r\nERROR: No saved session found with ID saved-missing. Run codex resume without an ID.\r\n");
-        view.process_event(Event::CommandDone { exit_code: Some(1) }, cx);
+        view.process_event(Event::CommandDone { exit_code: Some(1), empty_prompt_zone: false }, cx);
         assert_eq!(view.session_agent(), Some(saved));
         assert!(view.pending_shell_command.is_some());
         assert!(receiver.try_iter().all(|message| !matches!(message, Msg::Input(_))));
@@ -1129,11 +1534,13 @@ fn missing_codex_target_opens_the_native_chooser_and_confirms_the_users_choice(
         }));
         assert!(view.recovery_pending(), "opening a chooser is not a recovered conversation");
         let selected = crate::session::AgentSession {
+            permission_mode: None,
             source: "codex".into(),
             session_id: Some("0199a213-c2a4-7cf5-8f6b-d746fbb6e86c".into()),
             session_file: Some("/sessions/rollout-date-0199a213-c2a4-7cf5-8f6b-d746fbb6e86c.jsonl".into()),
         };
         assert!(!view.recovery.accepts(&crate::session::AgentSession {
+            permission_mode: None,
             source: "claude".into(),
             ..selected.clone()
         }));
@@ -1168,7 +1575,7 @@ fn unrelated_codex_failures_do_not_replace_the_saved_target(cx: &mut TestAppCont
         view.update(window, |view, cx| {
             let saved = submit_codex_restore(view, &receiver, cx);
             feed(view, format!("\r\n{message}\r\n").as_bytes());
-            view.process_event(Event::CommandDone { exit_code }, cx);
+            view.process_event(Event::CommandDone { exit_code, empty_prompt_zone: false }, cx);
             assert!(view.pending_shell_command.is_none(), "{message}: {exit_code:?}");
             assert_eq!(view.session_agent(), Some(saved));
         });
@@ -1228,7 +1635,7 @@ fn lifecycle_only_hook_cannot_replace_a_verified_rollout_id(cx: &mut TestAppCont
     let (view, window, _) = open(cx);
     view.update(window, |view, cx| {
         let id = "0199a213-c2a4-7cf5-8f6b-d746fbb6e86c";
-        let target = crate::session::AgentSession { source: "codex".into(), session_id: Some(id.into()),
+        let target = crate::session::AgentSession { permission_mode: None, source: "codex".into(), session_id: Some(id.into()),
             session_file: Some(format!("C:/sessions/rollout-date-{id}.jsonl")) };
         assert!(view.recovery.confirm(target.clone()));
         view.ai_session = Some(crate::display::AiSessionIdentity { source: "codex".into(), session_id: id.into() });
@@ -1251,7 +1658,7 @@ fn a_failed_codex_chooser_does_not_start_an_automatic_retry_loop(cx: &mut TestAp
         let saved = submit_codex_restore(view, &receiver, cx);
         let error = b"\r\nERROR: No saved session found with ID saved-missing.\r\n";
         feed(view, error);
-        view.process_event(Event::CommandDone { exit_code: Some(1) }, cx);
+        view.process_event(Event::CommandDone { exit_code: Some(1), empty_prompt_zone: false }, cx);
         feed(view, b"\x1b]133;A\x07user@host:~$ ");
         view.flush_pending_shell_command(cx);
         feed(view, b"codex resume");
@@ -1259,11 +1666,56 @@ fn a_failed_codex_chooser_does_not_start_an_automatic_retry_loop(cx: &mut TestAp
         view.process_event(Event::CommandStart, cx);
         receiver.try_iter().for_each(drop);
         feed(view, error);
-        view.process_event(Event::CommandDone { exit_code: Some(1) }, cx);
+        view.process_event(Event::CommandDone { exit_code: Some(1), empty_prompt_zone: false }, cx);
         assert!(view.pending_shell_command.is_none());
         assert_eq!(view.session_agent(), Some(saved));
         assert!(view.can_retry_recovery());
         assert!(receiver.try_iter().all(|message| !matches!(message, Msg::Input(_))));
+    });
+}
+
+#[gpui::test]
+fn shift_home_and_end_reach_the_local_powershell_editor(cx: &mut TestAppContext) {
+    let (view, window, receiver) = open(cx);
+    window.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.suggest.suggest_env = crate::display::SuggestEnv::Local;
+            view.exec_context = Some(crate::runtime_exec::PaneExecContext::from_pty_options(
+                &nebula_terminal::tty::Options {
+                    shell: Some(nebula_terminal::tty::Shell::new("powershell.exe".into(), vec![])),
+                    ..Default::default()
+                },
+            ));
+            for (token, forwarded) in
+                [(None, true), (Some("pwsh:42"), true), (Some("bash:43"), false)]
+            {
+                if let Some(token) = token {
+                    view.suggest.completion_shell_report("pebrel_shell", token);
+                }
+                for chord in ["shift-home", "shift-end"] {
+                    let event = KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse(chord).unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    let expected = keymap::encode(&event.keystroke, &view.term_mode()).unwrap();
+                    view.on_key_down(&event, window, cx);
+                    let input: Vec<_> = receiver
+                        .try_iter()
+                        .filter_map(|msg| match msg {
+                            Msg::Input(bytes) => Some(bytes.into_owned()),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                    assert_eq!(
+                        input,
+                        if forwarded { expected } else { vec![] },
+                        "{token:?} {chord}"
+                    );
+                }
+            }
+        });
     });
 }
 
@@ -1315,7 +1767,7 @@ fn remote_scroll_reuses_mouse_alternate_screen_and_history_routing(cx: &mut Test
                 b"\x1b[?1000h\x1b[?1006h",
             );
             receiver.try_iter().for_each(drop);
-            view.runtime_scroll(2, 3, 4, window, cx).unwrap();
+            view.runtime_scroll(2, 3, 4, false, window, cx).unwrap();
             let bytes: Vec<u8> = receiver
                 .try_iter()
                 .filter_map(|m| match m {
@@ -1329,7 +1781,7 @@ fn remote_scroll_reuses_mouse_alternate_screen_and_history_routing(cx: &mut Test
                 &mut *view.session.as_ref().unwrap().term.lock(),
                 b"\x1b[?1000l\x1b[?1006l\x1b[?1049h\x1b[?1007h",
             );
-            view.runtime_scroll(-2, 3, 4, window, cx).unwrap();
+            view.runtime_scroll(-2, 3, 4, true, window, cx).unwrap();
             let bytes: Vec<u8> = receiver
                 .try_iter()
                 .filter_map(|m| match m {
@@ -1343,10 +1795,17 @@ fn remote_scroll_reuses_mouse_alternate_screen_and_history_routing(cx: &mut Test
             for _ in 0..40 {
                 parser.advance(&mut *view.session.as_ref().unwrap().term.lock(), b"history\r\n");
             }
-            view.runtime_scroll(3, 3, 4, window, cx).unwrap();
+            // 排队中的手机滚轮遇到应用已退出备用屏，不能移动 PC 历史。
+            view.runtime_scroll(3, 3, 4, true, window, cx).unwrap();
+            assert_eq!(view.session.as_ref().unwrap().term.lock().grid().display_offset(), 0);
+            parser.advance(&mut *view.session.as_ref().unwrap().term.lock(), b"\x1b[?1000h");
+            view.runtime_scroll(3, 3, 4, true, window, cx).unwrap();
+            assert!(receiver.try_iter().all(|m| !matches!(m, Msg::Input(_))));
+            parser.advance(&mut *view.session.as_ref().unwrap().term.lock(), b"\x1b[?1000l");
+            view.runtime_scroll(3, 3, 4, false, window, cx).unwrap();
             assert_eq!(view.session.as_ref().unwrap().term.lock().grid().display_offset(), 3);
             assert!(receiver.try_iter().all(|m| !matches!(m, Msg::Input(_))));
-            assert!(view.runtime_scroll(1, 400, 0, window, cx).is_err());
+            assert!(view.runtime_scroll(1, 400, 0, false, window, cx).is_err());
         });
     });
 }

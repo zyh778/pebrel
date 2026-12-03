@@ -9,7 +9,7 @@
 //!   fit/alignment/透明度语义；图自身透明度独立于窗口 opacity）。
 //!
 //! 设置来源是共享层 `nebula_settings`（新增壁纸五键），解码结果按
-//! (路径, 文件状态) 缓存；加载在后台串行执行，绘制只复用一张纹理。
+//! (路径, 文件状态) 缓存；后台串行准备原图和设置页复用的模糊图。
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::platform::window_material::{apply_windows_accent_policy, background_appearance};
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Bounds, ContentMask, Corners, Hsla, IntoElement, ParentElement, Pixels, RenderImage,
     Styled, Window, WindowBackgroundAppearance, div, fill, point, px, size,
@@ -27,9 +28,13 @@ use image::{Frame, RgbaImage};
 mod animated;
 mod budgets;
 mod image_loader;
+mod optics;
+mod tab_bar;
+pub(crate) use tab_bar::{tab_bar_material_is_custom, tab_bar_surface_opacity};
 pub(crate) mod preview;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests;
+pub(super) mod workspace_strip;
 use nebula_settings::BlurModeName;
 
 use crate::renderer::image::{BackgroundImageAlignment, BackgroundImageFit, wallpaper_rect};
@@ -39,6 +44,7 @@ use crate::renderer::image::{BackgroundImageAlignment, BackgroundImageFit, wallp
 pub struct VisualEffects {
     pub opacity: f32,
     pub blur: BlurModeName,
+    tab_bar_material: nebula_settings::TabBarMaterial,
     wallpaper: Option<Wallpaper>,
     generation: Arc<AtomicU64>,
     loading: bool,
@@ -59,7 +65,7 @@ impl Drop for VisualEffects {
 
 struct Wallpaper {
     path: PathBuf,
-    image: Option<Arc<RenderImage>>,
+    images: Option<WallpaperImages>,
     stamp: Option<image_loader::FileStamp>,
     width: u32,
     height: u32,
@@ -84,6 +90,12 @@ impl Default for WallpaperLayout {
     }
 }
 
+struct WallpaperImages {
+    sharp: Arc<RenderImage>,
+    blurred: Arc<RenderImage>,
+    mica: Arc<RenderImage>,
+}
+
 /// Refresh prepared visual state without reading or decoding image files on the UI thread.
 pub fn refresh(cx: &mut App) {
     let rt = nebula_settings::RuntimeSettings::load();
@@ -92,7 +104,6 @@ pub fn refresh(cx: &mut App) {
         .map(|settings| (settings.visual_opacity, settings.visual_blur))
         .unwrap_or_else(|| effective_material(&rt));
     update_wallpaper(&rt, opacity, blur, cx);
-    apply_window_effects(cx);
     refresh_surface_opacity(cx);
 }
 
@@ -106,6 +117,7 @@ fn update_wallpaper(
         cx.set_global(VisualEffects {
             opacity,
             blur,
+            tab_bar_material: rt.tab_bar_material,
             wallpaper: None,
             generation: Arc::new(AtomicU64::new(0)),
             loading: false,
@@ -127,11 +139,12 @@ fn update_wallpaper(
     let effects = cx.global_mut::<VisualEffects>();
     effects.opacity = opacity;
     effects.blur = blur;
+    effects.tab_bar_material = rt.tab_bar_material;
     effects.kind = rt.background_media_kind;
     let retired = if source_changed {
-        let retired = effects.wallpaper.take().and_then(|wp| wp.image);
+        let retired = effects.wallpaper.take().and_then(|wp| wp.images);
         effects.wallpaper =
-            desired.map(|path| Wallpaper { path, image: None, stamp: None, width: 1, height: 1 });
+            desired.map(|path| Wallpaper { path, images: None, stamp: None, width: 1, height: 1 });
         retired
     } else {
         None
@@ -151,7 +164,7 @@ fn update_wallpaper(
         opacity: rt.background_image_opacity.clamp(0.0, 1.0),
     };
     effects.generation.fetch_add(1, Ordering::Release);
-    retire_image(retired, cx);
+    retire_wallpaper(retired, cx);
     cx.global_mut::<VisualEffects>().terminal_config = rt.terminal_effects.clone();
     animated::configure(rt, source_changed, cx);
     if !rt.background_media_kind.is_animated() {
@@ -189,12 +202,15 @@ fn start_load(cx: &mut App) {
                     let Some(wp) = cx.global_mut::<VisualEffects>().wallpaper.as_mut() else {
                         return;
                     };
-                    wp.width = loaded.layout_width;
-                    wp.height = loaded.layout_height;
-                    wp.stamp = Some(loaded.stamp);
-                    let image = Arc::new(RenderImage::new([Frame::new(loaded.pixels)]));
-                    let retired = wp.image.replace(image);
-                    retire_image(retired, cx);
+                    wp.width = loaded.source.layout_width;
+                    wp.height = loaded.source.layout_height;
+                    wp.stamp = Some(loaded.source.stamp);
+                    let retired = wp.images.replace(WallpaperImages {
+                        sharp: Arc::new(RenderImage::new([Frame::new(loaded.source.pixels)])),
+                        blurred: Arc::new(RenderImage::new([Frame::new(loaded.blurred)])),
+                        mica: Arc::new(RenderImage::new([Frame::new(loaded.mica)])),
+                    });
+                    retire_wallpaper(retired, cx);
                     refresh_surface_opacity(cx);
                     cx.refresh_windows();
                 },
@@ -210,22 +226,58 @@ fn start_load(cx: &mut App) {
 }
 
 fn refresh_surface_opacity(cx: &mut App) {
+    apply_window_effects(cx);
     if cx.has_global::<gpui_component::Theme>()
         && cx.has_global::<crate::gpui_shell::config::Settings>()
     {
         crate::gpui_shell::theme::reapply_prepared_surface_opacity(cx);
     }
+    sync_root_background(cx);
 }
 
-fn retire_image(image: Option<Arc<RenderImage>>, cx: &mut App) {
-    if let Some(image) = image {
-        // Settings callbacks may have taken the current window out of App.windows.
-        // Defer until all windows are back, and invalidate cached scene replay.
-        cx.defer(move |cx| {
-            cx.drop_image(image, None);
-            cx.refresh_windows();
-        });
+/// Whether a native wallpaper layer is composited below the GPUI scene.
+pub fn native_underlay_active(cx: &App) -> bool {
+    animated::underlay_ready(cx)
+}
+
+/// Workspace paints each shell/card surface once. Keep Root transparent after
+/// every background refresh, including when no native wallpaper is active;
+/// restoring its default fill would add a second full-window surface.
+fn sync_root_background(cx: &mut App) {
+    cx.defer(move |cx| {
+        for handle in cx.windows() {
+            if let Err(error) = handle.update(cx, |_, window, cx| {
+                let Some(Some(root)) = window.root::<gpui_component::Root>() else { return };
+                root.update(cx, |root, cx| {
+                    let background = Some(gpui::Fill::from(gpui::transparent_black()));
+                    let style = gpui::Styled::style(root);
+                    if style.background != background {
+                        style.background = background;
+                        cx.notify();
+                    }
+                });
+            }) {
+                log::warn!("failed to update window root background: {error}");
+            }
+        }
+    });
+}
+
+fn retire_wallpaper(images: Option<WallpaperImages>, cx: &mut App) {
+    if let Some(images) = images {
+        retire_images([images.sharp, images.blurred, images.mica], cx);
     }
+}
+
+fn retire_images<const N: usize>(images: [Arc<RenderImage>; N], cx: &mut App) {
+    // Settings callbacks may have taken the current window out of App.windows.
+    // Defer until all windows are back, and invalidate cached scene replay.
+    cx.defer(move |cx| {
+        for image in images {
+            cx.drop_image(image, None);
+        }
+        cx.refresh_windows();
+    });
 }
 
 fn show_load_error(error: image_loader::LoadError, cx: &mut App) {
@@ -257,26 +309,97 @@ pub fn window_opacity(cx: &App) -> f32 {
 
 /// 拖不透明度滑块的快路径：只把新值写进视效全局。
 ///
-/// 不读设置文件、不重建壁纸纹理、不碰窗口级模糊——透明度只影响我们自己绘制的
-/// 像素 alpha 与壳色 token，那些都是纯浪费。调用方负责紧接着调
+/// 不读设置文件、不重建壁纸纹理。只有独立 Tab 材质在内容区跨过不透明边界时
+/// 才重新选择原生模糊，其余情况只改像素 alpha 与壳色 token。调用方紧接着调
 /// [`crate::gpui_shell::theme::reapply_shell_opacity`] 与 `cx.notify()`。
 pub fn set_opacity_live(opacity: f32, cx: &mut App) {
+    let previous = tab_bar::native_blur(cx);
     if cx.has_global::<VisualEffects>() {
         cx.global_mut::<VisualEffects>().opacity = opacity.clamp(0.0, 1.0);
     }
+    // Only crossing the opaque-content boundary can change a tab-only backdrop.
+    if previous != tab_bar::native_blur(cx) {
+        apply_window_effects(cx);
+    }
 }
 
-/// Preserve the original extended-wallpaper scrim: shell and card surfaces
-/// retain the user's opacity, capped at 0.78, while text remains opaque.
-/// Before an image is ready (or after clearing it), use the normal surface.
+/// Inherited static wallpaper uses one base beneath transparent surfaces.
+/// Other modes retain their existing surface opacity and native backdrop.
 pub fn chrome_surface_opacity(cx: &App) -> f32 {
     let Some(effects) = cx.try_global::<VisualEffects>() else {
         return 1.0;
     };
+    if unified_workspace_backdrop(cx) {
+        return 0.0;
+    }
+    let opacity = base_surface_opacity(effects, cx);
+    if effects.layout.cover_chrome && animated::underlay_ready(cx) {
+        return underlay_composition(opacity, effects.layout.opacity).0;
+    }
+    opacity
+}
+
+/// Card surface alpha. Equal to [`chrome_surface_opacity`] unless a native
+/// video sits below only the card.
+pub fn card_surface_opacity(cx: &App) -> f32 {
+    let Some(effects) = cx.try_global::<VisualEffects>() else {
+        return 1.0;
+    };
+    if !effects.layout.cover_chrome && animated::underlay_ready(cx) {
+        return underlay_composition(base_surface_opacity(effects, cx), effects.layout.opacity).0;
+    }
+    chrome_surface_opacity(cx)
+}
+
+/// 静态壁纸统一承担窗口底图，标题栏、两侧和终端不再分别叠底。
+/// Custom tab materials retain their independent native-backdrop contract.
+pub(super) fn unified_workspace_backdrop(cx: &App) -> bool {
+    !tab_bar_material_is_custom(cx)
+        && cx.try_global::<VisualEffects>().is_some_and(|effects| {
+            effects.layout.cover_chrome
+                && !effects.kind.is_animated()
+                && effects.wallpaper.as_ref().is_some_and(|wp| wp.images.is_some())
+        })
+}
+
+fn base_surface_opacity(effects: &VisualEffects, cx: &App) -> f32 {
     if effects.layout.cover_chrome && background_ready(effects, cx) {
         return effects.opacity.clamp(0.0, 1.0).min(0.78);
     }
     effects.opacity.clamp(0.0, 1.0)
+}
+
+fn underlay_layer_opacity(cx: &App) -> f32 {
+    let Some(effects) = cx.try_global::<VisualEffects>() else {
+        return 1.0;
+    };
+    underlay_composition(base_surface_opacity(effects, cx), effects.layout.opacity).1
+}
+
+/// A wallpaper painted above a surface of alpha `a` with opacity `w` shows
+/// `w·V + a·(1-w)·B`. A layer *below* that surface matches it exactly when the
+/// surface alpha becomes `a·(1-w)` and the layer opacity `w / (1 - a·(1-w))`.
+/// Returns `(surface alpha, layer opacity)`.
+fn underlay_composition(surface: f32, wallpaper: f32) -> (f32, f32) {
+    let surface = surface.clamp(0.0, 1.0);
+    let wallpaper = wallpaper.clamp(0.0, 1.0);
+    let surface_alpha = surface * (1.0 - wallpaper);
+    let layer = if surface_alpha >= 1.0 { 0.0 } else { wallpaper / (1.0 - surface_alpha) };
+    (surface_alpha, layer.min(1.0))
+}
+
+pub(super) fn settings_wallpaper_visible(cx: &App) -> bool {
+    cx.try_global::<VisualEffects>().is_some_and(|effects| {
+        effects.layout.opacity > 0.0
+            && effects.wallpaper.as_ref().is_some_and(|wp| wp.images.is_some())
+    })
+}
+
+pub(super) fn set_image_opacity_live(opacity: f32, cx: &mut App) {
+    if cx.try_global::<VisualEffects>().is_some_and(|effects| !effects.kind.is_animated()) {
+        cx.global_mut::<VisualEffects>().layout.opacity = opacity;
+        cx.refresh_windows();
+    }
 }
 
 /// 开窗参数用。GPUI 通用层在窗口创建时就会把这个值下发到平台层
@@ -284,7 +407,10 @@ pub fn chrome_surface_opacity(cx: &App) -> f32 {
 /// Mica / Mica Alt 因此从首帧就走平台原生 backdrop，不再先挂一层普通透明背景。
 pub fn initial_background_appearance() -> WindowBackgroundAppearance {
     let runtime = nebula_settings::RuntimeSettings::load();
-    background_appearance(effective_material(&runtime).1)
+    let (opacity, blur) = effective_material(&runtime);
+    background_appearance(
+        tab_bar::resolve_blur(blur, runtime.tab_bar_material.blur, opacity >= 1.0).0,
+    )
 }
 
 fn effective_material(runtime: &nebula_settings::RuntimeSettings) -> (f32, BlurModeName) {
@@ -298,6 +424,7 @@ fn effective_material(runtime: &nebula_settings::RuntimeSettings) -> (f32, BlurM
 /// 拖成幻灯片——2026-08-21 实测。档位没变时一次都不碰。
 struct AppliedBlur {
     blur: BlurModeName,
+    tab_bar_conflict: Option<BlurModeName>,
     windows: HashSet<gpui::WindowId>,
 }
 
@@ -334,9 +461,18 @@ impl gpui::Global for AppliedBlur {}
 fn apply_window_effects(cx: &mut App) {
     // 全局缺失时按"关"处理而不是缺省档：这条路径只在极早期或异常态走到，
     // 宁可少一层材质，也不要凭空给窗口开上模糊再被 refresh 纠正一次。
-    let blur = cx.try_global::<VisualEffects>().map(|v| v.blur).unwrap_or(BlurModeName::None);
+    let (blur, tab_bar_conflict) = tab_bar::native_blur(cx);
     let appearance = background_appearance(blur);
     cx.defer(move |cx| {
+        if tab_bar_conflict.is_some()
+            && cx.try_global::<AppliedBlur>().and_then(|applied| applied.tab_bar_conflict)
+                != tab_bar_conflict
+        {
+            log::warn!(
+                "tab_bar_blur differs from blur while non-tab surfaces are translucent; \
+                 retaining the window material. Independent tab blur requires opaque content"
+            );
+        }
         // 必须在 defer 后枚举：触发设置变更的窗口此时才重新放回 App 窗口表。
         let handles = cx.windows();
         let window_ids = handles.iter().map(|handle| handle.window_id()).collect::<HashSet<_>>();
@@ -363,7 +499,7 @@ fn apply_window_effects(cx: &mut App) {
                 applied.insert(handle.window_id());
             }
         }
-        cx.set_global(AppliedBlur { blur, windows: applied });
+        cx.set_global(AppliedBlur { blur, tab_bar_conflict, windows: applied });
     });
 }
 
@@ -479,28 +615,85 @@ pub fn paint_glass_overlay(bounds: Bounds<Pixels>, window: &mut Window, cx: &App
     });
 }
 
-/// Card-only wallpaper sits above the card background. Extended wallpaper sits
-/// below the shell/card surfaces, preserving the original visible scrim.
-/// Both modes reuse one image; opacity and layout never rebake its pixels.
-pub fn card_layer(cx: &App) -> impl IntoElement {
-    layer(false, cx)
+/// Preserve the usual extended-wallpaper scrim through the default setting,
+/// then reveal the same fitted image above the terminal surface toward 100%.
+pub(super) fn card_layer(strip: Option<(Pixels, Arc<RenderImage>)>, cx: &App) -> impl IntoElement {
+    layer(WallpaperLayer::Card, strip, cx)
 }
 
-pub fn window_layer(cx: &App) -> impl IntoElement {
-    layer(true, cx)
+pub(super) fn window_layer(
+    settings_open: bool,
+    strip: Option<(Pixels, Arc<RenderImage>)>,
+    cx: &App,
+) -> impl IntoElement {
+    let mode = if settings_open { WallpaperLayer::Settings } else { WallpaperLayer::Window };
+    layer(mode, strip, cx)
 }
 
-fn layer(under_chrome: bool, cx: &App) -> impl IntoElement {
-    let opacity = cx.try_global::<VisualEffects>().map_or(1.0, |effects| effects.layout.opacity);
+pub(super) fn peek_layer(strip: Option<(Pixels, Arc<RenderImage>)>, cx: &App) -> impl IntoElement {
+    layer(WallpaperLayer::Preview, strip, cx)
+}
+
+#[derive(Clone, Copy)]
+enum WallpaperLayer {
+    Card,
+    Window,
+    Settings,
+    Preview,
+}
+
+fn layer(
+    layer: WallpaperLayer,
+    strip: Option<(Pixels, Arc<RenderImage>)>,
+    cx: &App,
+) -> impl IntoElement {
+    let effects = cx.try_global::<VisualEffects>();
+    let opacity = effects.map_or(1.0, |effects| effects.layout.opacity);
+    let extended_static =
+        effects.is_some_and(|effects| effects.layout.cover_chrome && !effects.kind.is_animated());
+    let unified = unified_workspace_backdrop(cx);
+    let dark_settings = matches!(layer, WallpaperLayer::Settings)
+        && !crate::gpui_shell::theme::resolved_skin(cx).is_light;
+    let opacity = match layer {
+        WallpaperLayer::Card if unified => 0.0,
+        WallpaperLayer::Preview if unified => opacity,
+        WallpaperLayer::Settings if dark_settings => opacity.min(0.56),
+        WallpaperLayer::Settings => {
+            // The settings palette supplies the veil underneath the two tints.
+            let is_light = crate::gpui_shell::theme::resolved_skin(cx).is_light;
+            opacity * if is_light { 0.42 } else { 0.56 }
+        },
+        WallpaperLayer::Card if extended_static => extended_card_reveal(opacity),
+        WallpaperLayer::Preview if extended_static => {
+            let underlay = opacity * (1.0 - chrome_surface_opacity(cx));
+            underlay + (1.0 - underlay) * extended_card_reveal(opacity)
+        },
+        _ => opacity,
+    };
     // Canvas's style.paint does not apply element opacity in pinned GPUI;
     // Div owns that scope for its child, without baking alpha into the image.
-    div().absolute().inset_0().opacity(opacity).child(
+    let image = div().absolute().inset_0().opacity(opacity).child(
         gpui::canvas(
             |_, _, _| (),
-            move |bounds, _, window, cx| paint_wallpaper(bounds, under_chrome, window, cx),
+            move |bounds, _, window, cx| {
+                if opacity > 0.0 {
+                    paint_wallpaper(bounds, layer, strip, window, cx);
+                }
+            },
         )
         .size_full(),
-    )
+    );
+    div().absolute().inset_0().child(image).when(dark_settings, |layer| {
+        let mut tint = crate::gpui_shell::theme::settings_panel_bg(cx);
+        tint.l *= 0.62;
+        tint.a = 0.60;
+        layer.child(div().absolute().inset_0().bg(tint))
+    })
+}
+
+fn extended_card_reveal(opacity: f32) -> f32 {
+    let baseline = nebula_settings::DEFAULT_BACKGROUND_IMAGE_OPACITY;
+    ((opacity - baseline) / (1.0 - baseline)).clamp(0.0, 1.0)
 }
 
 fn image_bounds(
@@ -523,32 +716,87 @@ fn image_bounds(
     )
 }
 
-fn paint_wallpaper(bounds: Bounds<Pixels>, under_chrome: bool, window: &mut Window, cx: &mut App) {
+fn paint_wallpaper(
+    bounds: Bounds<Pixels>,
+    layer: WallpaperLayer,
+    strip: Option<(Pixels, Arc<RenderImage>)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let Some(effects) = cx.try_global::<VisualEffects>() else { return };
     let layout = effects.layout;
-    // In the previous CPU crop path an offset card produced an empty overlay
-    // (negative crop offsets cast to u32). Repainting the source here would
-    // remove the visible scrim. Preserve that appearance directly, without
-    // retaining the broken crop arithmetic or an empty card-sized bitmap.
-    if layout.opacity <= 0.0 || under_chrome != layout.cover_chrome {
+    if layout.opacity <= 0.0 {
         return;
     }
-    if animated::paint(bounds, under_chrome, layout, window, cx) {
+    let under_chrome = matches!(layer, WallpaperLayer::Window);
+    if matches!(layer, WallpaperLayer::Window) && !layout.cover_chrome {
+        return;
+    }
+    if effects.kind.is_animated() && !matches!(layer, WallpaperLayer::Settings) {
+        if !matches!(layer, WallpaperLayer::Preview) && under_chrome == layout.cover_chrome {
+            animated::paint(bounds, under_chrome, layout, window, cx);
+        }
         return;
     }
     let effects = cx.global::<VisualEffects>();
     let Some(wp) = effects.wallpaper.as_ref() else { return };
-    let Some(image) = wp.image.as_ref() else { return };
-    let anchor = if layout.cover_chrome {
+    let Some(images) = wp.images.as_ref() else { return };
+    let (image, radius) = match layer {
+        WallpaperLayer::Settings => (
+            if crate::gpui_shell::theme::resolved_skin(cx).is_light {
+                &images.blurred
+            } else {
+                &images.mica
+            },
+            px(0.0),
+        ),
+        WallpaperLayer::Window | WallpaperLayer::Preview => (&images.sharp, px(0.0)),
+        WallpaperLayer::Card => (&images.sharp, crate::gpui_shell::theme::card_radius(cx)),
+    };
+    let anchor = if layout.cover_chrome || matches!(layer, WallpaperLayer::Settings) {
         Bounds::new(point(px(0.0), px(0.0)), window.viewport_size())
     } else {
         bounds
     };
     let image_bounds = image_bounds(wp, layout, anchor, window.scale_factor().max(0.5));
-    let radius = if under_chrome { px(0.0) } else { crate::gpui_shell::theme::card_radius(cx) };
     let corners = image_corners(bounds, image_bounds, radius);
-    if let Err(error) = window.paint_image(bounds, image_bounds, corners, image.clone(), 0, false) {
+    let paint_sharp = |window: &mut Window| {
+        window.paint_image(bounds, image_bounds, corners, image.clone(), 0, false)
+    };
+    let result = if let Some((width, strip)) =
+        strip.filter(|_| !matches!(layer, WallpaperLayer::Settings))
+    {
+        let strip_rect = Bounds::new(anchor.origin, size(width, anchor.size.height));
+        let strip_corners = image_corners(bounds, strip_rect, radius);
+        let right = Bounds::from_corners(
+            point(bounds.left().max(strip_rect.right()), bounds.top()),
+            bounds.bottom_right(),
+        );
+        window.paint_image(bounds, strip_rect, strip_corners, strip, 0, false).and_then(|()| {
+            if right.size.width > px(0.0) {
+                window.with_content_mask(Some(ContentMask { bounds: right }), paint_sharp)
+            } else {
+                Ok(())
+            }
+        })
+    } else {
+        paint_sharp(window)
+    };
+    if let Err(error) = result {
         log::warn!("background image paint failed: {error}");
+    }
+}
+
+#[cfg(test)]
+mod opacity_tests {
+    use super::*;
+
+    #[test]
+    fn extended_wallpaper_keeps_its_default_scrim_and_reveals_the_original_at_full_opacity() {
+        assert_eq!(extended_card_reveal(0.0), 0.0);
+        assert_eq!(extended_card_reveal(nebula_settings::DEFAULT_BACKGROUND_IMAGE_OPACITY), 0.0);
+        assert!((extended_card_reveal(0.69) - 0.5).abs() < 1e-6);
+        assert_eq!(extended_card_reveal(1.0), 1.0);
     }
 }
 
@@ -573,6 +821,7 @@ pub(crate) fn test_install_visual_effects(cx: &mut App, opacity: f32, blur: Blur
     cx.set_global(VisualEffects {
         opacity,
         blur,
+        tab_bar_material: nebula_settings::TabBarMaterial::default(),
         wallpaper: None,
         generation: Arc::new(AtomicU64::new(0)),
         loading: false,
@@ -624,7 +873,7 @@ pub(super) fn show_shader_error(cx: &mut App) {
 }
 fn background_ready(effects: &VisualEffects, cx: &App) -> bool {
     animated::shader_ready(cx)
-        || effects.wallpaper.as_ref().is_some_and(|wp| wp.image.is_some())
+        || effects.wallpaper.as_ref().is_some_and(|wp| wp.images.is_some())
         || animated::media_ready(cx)
 }
 pub(super) fn show_video_error(cx: &mut App) {

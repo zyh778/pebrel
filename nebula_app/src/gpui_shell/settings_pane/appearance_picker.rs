@@ -23,7 +23,7 @@ impl AppearanceSelection {
         match self {
             Self::Theme(theme) => chrome_theme(theme).short_label(),
             Self::Custom(_) => language.text(Message::ThemePickerCustomize),
-            Self::Icon(icon) => language.pick(icon.palette().name_zh, icon.palette().name_en),
+            Self::Icon(icon) => super::app_icon::icon_name(icon, language),
         }
     }
 
@@ -44,7 +44,7 @@ impl AppearanceSelection {
                 .filter(|theme| match filter {
                     1 => chrome_theme(*theme).palette().is_light,
                     2 => !chrome_theme(*theme).palette().is_light,
-                    3 => false,
+                    3 | super::theme_community::COMMUNITY_FILTER => false,
                     _ => true,
                 })
                 .map(Self::Theme)
@@ -79,6 +79,8 @@ pub(super) struct AppearancePicker {
     /// selected theme's declared foreground; it is persisted only on apply.
     pub(super) foreground_override: Option<nebula_settings::Rgb8>,
     pub(super) initial_foreground_override: Option<nebula_settings::Rgb8>,
+    /// Created on the first visit to the Community filter, dropped with the picker.
+    pub(super) community: Option<super::theme_community::Community>,
 }
 
 impl AppearancePicker {
@@ -86,6 +88,21 @@ impl AppearancePicker {
         self.draft_touched = true;
         self.foreground_override = foreground;
         self.error = None;
+    }
+
+    /// Add a theme installed while the picker is open, without reloading the
+    /// library snapshot that other cards' indices refer to.
+    pub(super) fn adopt_custom_theme(
+        &mut self,
+        document: crate::theme_library::ThemeDocument,
+        definition: nebula_settings::ThemeDefinition,
+        focus: FocusHandle,
+    ) -> usize {
+        let index = self.custom_themes.len();
+        self.custom_themes.push(document);
+        self.custom_definitions.push(definition);
+        self.options.push((AppearanceSelection::Custom(index), focus));
+        index
     }
 
     pub(super) fn choices(&self) -> Vec<AppearanceSelection> {
@@ -98,7 +115,7 @@ impl AppearancePicker {
                     .filter(|(_, document)| match self.filter {
                         1 => document.appearance() == "light",
                         2 => document.appearance() == "dark",
-                        3 => true,
+                        super::theme_community::COMMUNITY_FILTER => false,
                         _ => true,
                     })
                     .map(|(index, _)| AppearanceSelection::Custom(index)),
@@ -254,6 +271,7 @@ impl SettingsPane {
             error: None,
             foreground_override,
             initial_foreground_override: foreground_override,
+            community: None,
         });
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
@@ -399,7 +417,7 @@ impl SettingsPane {
         else {
             return;
         };
-        let updates = match draft {
+        let mut updates = match draft {
             AppearanceSelection::Custom(index) => {
                 let Some(document) = self
                     .appearance_picker
@@ -437,6 +455,18 @@ impl SettingsPane {
             },
             AppearanceSelection::Icon(icon) => AppearanceSelection::Icon(icon).updates(),
         };
+        if draft.is_theme()
+            && let Some(active_id) = self.runtime.custom_theme.as_deref()
+            && let Some(previous) = self.appearance_picker.as_ref().and_then(|picker| {
+                picker.custom_themes.iter().find(|document| document.id() == Some(active_id))
+            })
+        {
+            crate::theme_library::preferences::release_community_wallpaper(
+                previous,
+                self.runtime.background_image.as_deref(),
+                &mut updates,
+            );
+        }
         let session_seq = self
             .appearance_picker
             .as_ref()
@@ -555,7 +585,7 @@ impl SettingsPane {
         }
     }
 
-    fn choose_appearance_draft(
+    pub(super) fn choose_appearance_draft(
         &mut self,
         choice: AppearanceSelection,
         window: &mut Window,
@@ -612,20 +642,29 @@ impl SettingsPane {
             .aria_toggled(if selected { Toggled::True } else { Toggled::False })
             .w(px(width))
             .flex_shrink_0()
-            .rounded(px(if theme_card { 6.0 } else { 8.0 }))
+            .rounded(px(if theme_card { 10.0 } else { 8.0 }))
             .border_1()
             .border_color(if selected || focused {
                 colors.primary
             } else {
                 gpui::transparent_black()
             })
-            .when(selected, |option| option.bg(colors.subtle))
+            // 主题卡是浮在下沉网格上的卡片；选中加一圈同色晕。图标格保持原样。
+            .when(theme_card, |option| {
+                option
+                    .bg(crate::gpui_shell::theme::raised_fill(cx))
+                    .shadow(if selected {
+                        crate::gpui_shell::theme::selected_halo(cx)
+                    } else {
+                        crate::gpui_shell::theme::raised_shadow(cx)
+                    })
+            })
+            .when(selected && !theme_card, |option| option.bg(colors.subtle))
             .hover(move |option| {
-                let option = option.bg(colors.subtle);
-                if theme_card && !selected && !focused {
-                    option.border_color(colors.control)
+                if theme_card {
+                    if selected || focused { option } else { option.border_color(colors.control) }
                 } else {
-                    option
+                    option.bg(colors.subtle)
                 }
             })
             .when(theme_card, |option| option.active(move |style| style.bg(colors.selected)))
@@ -647,6 +686,7 @@ impl SettingsPane {
                 Message::ThemePickerLight,
                 Message::ThemePickerDark,
                 Message::ThemePickerCustom,
+                Message::ThemeCommunityFilter,
             ]
         } else {
             &[
@@ -657,38 +697,58 @@ impl SettingsPane {
                 Message::ThemePickerGreen,
             ]
         };
-        let count = picker.choices().len();
+        let count = if picker.draft.is_theme()
+            && picker.filter == super::theme_community::COMMUNITY_FILTER
+        {
+            picker.community.as_ref().map_or(0, |community| community.count())
+        } else {
+            picker.choices().len()
+        };
         h_flex()
             .mx(px(if compact { 19.0 } else { 27.0 }))
-            .pb(px(15.0))
+            .pb(px(14.0))
             .gap(px(4.0))
-            .border_b_1()
-            .border_color(colors.line)
             .flex_shrink_0()
-            .children(filters.iter().enumerate().map(|(index, message)| {
-                let selected = picker.filter == index;
-                Button::new(("appearance-filter", index))
-                    .debug_selector(move || format!("appearance-filter-{index}"))
-                    .role(Role::RadioButton)
-                    .toggled(selected)
-                    .label(language.text(*message))
-                    .ghost()
-                    .h(px(27.0))
-                    .px(px(if compact { 7.0 } else { 10.0 }))
-                    .text_size(px(11.0))
-                    .rounded_full()
-                    .text_color(if selected { colors.ink } else { colors.secondary })
-                    .when(selected, |button| button.bg(colors.selected).font_semibold())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(picker) = this.appearance_picker.as_mut() {
-                            if picker.apply_busy {
-                                return;
-                            }
-                            picker.filter = index;
-                        }
-                        cx.notify();
-                    }))
-            }))
+            .child(crate::gpui_shell::widgets::segmented::SegmentedRow::new(
+                if picker.draft.is_theme() {
+                    "theme-picker-filters"
+                } else {
+                    "icon-picker-filters"
+                },
+                picker.filter,
+                h_flex().gap(px(4.0)).children(filters.iter().enumerate().map(
+                    |(index, message)| {
+                        let selected = picker.filter == index;
+                        Button::new(("appearance-filter", index))
+                            .debug_selector(move || format!("appearance-filter-{index}"))
+                            .role(Role::RadioButton)
+                            .toggled(selected)
+                            .label(language.text(*message))
+                            .ghost()
+                            .h(settings_control_height(cx))
+                            .px(px(if compact { 7.0 } else { 10.0 }))
+                            .text_size(px(11.5))
+                            .rounded_full()
+                            .text_color(if selected { colors.ink } else { colors.secondary })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(picker) = this.appearance_picker.as_mut() else {
+                                    return;
+                                };
+                                if picker.apply_busy {
+                                    return;
+                                }
+                                picker.filter = index;
+                                if picker.draft.is_theme()
+                                    && index == super::theme_community::COMMUNITY_FILTER
+                                {
+                                    this.load_community(false, cx);
+                                }
+                                cx.notify();
+                            }))
+                    },
+                )),
+                div().rounded_full().bg(colors.selected),
+            ))
             .when(!compact, |filters| {
                 filters.child(
                     div().flex_1().text_right().text_size(px(10.5)).text_color(colors.muted).child(
@@ -720,8 +780,16 @@ impl SettingsPane {
         let compact = f32::from(viewport.width) <= 720.0;
         let fixed_preview = draft.is_theme() && !compact;
         let padding = if compact { 19.0 } else { 27.0 };
-        let width = (f32::from(viewport.width) - if compact { 24.0 } else { 40.0 }).min(770.0);
-        let height = f32::from(viewport.height) - 48.0;
+        let width = (f32::from(viewport.width) - if compact { 24.0 } else { 64.0 }).min(860.0);
+        // 上下各留出一口气，弹窗不再顶到窗口边缘。
+        let vertical_margin = if compact {
+            32.0
+        } else if f32::from(viewport.height) < 740.0 {
+            64.0
+        } else {
+            96.0
+        };
+        let height = (f32::from(viewport.height) - vertical_margin).min(720.0);
         let title = if draft.is_theme() {
             language.text(Message::ThemePickerTitle)
         } else {
@@ -754,11 +822,9 @@ impl SettingsPane {
             .when(fixed_preview, |dialog| dialog.h(px(height.max(1.0))))
             .flex_shrink_0()
             .rounded(px(14.0))
-            .border_1()
-            .border_color(colors.control)
-            .bg(colors.surface)
+            .bg(crate::gpui_shell::theme::raised_fill(cx))
             .text_color(colors.ink)
-            .shadow_2xl()
+            .shadow(crate::gpui_shell::theme::float_shadow(cx))
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -788,7 +854,7 @@ impl SettingsPane {
                             .debug_selector(|| "close-appearance-picker".to_owned())
                             .icon(IconName::Close)
                             .ghost()
-                            .size(px(28.0))
+                            .size(px(crate::gpui_shell::widgets::SETTINGS_HIT_SIZE))
                             .text_color(colors.secondary)
                             .tooltip(language.text(Message::ThemeTransferClose))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -804,6 +870,8 @@ impl SettingsPane {
                     .flex_shrink(1.0)
                     .when(fixed_preview, |body| body.flex_1().h_full().overflow_hidden())
                     .when(!fixed_preview, |body| body.overflow_y_scroll())
+                    // 网格区下沉一档，主题卡浮在上面；页头与页脚留在弹窗本色。
+                    .bg(crate::gpui_shell::theme::settings_nav_tint(cx))
                     .px(px(padding))
                     .pt(px(21.0))
                     .pb(px(24.0))
@@ -822,7 +890,7 @@ impl SettingsPane {
             .child(
                 h_flex()
                     .px(px(padding))
-                    .py(px(17.0))
+                    .py(px(14.0))
                     .gap(px(9.0))
                     .justify_between()
                     .flex_shrink_0()
@@ -835,7 +903,7 @@ impl SettingsPane {
                             .label(language.text(Message::ThemePickerCustomize))
                             .disabled(picker.apply_busy || picker.custom_loading)
                             .ghost()
-                            .h(px(31.0))
+                            .h(settings_control_height(cx))
                             .px(px(if compact { 8.0 } else { 10.0 }))
                             .text_size(px(if compact { 10.0 } else { 11.0 }))
                             .rounded_full()
@@ -865,7 +933,7 @@ impl SettingsPane {
                                 Button::new("cancel-appearance-picker")
                                     .debug_selector(|| "cancel-appearance-picker".to_owned())
                                     .label(language.text(Message::ThemePickerCancel))
-                                    .h(px(33.0))
+                                    .h(settings_control_height(cx))
                                     .px(px(if compact { 11.0 } else { 16.0 }))
                                     .text_size(px(12.0))
                                     .rounded(px(6.0))
@@ -880,7 +948,7 @@ impl SettingsPane {
                                 Button::new("apply-appearance-picker")
                                     .debug_selector(|| "apply-appearance-picker".to_owned())
                                     .label(apply_label)
-                                    .h(px(33.0))
+                                    .h(settings_control_height(cx))
                                     .px(px(if compact { 11.0 } else { 16.0 }))
                                     .text_size(px(12.0))
                                     .rounded(px(6.0))

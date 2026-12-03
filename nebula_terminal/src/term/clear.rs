@@ -3,6 +3,9 @@ use super::{Boundary, Column, Dimensions, EventListener, Line, Term, TermMode, a
 
 impl<T: EventListener> Term<T> {
     pub(super) fn clear_screen_contents(&mut self, mode: ansi::ClearMode) {
+        if matches!(mode, ansi::ClearMode::Saved) {
+            self.reading.invalidate();
+        }
         self.observe_redraw_clear(&mode);
         log::trace!("Clearing screen: {mode:?}");
         let bg = self.grid.cursor.template.bg;
@@ -11,9 +14,7 @@ impl<T: EventListener> Term<T> {
         match mode {
             ansi::ClearMode::Above => {
                 let cursor = self.grid.cursor.point;
-                if cursor.line > 1 {
-                    self.grid.reset_region(..cursor.line);
-                }
+                self.grid.reset_region(..cursor.line);
                 let end = cmp::min(cursor.column + 1, Column(self.columns()));
                 for cell in &mut self.grid[cursor.line][..end] {
                     *cell = bg.into();
@@ -51,6 +52,9 @@ impl<T: EventListener> Term<T> {
                 self.selection = self.selection.take().filter(|s| !s.intersects_range(..Line(0)));
             },
             ansi::ClearMode::Saved => (),
+        }
+        if matches!(mode, ansi::ClearMode::Saved) && !self.mode.contains(TermMode::ALT_SCREEN) {
+            self.finish_scrollback_startup();
         }
         self.mark_fully_damaged();
     }
