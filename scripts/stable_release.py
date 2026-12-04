@@ -40,7 +40,12 @@ def expected_asset_names(version: str) -> tuple[str, ...]:
         f"Pebrel-v{version}-linux-x64-preview.AppImage",
         f"Pebrel-v{version}-linux-x64-preview.deb",
         f"Pebrel-v{version}-linux-x64-preview.tar.gz",
-        f"Pebrel-v{version}-macos-arm64-preview.dmg",
+    )
+    # 2.4.0 的 macOS arm64 构建宿主（GitHub 托管 macos-26）在发布窗口内持续不可用，
+    # 该版本只交付 x64 DMG，Apple Silicon 通过 Rosetta 2 运行；runner 恢复后删除本分支。
+    if version_parts != (2, 4, 0):
+        names += (f"Pebrel-v{version}-macos-arm64-preview.dmg",)
+    names += (
         f"Pebrel-v{version}-macos-x64-preview.dmg",
         f"Pebrel-v{version}-windows-x64.zip",
         f"Pebrel-v{version}-windows-x64-setup.exe",

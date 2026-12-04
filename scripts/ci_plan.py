@@ -24,10 +24,12 @@ class Platform:
 
 
 # 平台目录也是必需检查名称的来源；草稿和 Ready 使用相同的风险策略。
+# 2.4.0 发布窗口内 GitHub 托管 macos-26（arm64）持续抢不到 runner，排队约 15 分钟即被
+# 取消（与 actions/runner#4833 同类的能力事件），该版本按 x64 单架构交付。runner 恢复后把
+# macos-26 放回本表，同时恢复 release.yml 的 macOS 矩阵与 stable_release 的资产清单。
 PLATFORMS = (
     Platform("ubuntu-24.04"),
     Platform("windows-2022"),
-    Platform("macos-26", release_check=True),
     Platform("windows-11-arm"),
     Platform("macos-26-intel", release_check=True),
 )
@@ -100,7 +102,7 @@ def _source_platforms(source: str) -> set[str]:
     if re.search(r"\bwindows\b", conditions) or re.search(r"\b(?:windows_sys|windows_core|std::os::windows)::", source):
         selected.update(("windows-2022", "windows-11-arm"))
     if re.search(r"\b(?:macos|unix)\b", conditions) or re.search(r"\b(?:objc2|core_foundation)::", source):
-        selected.update(("macos-26", "macos-26-intel"))
+        selected.update(("macos-26-intel",))
     return selected
 
 
@@ -128,7 +130,7 @@ def select_pr_platforms(paths: Sequence[str]) -> set[str]:
         if any(part.startswith(("windows", "win32", "wsl")) for part in parts) or name.endswith(".ps1"):
             selected.update(("windows-2022", "windows-11-arm"))
         elif any(part.startswith(("macos", "darwin", "appkit", "cocoa")) or part == "unix" for part in parts) or name.endswith((".m", ".mm", ".metal")):
-            selected.update(("macos-26", "macos-26-intel"))
+            selected.update(("macos-26-intel",))
         elif "platform" in parts or "tty" in parts:
             return {p.runner for p in PLATFORMS}
         elif not path.startswith(("nebula_", "scripts/", "mobile/", "assets/", "locales/", "extra/", "tools/")):

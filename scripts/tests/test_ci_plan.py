@@ -67,16 +67,16 @@ class CiPlanCliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(
                 output.read_text(encoding="utf-8").startswith(
-                'native_matrix=[{"os":"ubuntu-24.04"},{"os":"windows-2022"},{"os":"macos-26"},'
-                '{"os":"windows-11-arm"},{"os":"macos-26-intel"}]\n'
-                'release_matrix=[{"os":"macos-26"},{"os":"macos-26-intel"}]\n'),
+                'native_matrix=[{"os":"ubuntu-24.04"},{"os":"windows-2022"},{"os":"windows-11-arm"},'
+                '{"os":"macos-26-intel"}]\n'
+                'release_matrix=[{"os":"macos-26-intel"}]\n'),
             )
             plan = self.outputs(output)
             ready_output = Path(directory) / "ready-output"
             ready = self.run_cli("pull_request", {"pull_request": {"draft": False}}, ready_output)
             self.assertEqual(ready.returncode, 0, ready.stderr)
             self.assertEqual(plan, self.outputs(ready_output))
-            self.assertEqual(len(plan["check_matrix"]), 7)
+            self.assertEqual(len(plan["check_matrix"]), 5)
             self.assertTrue(all(row["scheduled"] == "true" for row in plan["check_matrix"]))
 
     def test_ready_pr_has_all_native_and_release_checks(self) -> None:
@@ -88,11 +88,11 @@ class CiPlanCliTests(unittest.TestCase):
             plan = self.outputs(output)
             self.assertEqual(
                 [row["os"] for row in plan["native_matrix"]],
-                ["ubuntu-24.04", "windows-2022", "macos-26", "windows-11-arm", "macos-26-intel"],
+                ["ubuntu-24.04", "windows-2022", "windows-11-arm", "macos-26-intel"],
             )
             self.assertEqual(
                 [row["os"] for row in plan["release_matrix"]],
-                ["macos-26", "macos-26-intel"],
+                ["macos-26-intel"],
             )
 
     def test_success_appends_outputs_without_replacing_existing_lines(self) -> None:
@@ -118,11 +118,11 @@ class CiPlanCliTests(unittest.TestCase):
                     plan = self.outputs(output)
                     self.assertEqual(
                         [row["os"] for row in plan["native_matrix"]],
-                        ["ubuntu-24.04", "windows-2022", "macos-26", "windows-11-arm", "macos-26-intel"],
+                        ["ubuntu-24.04", "windows-2022", "windows-11-arm", "macos-26-intel"],
                     )
                     self.assertEqual(
                         [row["os"] for row in plan["release_matrix"]],
-                        ["macos-26", "macos-26-intel"],
+                        ["macos-26-intel"],
                     )
 
     def test_invalid_events_fail_without_matrix_outputs(self) -> None:
@@ -247,8 +247,8 @@ class PrPathPolicyTests(unittest.TestCase):
     def test_platform_functions_inside_shared_paths_keep_native_coverage(self) -> None:
         cases = (
             ('#[cfg(windows)]\nfn welcome() {}', {"windows-2022", "windows-11-arm"}),
-            ('#[cfg(all(feature = "ui", target_os = "macos"))]\nfn notify() {}', {"macos-26", "macos-26-intel"}),
-            ('if cfg!(unix) { true } else { false }', {"macos-26", "macos-26-intel"}),
+            ('#[cfg(all(feature = "ui", target_os = "macos"))]\nfn notify() {}', {"macos-26-intel"}),
+            ('if cfg!(unix) { true } else { false }', {"macos-26-intel"}),
             ('use windows_sys::Win32;', {"windows-2022", "windows-11-arm"}),
             ('#[cfg(target_arch = "x86_64")]\nfn scan() {}', {p.runner for p in PLATFORMS}),
             ('#[cfg(feature = "gpui-test-support")]\nfn test() {}', set()),
@@ -265,9 +265,9 @@ class PrPathPolicyTests(unittest.TestCase):
             (["nebula_terminal/src/term/mod.rs", "nebula_app/src/backup_remote.rs"], {"ubuntu-24.04"}),
             (["nebula_terminal/src/tty/windows/mod.rs"], {"ubuntu-24.04", "windows-2022", "windows-11-arm"}),
             (["scripts/prepare-windows-runtime.ps1"], {"ubuntu-24.04", "windows-2022", "windows-11-arm"}),
-            (["nebula_app/src/platform/macos/notifications.rs"], {"ubuntu-24.04", "macos-26", "macos-26-intel"}),
-            (["nebula_app/src/notify_macos.rs"], {"ubuntu-24.04", "macos-26", "macos-26-intel"}),
-            (["nebula_terminal/src/tty/unix.rs"], {"ubuntu-24.04", "macos-26", "macos-26-intel"}),
+            (["nebula_app/src/platform/macos/notifications.rs"], {"ubuntu-24.04", "macos-26-intel"}),
+            (["nebula_app/src/notify_macos.rs"], {"ubuntu-24.04", "macos-26-intel"}),
+            (["nebula_terminal/src/tty/unix.rs"], {"ubuntu-24.04", "macos-26-intel"}),
             (["nebula_app/src/platform/process.rs"], full),
             (["Cargo.lock"], full),
             (["nebula_terminal/Cargo.toml"], full),
@@ -283,7 +283,7 @@ class PrPathPolicyTests(unittest.TestCase):
                 with self.subTest(paths=paths, draft=draft):
                     native, release = plan_matrices("pull_request", {"pull_request": {"draft": draft}}, paths)
                     self.assertEqual({row["os"] for row in native}, expected)
-                    self.assertEqual({row["os"] for row in release}, expected & {"macos-26", "macos-26-intel"})
+                    self.assertEqual({row["os"] for row in release}, expected & {"macos-26-intel"})
 
     def test_invalid_paths_do_not_silently_skip_validation(self) -> None:
         for path in ("", "/absolute.rs", "../outside.rs", "nebula_app/../unknown.rs", "windows\\path.rs"):

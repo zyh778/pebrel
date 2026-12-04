@@ -127,10 +127,10 @@ class StableReleaseTests(unittest.TestCase):
                 native, release = plan_matrices(event, {})
                 self.assertCountEqual(
                     [row["os"] for row in native],
-                    ["ubuntu-24.04", "windows-2022", "windows-11-arm", "macos-26", "macos-26-intel"],
+                    ["ubuntu-24.04", "windows-2022", "windows-11-arm", "macos-26-intel"],
                 )
                 self.assertCountEqual(
-                    [row["os"] for row in release], ["macos-26", "macos-26-intel"],
+                    [row["os"] for row in release], ["macos-26-intel"],
                 )
         for trigger in ("pull_request:", "merge_group:", "branches: [main]"):
             self.assertIn(trigger, shared)
@@ -300,6 +300,16 @@ class StableReleaseTests(unittest.TestCase):
             (root / arm_assets[1]).unlink()
             with self.assertRaisesRegex(StableReleaseError, "missing: " + arm_assets[1]):
                 validate_assets(root, version)
+
+    def test_24_ships_x64_macos_only_while_arm64_runners_are_unavailable(self) -> None:
+        # 2.4.0 发布窗口内 GitHub 托管 macos-26 抢不到 runner：只交付 x64 DMG。
+        # runner 恢复后同时删除本用例与 expected_asset_names 中的 2.4.0 分支。
+        names = expected_asset_names("2.4.0")
+        self.assertNotIn("Pebrel-v2.4.0-macos-arm64-preview.dmg", names)
+        self.assertIn("Pebrel-v2.4.0-macos-x64-preview.dmg", names)
+        self.assertIn("Pebrel-v2.4.0-linux-arm64-preview.AppImage", names)
+        self.assertIn("Pebrel-v2.3.0-macos-arm64-preview.dmg", expected_asset_names("2.3.0"))
+        self.assertIn("Pebrel-v2.5.0-macos-arm64-preview.dmg", expected_asset_names("2.5.0"))
 
     def test_222_desktop_manifest_keeps_historical_and_future_mobile_contracts(self) -> None:
         version = "2.2.2"

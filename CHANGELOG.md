@@ -53,7 +53,6 @@ This release of `zyh778/pebrel` incorporates upstream Pebrel through v2.6.4. Lin
 - `Pebrel-v2.4.0-linux-x64-preview.AppImage`: `PENDING FINAL BUILD`
 - `Pebrel-v2.4.0-linux-x64-preview.deb`: `PENDING FINAL BUILD`
 - `Pebrel-v2.4.0-linux-x64-preview.tar.gz`: `PENDING FINAL BUILD`
-- `Pebrel-v2.4.0-macos-arm64-preview.dmg`: `PENDING FINAL BUILD`
 - `Pebrel-v2.4.0-macos-x64-preview.dmg`: `PENDING FINAL BUILD`
 - `Pebrel-v2.4.0-windows-x64.zip`: `PENDING FINAL BUILD`
 - `Pebrel-v2.4.0-windows-x64-setup.exe`: `PENDING FINAL BUILD`
