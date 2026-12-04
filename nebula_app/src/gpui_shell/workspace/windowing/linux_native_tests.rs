@@ -22,21 +22,48 @@ fn pane_entities(workspace: &NebulaWorkspace) -> Vec<gpui::EntityId> {
         .collect()
 }
 
+/// 在 gpui 前台循环里等待某个可观察状态，替代固定 sleep。
+///
+/// 关窗与恢复都要经过平台事件队列；CI runner 繁忙时固定等待会偶发失败，
+/// 这里只把等待变成有上限的轮询，断言本身不变。
+async fn wait_until(
+    cx: &mut gpui::AsyncApp,
+    timeout: Duration,
+    mut done: impl FnMut(&gpui::App) -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if cx.update(|cx| done(cx)) {
+            return true;
+        }
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+    }
+    cx.update(|cx| done(cx))
+}
+
 fn check_x11_mapping(backend: &str, id: u32, visible: bool) {
     if backend != "x11" {
         return;
     }
-    let result = std::process::Command::new("xwininfo")
-        .args(["-id", &id.to_string()])
-        .env("LC_ALL", "C")
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "xwininfo failed");
-    let text = String::from_utf8(result.stdout).unwrap();
-    assert!(
-        text.contains(if visible { "Map State: IsViewable" } else { "Map State: IsUnMapped" }),
-        "{text}"
-    );
+    let expected = if visible { "Map State: IsViewable" } else { "Map State: IsUnMapped" };
+    // 映射状态由窗口管理器/服务端异步推进，繁忙 runner 上固定等待会偶发失败。
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let result = std::process::Command::new("xwininfo")
+            .args(["-id", &id.to_string()])
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "xwininfo failed");
+        let text = String::from_utf8(result.stdout).unwrap();
+        if text.contains(expected) {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("{text}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// 无合成器的 X11 由窗口管理器提供关闭按钮。发送它使用的协议事件来触发关窗守卫。
@@ -154,18 +181,23 @@ fn native_linux_silent_start_close_and_restore_keep_the_same_session() {
                         );
                     })
                     .unwrap();
-                cx.background_executor().timer(Duration::from_millis(400)).await;
+                let hidden =
+                    wait_until(cx, Duration::from_secs(10), |cx| workspace.read(cx).window_hidden)
+                        .await;
                 cx.update(|cx| {
                     assert!(cx.windows().contains(&handle), "titlebar bypassed the close guard");
-                    assert!(workspace.read(cx).window_hidden, "close did not retain the workspace");
+                    assert!(hidden, "close did not retain the workspace");
                     assert_eq!(pane_entities(workspace.read(cx)), panes);
                 });
                 check_x11_mapping(backend, id, false);
                 crate::gpui_shell::try_write_stderr(format_args!("PEBREL_DESKTOP_QA_RESTORE"));
                 cx.update(|cx| focus_notification(None, cx));
-                cx.background_executor().timer(Duration::from_millis(400)).await;
+                let visible =
+                    wait_until(cx, Duration::from_secs(10), |cx| !workspace.read(cx).window_hidden)
+                        .await;
                 check_x11_mapping(backend, id, true);
                 cx.update(|cx| {
+                    assert!(visible, "restore did not reveal the window");
                     assert!(!workspace.read(cx).window_hidden);
                     assert_eq!(pane_entities(workspace.read(cx)), panes);
                 });
