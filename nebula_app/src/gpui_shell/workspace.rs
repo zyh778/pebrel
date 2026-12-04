@@ -931,12 +931,7 @@ impl NebulaWorkspace {
             Self::start_shell_event_pump(shell_events, cx);
         }
         this.apply_custom_keybinds(cx);
-        let workspace = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            workspace
-                .update(cx, |workspace, cx| workspace.should_close_window(window, cx))
-                .unwrap_or(true)
-        });
+        Self::register_close_guard(window, cx);
         this
     }
 

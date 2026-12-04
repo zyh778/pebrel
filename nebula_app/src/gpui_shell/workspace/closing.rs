@@ -196,8 +196,34 @@ impl NebulaWorkspace {
         });
     }
 
-    /// GPUI 的 should-close 回调必须同步返回：无繁忙进程时直接允许系统关闭；
-    /// 有繁忙进程时先返回 false，再由对话框确认回调显式移除窗口。
+    /// 注册系统关窗守卫。X11 先拦截默认关闭，再在下一次前台调度中检查关窗条件。
+    pub(super) fn register_close_guard(window: &Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let workspace = workspace.clone();
+            let should_close = move |window: &mut Window, cx: &mut App| {
+                workspace
+                    .update(cx, |workspace, cx| workspace.should_close_window(window, cx))
+                    .unwrap_or(true)
+            };
+            if crate::platform::window_visibility::x11_window_id(window).is_some() {
+                // GPUI 处理 WM_DELETE_WINDOW 时持有 X11 客户端的可变借用，保存窗口位置会重入它。
+                window
+                    .spawn(cx, async move |cx| {
+                        let _ = cx.update(|window, cx| {
+                            if should_close(window, cx) {
+                                window.remove_window();
+                            }
+                        });
+                    })
+                    .detach();
+                return false;
+            }
+            should_close(window, cx)
+        });
+    }
+
+    /// 决定是否立即关闭。驻留、文档确认和繁忙进程确认接管各自的关窗路径。
     pub(super) fn should_close_window(
         &mut self,
         window: &mut Window,

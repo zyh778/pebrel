@@ -9,6 +9,9 @@ use tokio::io::AsyncReadExt as _;
 use super::Usage;
 
 const BUDGET: Duration = Duration::from_secs(3);
+// Windows 还要启动 CMD 和 PowerShell。首次识别时另外保留 POSIX 探测的预算。
+const WINDOWS_BUDGET: Duration = Duration::from_secs(6);
+const WINDOWS_INITIAL_BUDGET: Duration = BUDGET.saturating_add(WINDOWS_BUDGET);
 const OUTPUT_LIMIT: usize = 64 * 1024;
 // 型号放在末列，含逗号的名称不会扰乱前面的数值字段。
 const QUERY: &str = "--query-gpu=index,uuid,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,name";
@@ -70,7 +73,7 @@ pub(crate) struct RemoteSampler {
 }
 
 impl RemoteSampler {
-    /// Windows 与 POSIX 都复用已认证连接和三秒总预算，取消只关闭本次查询通道。
+    /// Windows 与 POSIX 都复用已认证连接，使用各自的有界预算；取消只关闭本次查询通道。
     pub async fn read(&mut self, destination: &str) -> Result<Vec<Device>, Error> {
         let unix = remote_script();
         let windows = windows_script();
@@ -83,8 +86,8 @@ impl RemoteSampler {
                     windows: &windows,
                     fallback_marker: "PEBREL_GPU_NO_TOOL",
                     budget: BUDGET,
-                    windows_budget: BUDGET,
-                    windows_initial_budget: BUDGET,
+                    windows_budget: WINDOWS_BUDGET,
+                    windows_initial_budget: WINDOWS_INITIAL_BUDGET,
                     limit: OUTPUT_LIMIT,
                 },
             )

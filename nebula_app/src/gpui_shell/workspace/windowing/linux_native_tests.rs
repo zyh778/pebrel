@@ -39,6 +39,25 @@ fn check_x11_mapping(backend: &str, id: u32, visible: bool) {
     );
 }
 
+/// 无合成器的 X11 由窗口管理器提供关闭按钮。发送它使用的协议事件来触发关窗守卫。
+fn request_x11_close(id: u32) {
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask};
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let protocols = connection.intern_atom(false, b"WM_PROTOCOLS").unwrap().reply().unwrap().atom;
+    let close = connection.intern_atom(false, b"WM_DELETE_WINDOW").unwrap().reply().unwrap().atom;
+    connection
+        .send_event(
+            false,
+            id,
+            EventMask::NO_EVENT,
+            ClientMessageEvent::new(32, id, protocols, [close, 0, 0, 0, 0]),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+}
+
 #[test]
 #[ignore = "requires X11/Wayland and isolated PEBREL_DESKTOP_QA_DIR/config"]
 fn native_linux_silent_start_close_and_restore_keep_the_same_session() {
@@ -104,6 +123,12 @@ fn native_linux_silent_start_close_and_restore_keep_the_same_session() {
                     .update(cx, |_, window, cx| {
                         assert!(!workspace.read(cx).window_hidden);
                         assert_eq!(pane_entities(workspace.read(cx)), panes);
+                        if backend == "x11"
+                            && crate::platform::window_chrome::uses_system_title_bar(window)
+                        {
+                            request_x11_close(id);
+                            return;
+                        }
                         window.refresh();
                         window.draw(cx).clear(cx);
                         let title = window.debug_bounds_for_selector("workspace-titlebar").unwrap();

@@ -77,17 +77,22 @@ fn native_windows_gpu_query_does_not_require_the_tool_in_path() {
             command
                 .env_remove("PSModulePath")
                 .creation_flags(crate::platform::process::CREATE_NO_WINDOW);
-            let result = sample_command(command, BUDGET).await;
+            // 使用生产环境的 Windows 预算，保留超时失败，覆盖启动两层 Shell 的路径。
+            let result = sample_command(command, WINDOWS_BUDGET).await;
             match result {
                 Ok(devices) => println!(
                     "native Windows GPU query (cmd={through_cmd}): {} devices",
                     devices.len()
                 ),
                 Err(Error::MissingTool | Error::DriverUnavailable | Error::PermissionDenied) => {
-                    println!("native Windows GPU query: hardware or driver access unavailable");
+                    println!(
+                        "native Windows GPU query (cmd={through_cmd}): hardware or driver access unavailable"
+                    );
                 },
                 Err(error) => {
-                    panic!("Windows GPU query did not produce a recognized result: {error:?}")
+                    panic!(
+                        "Windows GPU query (cmd={through_cmd}) did not produce a recognized result: {error:?}"
+                    )
                 },
             }
         }
