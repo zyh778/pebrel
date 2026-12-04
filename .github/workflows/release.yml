@@ -700,7 +700,13 @@ jobs:
           import os
           from pathlib import Path
           from scripts.preview_release import validate_evidence
-          validate_evidence(Path("stable-evidence"), os.environ["SOURCE_COMMIT"], windows_arm64=True, linux_arm64=True)
+          from scripts.stable_release import expected_asset_names
+          version = os.environ["PACKAGE_VERSION"]
+          # 证据要求与资产清单同源：没有 arm64 DMG 的版本不要求 macOS arm64 证据。
+          macos_arm64 = any(name.endswith("macos-arm64-preview.dmg")
+                            for name in expected_asset_names(version))
+          validate_evidence(Path("stable-evidence"), os.environ["SOURCE_COMMIT"],
+                            windows_arm64=True, linux_arm64=True, macos_arm64=macos_arm64)
           PY
           if [[ "$INCLUDE_ANDROID" == true ]]; then
             python3 scripts/android_release.py --version "$PACKAGE_VERSION" --commit "$SOURCE_COMMIT" \

@@ -53,6 +53,7 @@ def validate_evidence(
     *,
     windows_arm64: bool = False,
     linux_arm64: bool = False,
+    macos_arm64: bool = True,
 ) -> None:
     root = str(Path(__file__).resolve().parents[1])
     if root not in sys.path:
@@ -62,6 +63,9 @@ def validate_evidence(
     golden = Path(__file__).resolve().parent / "conformance/golden"
     reports = []
     required_reports = dict(RUNTIME_REPORTS)
+    # 2.4.0 发布窗口内托管 arm64 runner 不可用时，该架构既不构建也不产出证据。
+    if not macos_arm64:
+        required_reports.pop("macos-aarch64-report.json", None)
     if windows_arm64:
         required_reports["windows-arm64-report.json"] = "windows-aarch64"
     if linux_arm64:
@@ -85,7 +89,7 @@ def validate_evidence(
     errors = compare_reports(reports, golden)
     if errors:
         raise ManifestError("cross-platform mismatch: " + "; ".join(errors))
-    for architecture in ("aarch64", "x86_64"):
+    for architecture in (("aarch64", "x86_64") if macos_arm64 else ("x86_64",)):
         name = f"macos-{architecture}-launch.json"
         report = json.loads((directory / name).read_text(encoding="utf-8"))
         if (report.get("status") != "passed" or report.get("commit") != commit

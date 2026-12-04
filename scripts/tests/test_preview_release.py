@@ -225,6 +225,35 @@ class PreviewReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ManifestError, "LaunchServices"):
                 validate_evidence(root, "a" * 40)
 
+    def test_24_evidence_may_omit_macos_arm64_when_the_package_is_not_built(self) -> None:
+        # 2.4.0 发布窗口内托管 arm64 runner 不可用：没有 arm64 DMG 时也不要求它的证据。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            common_path = Path(__file__).resolve().parents[1] / "conformance/golden/common.json"
+            required = json.loads(common_path.read_text(encoding="utf-8"))["required"]
+            report = {"schema_version": 1, "build": {"commit": "a" * 40}}
+            for path, value in required.items():
+                cursor = report
+                parts = path.split(".")
+                for part in parts[:-1]:
+                    cursor = cursor.setdefault(part, {})
+                cursor[parts[-1]] = value
+            report["cases"]["ssh_loop"] = {"status": "skipped", "reason": "no_interactive_ssh_automation"}
+            report["summary"].update(passed=9, skipped=1)
+            for filename, platform in RUNTIME_REPORTS.items():
+                if filename == "macos-aarch64-report.json":
+                    continue
+                report["platform"] = platform
+                (root / filename).write_text(json.dumps(report), encoding="utf-8")
+            (root / "macos-x86_64-launch.json").write_text(json.dumps({
+                "status": "passed", "commit": "a" * 40, "architecture": "x86_64",
+                "launch_method": "launchservices", "utf8_locale": True, "home_cwd": True,
+                "screenshot": "captured", "rendered_text": True,
+            }), encoding="utf-8")
+            validate_evidence(root, "a" * 40, macos_arm64=False)
+            with self.assertRaises(FileNotFoundError):
+                validate_evidence(root, "a" * 40)
+
     def test_remote_release_checks_assets_notes_labels_and_tag_commit(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
