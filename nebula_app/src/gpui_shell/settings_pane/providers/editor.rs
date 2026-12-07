@@ -370,9 +370,7 @@ impl SettingsPane {
                     .justify_between()
                     .pt_1()
                     .child(
-                        div()
-                            .text_size(px(13.0))
-                            .child(language.text(Message::ProvidersEnabled)),
+                        div().text_size(px(13.0)).child(language.text(Message::ProvidersEnabled)),
                     )
                     .child(
                         crate::gpui_shell::widgets::NebulaSwitch::new("provider-editor-enabled")

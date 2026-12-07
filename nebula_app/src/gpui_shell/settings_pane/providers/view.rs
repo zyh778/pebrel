@@ -132,11 +132,8 @@ impl SettingsPane {
         }
 
         let add_owner = cx.entity().downgrade();
-        let custom_label = format!(
-            "{} ({})",
-            language.text(Message::CommonCustom),
-            ProviderKind::Custom.label()
-        );
+        let custom_label =
+            format!("{} ({})", language.text(Message::CommonCustom), ProviderKind::Custom.label());
         let add_button = Button::new("provider-add")
             .primary()
             .h(px(32.0))
@@ -151,9 +148,8 @@ impl SettingsPane {
                     },
                 ));
                 menu = menu.separator();
-                for kind in ProviderKind::PRESETS
-                    .into_iter()
-                    .filter(|kind| *kind != ProviderKind::Custom)
+                for kind in
+                    ProviderKind::PRESETS.into_iter().filter(|kind| *kind != ProviderKind::Custom)
                 {
                     let owner = add_owner.clone();
                     menu = menu.item(PopupMenuItem::new(kind.label()).on_click(
@@ -247,11 +243,7 @@ impl SettingsPane {
             )
     }
 
-    fn provider_table_row(
-        &self,
-        provider: AiProvider,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn provider_table_row(&self, provider: AiProvider, cx: &mut Context<Self>) -> impl IntoElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let muted = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
@@ -452,9 +444,11 @@ impl SettingsPane {
                     )))
                     .checked(provider.enabled)
                     .disabled(self.provider_ui.write_task.is_some())
-                    .on_click(cx.listener(move |this, value: &bool, _, cx| {
-                        this.toggle_provider_enabled(&toggle_id, *value, cx);
-                    })),
+                    .on_click(cx.listener(
+                        move |this, value: &bool, _, cx| {
+                            this.toggle_provider_enabled(&toggle_id, *value, cx);
+                        },
+                    )),
                 ),
             )
             .child(

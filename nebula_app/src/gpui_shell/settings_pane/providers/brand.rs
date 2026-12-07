@@ -106,7 +106,6 @@ impl SettingsPane {
             super::view::agent_icon(agent).size(px(24.0)).into_any_element()
         }
     }
-
 }
 
 fn source(agent: AgentKind) -> Option<&'static [u8]> {

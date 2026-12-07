@@ -289,11 +289,7 @@ impl SettingsPane {
         Ok(snapshot)
     }
 
-    pub(super) fn test_provider_connection(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn test_provider_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.provider_test_running || self.provider_ui.write_task.is_some() {
             return;
         }
@@ -310,15 +306,13 @@ impl SettingsPane {
         let seq = self.provider_test_seq;
         self.provider_test_running = true;
         self.provider_status = Some(ProviderStatus::Testing);
-        let work = cx.background_executor().spawn(async move {
-            crate::ai_providers::test_provider(&provider)
-        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::ai_providers::test_provider(&provider) });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, _, cx| {
-                if this.provider_test_seq != seq
-                    || this.provider_ui.editing.as_ref() != Some(&id)
-                {
+                if this.provider_test_seq != seq || this.provider_ui.editing.as_ref() != Some(&id) {
                     return;
                 }
                 this.provider_test_running = false;
