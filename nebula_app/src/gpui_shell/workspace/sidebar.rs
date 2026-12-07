@@ -11,6 +11,7 @@ const SIDEBAR_TAB_CLOSE_SIDE: f32 = 22.0;
 const TAB_STATUS_SYMBOL_PX: f32 = 14.0;
 
 /// 侧栏新建入口的生产命中区；鼠标测试直接复用，避免只验证一个近似按钮。
+#[cfg(test)]
 pub(super) fn sidebar_new_tab_control(
     header_group: SharedString,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
@@ -203,8 +204,6 @@ impl NebulaWorkspace {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let header_group: SharedString = "sidebar-tabs-header-hover".into();
-        let grouping_control = self.sidebar_group_control(header_group.clone(), cx);
         let row_height = tab_scroll::tab_row_height(self.density);
         let row_pitch = self.tab_row_pitch();
         // 复制主题快照，允许下面的组标题回调独立借用 `cx` 创建交互监听。
@@ -604,8 +603,6 @@ impl NebulaWorkspace {
             })
             .collect::<Vec<_>>();
 
-        let count: SharedString = self.tabs.len().to_string().into();
-
         let sidebar = v_flex()
             .debug_selector(|| "workspace-sidebar".into())
             .w(px(self.sidebar_width))
@@ -623,106 +620,6 @@ impl NebulaWorkspace {
             .on_mouse_move(cx.listener(|this, event, window, cx| {
                 this.update_tab_drag(event, window, cx);
             }))
-            .child(
-                h_flex()
-                    .id("sidebar-tabs-header")
-                    .debug_selector(|| "sidebar-tabs-header".into())
-                    .group(header_group.clone())
-                    .w_full()
-                    .h(px(row_height))
-                    .pb_1()
-                    .pl(px(SIDEBAR_TAB_LEADING_INSET))
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .h_full()
-                            .items_center()
-                            .gap(px(6.0))
-                            .font_family(chrome_family.clone())
-                            .pr_1()
-                            .child(
-                                h_flex()
-                                    .id("sidebar-tabs-caption")
-                                    .role(gpui::Role::Label)
-                                    .aria_label("TABS")
-                                    .gap(px(0.9 * ui_scale))
-                                    .text_size(px(11.0 * ui_scale))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .children(["T", "A", "B", "S"]),
-                            )
-                            .child(
-                                div()
-                                    .font_family(metadata_family.clone())
-                                    .text_size(px(10.0 * ui_scale))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(faint.opacity(0.72))
-                                    .child(count),
-                            ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(
-                                // 旧壳 `ChromeHit::NewTab`：直接开设置里的默认
-                                // shell，不经过选择器。三点才是 NewTabMenu。
-                                sidebar_new_tab_control(
-                                    header_group,
-                                    cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.add_terminal(window, cx);
-                                    }),
-                                )
-                                    .rounded(px(8.0))
-                                    .text_color(muted)
-                                    .hover(|button| button.bg(hover_bg).text_color(theme.foreground))
-                                    .tooltip(|window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(
-                                            crate::gpui_shell::config::ui_language(cx)
-                                                .text(crate::i18n::Message::ChromeNewTerminalCtrlShiftT),
-                                        )
-                                        .build(window, cx)
-                                    })
-                                    .child(
-                                        div()
-                                            .debug_selector(|| "sidebar-new-tab-icon".into())
-                                            .size(px(SIDEBAR_HEADER_ICON))
-                                            .child(Icon::new(IconName::Plus).with_size(px(SIDEBAR_HEADER_ICON))),
-                                    ),
-                            )
-                            .child(grouping_control)
-                            .child(
-                                h_flex()
-                                    .id("sidebar-tabs-menu")
-                                    .size(px(SIDEBAR_HEADER_ACTION))
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .text_color(muted)
-                                    .hover(|button| button.bg(hover_bg).text_color(theme.foreground))
-                                    .tooltip(|window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(
-                                            crate::gpui_shell::config::ui_language(cx)
-                                                .text(crate::i18n::Message::ChromeNewTerminalCtrlK),
-                                        )
-                                            .build(window, cx)
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_shell_palette(window, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(IconName::EllipsisVertical)
-                                            .with_size(px(SIDEBAR_HEADER_ICON)),
-                                    ),
-                            ),
-                    ),
-            )
             .child(self.wrap_tabs_scroll_list(items, rows.len(), cx));
         sidebar
     }
@@ -829,11 +726,85 @@ impl NebulaWorkspace {
                         this.toggle_settings(window, cx);
                     })),
             );
-        let left = h_flex().child(left_tools);
+        let muted = cx.theme().muted_foreground;
+        let hover_bg = cx.theme().list_hover;
+        let fg = cx.theme().foreground;
+        let grouping_control = self.sidebar_group_control(cx);
+        let sidebar_actions = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.0))
+            .occlude()
+            .child(
+                h_flex()
+                    .id("sidebar-new-tab")
+                    .size(px(SIDEBAR_HEADER_ACTION))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .text_color(muted)
+                    .hover(move |button| button.bg(hover_bg).text_color(fg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(
+                            crate::gpui_shell::config::ui_language(cx)
+                                .text(crate::i18n::Message::ChromeNewTerminalCtrlShiftT),
+                        )
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.add_terminal(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .debug_selector(|| "sidebar-new-tab-icon".into())
+                            .size(px(SIDEBAR_HEADER_ICON))
+                            .child(Icon::new(IconName::Plus).with_size(px(SIDEBAR_HEADER_ICON))),
+                    ),
+            )
+            .child(grouping_control)
+            .child(
+                h_flex()
+                    .id("sidebar-tabs-menu")
+                    .size(px(SIDEBAR_HEADER_ACTION))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .text_color(muted)
+                    .hover(move |button| button.bg(hover_bg).text_color(fg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(
+                            crate::gpui_shell::config::ui_language(cx)
+                                .text(crate::i18n::Message::ChromeNewTerminalCtrlK),
+                        )
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_shell_palette(window, cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::EllipsisVertical).with_size(px(SIDEBAR_HEADER_ICON)),
+                    ),
+            );
+        let left = h_flex()
+            .debug_selector(|| "sidebar-tabs-header".into())
+            .items_center()
+            .overflow_hidden()
+            .child(left_tools)
+            .when(sidebar_visible && !settings_active, |row| {
+                row.child(div().flex_1()).child(sidebar_actions)
+            });
         // Two 32px buttons and their 8px gap still fit when the sidebar is hidden.
         // A narrow window may shrink the reserved width before crowding the right tools.
         let fit_sidebar = move |left: gpui::Div, width: f32| {
-            left.w(px((width - leading_inset).max(72.0))).min_w(px(72.0))
+            left.w(px((width - leading_inset).max(72.0))).min_w(px(72.0)).pr(px(8.0))
         };
         let left = if settings_active || reader_focus {
             left.into_any_element()
@@ -847,8 +818,11 @@ impl NebulaWorkspace {
         h_flex()
             .size_full()
             .child(left)
-            .when(!settings_active, |row| row.child(self.render_active_pane_title(cx)))
-            .when(settings_active, |row| row.child(div().flex_1()))
+            .child(if !settings_active && self.pane_rename.is_some() {
+                self.render_active_pane_title(cx)
+            } else {
+                div().flex_1().into_any_element()
+            })
             .child(
                 window_titlebar::title_bar_right_controls()
                     .when_some(broadcast_button, |controls, button| controls.child(button))

@@ -337,7 +337,7 @@ impl NebulaWorkspace {
     }
 
     /// 鼠标和键盘共用同一次标签选择，重复激活当前入口会关闭右栏。
-    fn activate_details_tab(&mut self, index: u8, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate_details_tab(&mut self, index: u8, cx: &mut Context<Self>) {
         if self.side_panel.open && self.details_tab(cx) == index {
             self.toggle_side_panel(self.side_panel.view, cx);
             return;
@@ -347,7 +347,6 @@ impl NebulaWorkspace {
             1 => self.select_document_section(DocumentSection::Outline, cx),
             4 => self.select_monitor(monitor::Kind::Resources, cx),
             5 => self.select_monitor(monitor::Kind::Gpu, cx),
-            6 => self.select_ai_chat(window, cx),
             _ => {
                 self.details_panel.section = None;
                 self.select_side_panel_view(
@@ -414,7 +413,6 @@ impl NebulaWorkspace {
             IconName::ChartPie,
         ));
         tabs.push((5, "side-panel-gpu", language.text(Message::GpuMonitorTitle), IconName::Cpu));
-        tabs.push((6, "side-panel-ai", language.text(Message::AiChatTitle), IconName::Bot));
         let label_limit =
             (width - 16.0 - tabs.len() as f32 * HEADER_CONTROL_SIZE - tabs.len() as f32 * 2.0)
                 .max(0.0);
@@ -480,13 +478,13 @@ impl NebulaWorkspace {
                         .child(label),
                 )
                 .on_click(
-                    cx.listener(move |view, _, window, cx| view.activate_details_tab(index, window, cx)),
+                    cx.listener(move |view, _, _, cx| view.activate_details_tab(index, cx)),
                 )
-                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
                     if event.keystroke.modifiers == gpui::Modifiers::default()
                         && matches!(event.keystroke.key.as_str(), "enter" | "space")
                     {
-                        view.activate_details_tab(index, window, cx);
+                        view.activate_details_tab(index, cx);
                         cx.stop_propagation();
                     }
                 }))

@@ -139,16 +139,12 @@ class StableReleaseTests(unittest.TestCase):
         self.assertIn("tools/i18n-contract/Cargo.toml", shared)
         self.assertNotIn("continue-on-error", shared)
         aggregate = workflow.split("\n  aggregate:\n", 1)[1].split("\n  publish:\n", 1)[0]
-        self.assertIn("needs: [prepare, linux, macos, windows, windows-arm64, android]", aggregate)
+        self.assertIn("needs: [prepare, linux, windows, android]", aggregate)
         self.assertIn("--verify-evidence", aggregate)
-        self.assertIn("windows_arm64=True", aggregate)
-        arm = workflow.split("\n  windows-arm64:\n", 1)[1].split("\n  aggregate:\n", 1)[0]
-        for required in ("runs-on: windows-11-arm", "host: aarch64-pc-windows-msvc",
-                         "-Architecture arm64", "windows-arm64-report.json",
-                         "scripts/build-windows-product.ps1", "scripts/build-installer.ps1",
-                         "windows-arm64-setup.exe", "--platform windows-aarch64"):
-            self.assertIn(required, arm)
-        self.assertNotIn("continue-on-error", arm)
+        self.assertNotIn("\n  macos:\n", workflow)
+        self.assertNotIn("\n  windows-arm64:\n", workflow)
+        self.assertNotIn("ubuntu-24.04-arm", workflow)
+        self.assertIn('macos_x64=any(name.endswith("macos-x64-preview.dmg") for name in expected)', aggregate)
         self.assertNotIn("always()", aggregate)
 
     def test_release_native_gate_rejects_unvalidated_tag_publication(self) -> None:
@@ -171,7 +167,7 @@ class StableReleaseTests(unittest.TestCase):
         workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn("include_android: ${{ steps.metadata.outputs.include_android }}", workflow)
         self.assertIn('name.endswith(".apk") for name in expected_asset_names(version)', workflow)
-        desktop = dict.fromkeys(("prepare", "linux", "macos", "windows", "windows-arm64"), "success")
+        desktop = dict.fromkeys(("prepare", "linux", "windows"), "success")
         results = {**desktop, "android": "skipped"}
         self.assertTrue(self.release_job_runs(workflow, "aggregate", results, "false"))
         self.assertTrue(self.release_job_runs(workflow, "aggregate", {**results, "android": "success"}, "true"))
@@ -309,7 +305,17 @@ class StableReleaseTests(unittest.TestCase):
         self.assertIn("Pebrel-v2.4.0-macos-x64-preview.dmg", names)
         self.assertIn("Pebrel-v2.4.0-linux-arm64-preview.AppImage", names)
         self.assertIn("Pebrel-v2.3.0-macos-arm64-preview.dmg", expected_asset_names("2.3.0"))
-        self.assertIn("Pebrel-v2.5.0-macos-arm64-preview.dmg", expected_asset_names("2.5.0"))
+        names_241 = expected_asset_names("2.4.1")
+        self.assertEqual(
+            names_241,
+            (
+                "Pebrel-v2.4.1-linux-x64-preview.AppImage",
+                "Pebrel-v2.4.1-linux-x64-preview.deb",
+                "Pebrel-v2.4.1-linux-x64-preview.tar.gz",
+                "Pebrel-v2.4.1-windows-x64.zip",
+                "Pebrel-v2.4.1-windows-x64-setup.exe",
+            ),
+        )
 
     def test_222_desktop_manifest_keeps_historical_and_future_mobile_contracts(self) -> None:
         version = "2.2.2"

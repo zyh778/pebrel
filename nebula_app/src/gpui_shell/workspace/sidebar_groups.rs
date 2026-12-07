@@ -490,11 +490,7 @@ impl NebulaWorkspace {
         cx.notify();
     }
 
-    pub(super) fn sidebar_group_control(
-        &self,
-        header_group: SharedString,
-        cx: &mut Context<'_, Self>,
-    ) -> gpui::AnyElement {
+    pub(super) fn sidebar_group_control(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let label = language.text(Message::ChromeTabGroupingLabel);
         let grouping = self.sidebar_tab_layout.grouping;
@@ -526,9 +522,7 @@ impl NebulaWorkspace {
             .cursor_pointer()
             .aria_label(label)
             .tooltip(label)
-            .invisible()
-            .group_hover(header_group, |style| style.visible())
-            .focus_visible(|style| style.visible())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .selected(open)
             .when(open, |button| button.bg(palette.list_hover))
             .on_click(cx.listener(|this, _, window, cx| {

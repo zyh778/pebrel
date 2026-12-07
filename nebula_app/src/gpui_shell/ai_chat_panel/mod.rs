@@ -657,73 +657,14 @@ impl AiChatPanel {
                     })),
             );
 
-        let model_row = div().w_full().h(px(30.0)).child(
-            Select::new(&self.model_select)
-                .small()
-                .placeholder(language.text(Message::AiChatSelectModel))
-                .search_placeholder(language.text(Message::AiChatSearchModel)),
-        );
-
-        let current_thinking = self.thinking;
-        let thinking_pills = ThinkingLevel::ALL.into_iter().map(|level| {
-            let active = level == current_thinking;
-            let pill_id = SharedString::from(format!("ai-chat-thinking-{}", level.as_str()));
-            let selector = format!("ai-chat-thinking-{}", level.as_str());
-            div()
-                .id(pill_id)
-                .debug_selector(move || selector.clone())
-                .h(px(24.0))
-                .px_2()
-                .rounded_sm()
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .when(active, |el| el.bg(theme.secondary).text_color(theme.foreground))
-                .when(!active, |el| {
-                    el.text_color(theme.muted_foreground)
-                        .hover(|s| s.bg(theme.list_hover).text_color(theme.foreground))
-                })
-                .child(level.label(language))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_thinking_level(level, cx);
-                }))
-        });
-
-        let thinking_row = h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .flex_shrink_0()
-                    .child(language.text(Message::AiChatThinking)),
-            )
-            .child(
-                h_flex()
-                    .gap(px(2.0))
-                    .p(px(2.0))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border.opacity(0.7))
-                    .children(thinking_pills),
-            );
-
         v_flex()
             .w_full()
             .flex_shrink_0()
             .px_2p5()
             .py_2()
-            .gap_2()
             .border_b_1()
             .border_color(theme.border)
             .child(top_actions)
-            .child(model_row)
-            .child(thinking_row)
     }
 
     fn render_history_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1092,6 +1033,61 @@ impl AiChatPanel {
         let is_streaming = self.streaming.is_some();
         let prompt_empty = self.composer_input.read(cx).value().trim().is_empty();
 
+        let model_row = div().w_full().h(px(30.0)).child(
+            Select::new(&self.model_select)
+                .small()
+                .placeholder(language.text(Message::AiChatSelectModel))
+                .search_placeholder(language.text(Message::AiChatSearchModel)),
+        );
+
+        let current_thinking = self.thinking;
+        let thinking_pills = ThinkingLevel::ALL.into_iter().map(|level| {
+            let active = level == current_thinking;
+            let pill_id = SharedString::from(format!("ai-chat-thinking-{}", level.as_str()));
+            let selector = format!("ai-chat-thinking-{}", level.as_str());
+            div()
+                .id(pill_id)
+                .debug_selector(move || selector.clone())
+                .h(px(22.0))
+                .px_1p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .when(active, |el| el.bg(theme.secondary).text_color(theme.foreground))
+                .when(!active, |el| {
+                    el.text_color(theme.muted_foreground)
+                        .hover(|s| s.bg(theme.list_hover).text_color(theme.foreground))
+                })
+                .child(level.label(language))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_thinking_level(level, cx);
+                }))
+        });
+
+        let thinking_group = h_flex()
+            .items_center()
+            .gap_1p5()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .flex_shrink_0()
+                    .child(language.text(Message::AiChatThinking)),
+            )
+            .child(
+                h_flex()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border.opacity(0.7))
+                    .children(thinking_pills),
+            );
+
         v_flex()
             .w_full()
             .flex_shrink_0()
@@ -1106,27 +1102,37 @@ impl AiChatPanel {
                     .debug_selector(|| "ai-chat-composer-input".to_owned())
                     .child(Input::new(&self.composer_input).h_full()),
             )
-            .child(h_flex().w_full().items_center().justify_end().gap_2().child(if is_streaming {
-                Button::new("ai-chat-stop")
-                    .debug_selector(|| "ai-chat-stop".to_owned())
-                    .danger()
-                    .small()
-                    .label(language.text(Message::AiChatStop))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.stop_streaming(cx);
-                    }))
-            } else {
-                Button::new("ai-chat-send")
-                    .debug_selector(|| "ai-chat-send".to_owned())
-                    .primary()
-                    .small()
-                    .disabled(prompt_empty)
-                    .icon(Icon::new(IconName::ArrowUp).size(px(14.0)))
-                    .label(language.text(Message::AiChatSend))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.send_prompt(window, cx);
-                    }))
-            }))
+            .child(model_row)
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(thinking_group)
+                    .child(if is_streaming {
+                        Button::new("ai-chat-stop")
+                            .debug_selector(|| "ai-chat-stop".to_owned())
+                            .danger()
+                            .small()
+                            .label(language.text(Message::AiChatStop))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stop_streaming(cx);
+                            }))
+                    } else {
+                        Button::new("ai-chat-send")
+                            .debug_selector(|| "ai-chat-send".to_owned())
+                            .primary()
+                            .small()
+                            .disabled(prompt_empty)
+                            .icon(Icon::new(IconName::ArrowUp).size(px(14.0)))
+                            .label(language.text(Message::AiChatSend))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.send_prompt(window, cx);
+                            }))
+                    }),
+            )
     }
 }
 

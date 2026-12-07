@@ -32,19 +32,6 @@ impl SettingsPane {
         }));
     }
 
-    pub(super) fn prepare_provider_brands(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.provider_ui.brands.inspection.is_none()
-            && self
-                .provider_ui
-                .brands
-                .inspected_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
-        {
-            self.refresh_provider_installations(cx);
-        }
-        self.prepare_agent_brands(window, cx);
-    }
-
     pub(in crate::gpui_shell::settings_pane) fn prepare_agent_brands(
         &mut self,
         window: &Window,
@@ -120,13 +107,6 @@ impl SettingsPane {
         }
     }
 
-    pub(super) fn provider_needs_install(&self, agent: AgentKind) -> bool {
-        self.provider_ui
-            .brands
-            .installed
-            .as_ref()
-            .is_some_and(|installed| !installed.contains(&agent))
-    }
 }
 
 fn source(agent: AgentKind) -> Option<&'static [u8]> {

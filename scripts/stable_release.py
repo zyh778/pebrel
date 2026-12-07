@@ -36,6 +36,14 @@ def validate_version(version: str) -> None:
 def expected_asset_names(version: str) -> tuple[str, ...]:
     validate_version(version)
     version_parts = tuple(map(int, version.split(".")))
+    if version_parts >= (2, 4, 1):
+        return (
+            f"Pebrel-v{version}-linux-x64-preview.AppImage",
+            f"Pebrel-v{version}-linux-x64-preview.deb",
+            f"Pebrel-v{version}-linux-x64-preview.tar.gz",
+            f"Pebrel-v{version}-windows-x64.zip",
+            f"Pebrel-v{version}-windows-x64-setup.exe",
+        )
     names = (
         f"Pebrel-v{version}-linux-x64-preview.AppImage",
         f"Pebrel-v{version}-linux-x64-preview.deb",

@@ -158,11 +158,6 @@ jobs:
             asset_architecture: x64
             report_prefix: linux
             linuxdeploy_sha256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
-          - runner: ubuntu-24.04-arm
-            architecture: aarch64
-            asset_architecture: arm64
-            report_prefix: linux-arm64
-            linuxdeploy_sha256: 620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
     runs-on: ${{ matrix.runner }}
     env:
       PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -286,150 +281,6 @@ jobs:
         with:
           compression-level: 0
           name: stable-evidence-linux-${{ matrix.asset_architecture }}
-          path: dist/conformance
-          if-no-files-found: warn
-          retention-days: 14
-
-  macos:
-    name: macOS ${{ matrix.architecture }} stable package
-    if: ${{ !inputs.windows_only }}
-    needs: prepare
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-26-intel
-            architecture: x86_64
-            native_architecture: x86_64
-            asset_architecture: x64
-    runs-on: ${{ matrix.runner }}
-    env:
-      PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Verify native runner architecture
-        run: test "$(uname -m)" = "${{ matrix.native_architecture }}"
-      - name: Require the modern AppKit SDK for native window controls
-        run: |
-          sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
-          test "${sdk_version%%.*}" -ge 26
-      - name: Test native DMG capacity and mounted contents
-        run: python3 -m unittest scripts.tests.test_macos_dmg -v
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: ./.github/actions/rust-cache
-        id: rust-cache
-        with:
-          key: release
-          target: target/release
-          legacy-key: macos
-      - name: Build GPUI release binary
-        run: cargo build --locked --release -p nebula --bin pebrel -p nebula_hook --bin pebrel-hook --features nebula/gpui-shell --timings
-      - name: Save compiled workload
-        if: ${{ always() && steps.rust-cache.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: target/release
-          key: ${{ steps.rust-cache.outputs.cache-key }}
-      - name: Import Developer ID signing credentials
-        if: ${{ env.MACOS_SIGNING == 'developer-id' }}
-        env:
-          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-        run: |
-          export SIGNING_DIRECTORY="$RUNNER_TEMP/pebrel-signing"
-          mkdir -m 0700 "$SIGNING_DIRECTORY"
-          python3 - <<'PY'
-          import base64
-          import os
-          from pathlib import Path
-          required = ["APPLE_CERTIFICATE_BASE64", "APPLE_CERTIFICATE_PASSWORD", "APPLE_SIGNING_IDENTITY",
-                      "APPLE_API_KEY_BASE64", "APPLE_API_KEY_ID", "APPLE_API_ISSUER"]
-          if any(not os.environ.get(name) for name in required):
-              raise SystemExit("missing required Developer ID signing secret")
-          root = Path(os.environ["SIGNING_DIRECTORY"])
-          for name, filename in [("APPLE_CERTIFICATE_BASE64", "certificate.p12"), ("APPLE_API_KEY_BASE64", "AuthKey.p8")]:
-              path = root / filename
-              path.write_bytes(base64.b64decode(os.environ[name], validate=True))
-              path.chmod(0o600)
-          PY
-          keychain="$SIGNING_DIRECTORY/release.keychain-db"
-          password="$(openssl rand -hex 32)"
-          echo "::add-mask::$password"
-          security create-keychain -p "$password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$password" "$keychain"
-          security import "$SIGNING_DIRECTORY/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
-          xcrun notarytool store-credentials pebrel-release --keychain "$keychain" \
-            --key "$SIGNING_DIRECTORY/AuthKey.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER"
-          echo "PEBREL_SIGNING_KEYCHAIN=$keychain" >>"$GITHUB_ENV"
-      - name: Package stable macOS DMG
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: |
-          signing_args=()
-          if [[ "$MACOS_SIGNING" == developer-id ]]; then
-            test -n "$PEBREL_SIGNING_KEYCHAIN"
-            signing_args=(--sign-identity "$APPLE_SIGNING_IDENTITY" --notary-profile pebrel-release --signing-keychain "$PEBREL_SIGNING_KEYCHAIN")
-          fi
-          bash scripts/package-macos.sh \
-            --channel stable \
-            --binary target/release/pebrel \
-            --version "$PACKAGE_VERSION" \
-            --architecture "${{ matrix.architecture }}" \
-            --build-number "$GITHUB_RUN_NUMBER" \
-            --output-directory dist --force "${signing_args[@]}"
-      - name: Mount DMG and run conformance
-        env:
-          NEBULA_RESIZE_TRACE: "1"
-        run: |
-          dmg="dist/Pebrel-v$PACKAGE_VERSION-macos-${{ matrix.asset_architecture }}.dmg"
-          mount_point="$RUNNER_TEMP/pebrel-stable-${{ matrix.architecture }}"
-          mkdir -p "$mount_point"
-          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount_point"
-          trap 'hdiutil detach "$mount_point" >/dev/null 2>&1 || hdiutil detach "$mount_point" -force >/dev/null 2>&1 || true' EXIT
-          app="$mount_point/Pebrel.app"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          plutil -lint "$app/Contents/Info.plist"
-          test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = "io.github.kuddev.pebrel"
-          test "$(lipo -archs "$app/Contents/MacOS/pebrel")" = "${{ matrix.native_architecture }}"
-          python3 scripts/conformance/run.py --app "$app" --platform "macos-${{ matrix.architecture }}" \
-            --output "dist/conformance/macos-${{ matrix.architecture }}-report.json"
-          python3 scripts/conformance/macos_launch.py --app "$app" \
-            --output "dist/conformance/macos-${{ matrix.architecture }}-launch.json"
-      - name: Remove temporary signing credentials
-        if: ${{ always() && env.MACOS_SIGNING == 'developer-id' }}
-        run: |
-          if [[ -f "$RUNNER_TEMP/pebrel-signing/release.keychain-db" ]]; then
-            security delete-keychain "$RUNNER_TEMP/pebrel-signing/release.keychain-db"
-          fi
-          rm -rf -- "$RUNNER_TEMP/pebrel-signing"
-      - name: Upload macOS stable asset
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          compression-level: 0
-          name: stable-package-macos-${{ matrix.asset_architecture }}
-          path: dist/*.dmg
-          if-no-files-found: error
-          retention-days: 14
-      - name: Upload macOS conformance evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          compression-level: 0
-          name: stable-evidence-macos-${{ matrix.architecture }}
           path: dist/conformance
           if-no-files-found: warn
           retention-days: 14
@@ -571,89 +422,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  windows-arm64:
-    name: Windows ARM64 stable package
-    if: ${{ !inputs.windows_only }}
-    needs: prepare
-    runs-on: windows-11-arm
-    timeout-minutes: 120
-    env:
-      PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: Require native Windows ARM64
-        shell: pwsh
-        run: |
-          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64') {
-            throw 'ARM64 packaging requires an ARM64 host.'
-          }
-          $compiler = rustc -vV
-          if ($LASTEXITCODE -ne 0 -or $compiler -notcontains 'host: aarch64-pc-windows-msvc') {
-            throw 'ARM64 packaging requires a native ARM64 compiler.'
-          }
-      - uses: ./.github/actions/rust-cache
-        id: rust-cache
-        with:
-          key: release
-          target: target/release
-      - name: Prepare and verify pinned ARM64 console runtime
-        shell: pwsh
-        run: |
-          ./scripts/prepare-windows-runtime.ps1 -Destination assets/windows/conhost -Architecture arm64
-          ./scripts/tests/windows-runtime.tests.ps1 -Architecture arm64
-          ./scripts/tests/windows-package-architecture.tests.ps1
-      - name: Build native ARM64 application and hook
-        shell: pwsh
-        run: ./scripts/build-windows-product.ps1 -Configuration release -TargetDirectory target
-      - name: Save compiled workload
-        if: ${{ always() && steps.rust-cache.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: target/release
-          key: ${{ steps.rust-cache.outputs.cache-key }}
-      - name: Package native ARM64 assets
-        shell: pwsh
-        run: |
-          ./scripts/package-release.ps1 -Version $env:PACKAGE_VERSION -Architecture arm64 -OutputDirectory dist -TargetDirectory target
-          ./scripts/build-installer.ps1 -Version $env:PACKAGE_VERSION -Architecture arm64 -OutputDirectory dist -TargetDirectory target -Force
-      - name: Keep Windows PowerShell alive on the ARM64 runner image
-        shell: pwsh
-        run: ./scripts/conformance/windows_arm64_module_path.ps1
-      - name: Run ARM64 Windows conformance
-        shell: pwsh
-        env:
-          NEBULA_RESIZE_TRACE: "1"
-          NEBULA_BOOT_TRACE: "1"
-        run: |
-          python scripts/conformance/windows_standard_user.py scripts/conformance/run.py --app target/release/pebrel.exe --platform windows-aarch64 --output dist/conformance/windows-arm64-report.json
-          exit $LASTEXITCODE
-      - name: Upload Windows ARM64 stable asset
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          compression-level: 0
-          name: stable-package-windows-arm64
-          path: |
-            dist/Pebrel-v${{ needs.prepare.outputs.version }}-windows-arm64.zip
-            dist/Pebrel-v${{ needs.prepare.outputs.version }}-windows-arm64-setup.exe
-          if-no-files-found: error
-          retention-days: 14
-      - name: Upload Windows ARM64 conformance evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          compression-level: 0
-          name: stable-evidence-windows-arm64
-          path: dist/conformance
-          if-no-files-found: warn
-          retention-days: 14
-
   android:
     name: Android Preview
     if: ${{ !inputs.windows_only && needs.prepare.outputs.include_android == 'true' }}
@@ -668,11 +436,10 @@ jobs:
     if: >-
       ${{ !cancelled() && !inputs.windows_only &&
           needs.prepare.result == 'success' && needs.linux.result == 'success' &&
-          needs.macos.result == 'success' && needs.windows.result == 'success' &&
-          needs.windows-arm64.result == 'success' &&
+          needs.windows.result == 'success' &&
           ((needs.prepare.outputs.include_android == 'true' && needs.android.result == 'success') ||
            (needs.prepare.outputs.include_android == 'false' && needs.android.result == 'skipped')) }}
-    needs: [prepare, linux, macos, windows, windows-arm64, android]
+    needs: [prepare, linux, windows, android]
     runs-on: ubuntu-22.04
     env:
       PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -702,11 +469,15 @@ jobs:
           from scripts.preview_release import validate_evidence
           from scripts.stable_release import expected_asset_names
           version = os.environ["PACKAGE_VERSION"]
-          # 证据要求与资产清单同源：没有 arm64 DMG 的版本不要求 macOS arm64 证据。
-          macos_arm64 = any(name.endswith("macos-arm64-preview.dmg")
-                            for name in expected_asset_names(version))
-          validate_evidence(Path("stable-evidence"), os.environ["SOURCE_COMMIT"],
-                            windows_arm64=True, linux_arm64=True, macos_arm64=macos_arm64)
+          expected = expected_asset_names(version)
+          validate_evidence(
+              Path("stable-evidence"),
+              os.environ["SOURCE_COMMIT"],
+              windows_arm64=any("windows-arm64" in name for name in expected),
+              linux_arm64=any("linux-arm64" in name for name in expected),
+              macos_arm64=any(name.endswith("macos-arm64-preview.dmg") for name in expected),
+              macos_x64=any(name.endswith("macos-x64-preview.dmg") for name in expected),
+          )
           PY
           if [[ "$INCLUDE_ANDROID" == true ]]; then
             python3 scripts/android_release.py --version "$PACKAGE_VERSION" --commit "$SOURCE_COMMIT" \
@@ -792,7 +563,7 @@ jobs:
             android_assets=(release-dist/*.apk)
           fi
           gh release create "$tag" \
-            release-dist/*.AppImage release-dist/*.deb release-dist/*.dmg \
+            release-dist/*.AppImage release-dist/*.deb \
             release-dist/*.tar.gz release-dist/*.zip release-dist/*-setup.exe \
             "${android_assets[@]}" release-dist/SHA256SUMS \
             --target "$GITHUB_SHA" --title "Pebrel $PACKAGE_VERSION" \
