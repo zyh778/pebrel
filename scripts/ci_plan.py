@@ -28,10 +28,8 @@ class Platform:
 # 取消（与 actions/runner#4833 同类的能力事件），该版本按 x64 单架构交付。runner 恢复后把
 # macos-26 放回本表，同时恢复 release.yml 的 macOS 矩阵与 stable_release 的资产清单。
 PLATFORMS = (
-    Platform("ubuntu-24.04"),
+    Platform("ubuntu-24.04", release_check=True),
     Platform("windows-2022"),
-    Platform("windows-11-arm"),
-    Platform("macos-26-intel", release_check=True),
 )
 
 FULL_EVENTS = frozenset(
@@ -100,9 +98,9 @@ def _source_platforms(source: str) -> set[str]:
     ))
     selected: set[str] = set()
     if re.search(r"\bwindows\b", conditions) or re.search(r"\b(?:windows_sys|windows_core|std::os::windows)::", source):
-        selected.update(("windows-2022", "windows-11-arm"))
+        selected.update(("windows-2022",))
     if re.search(r"\b(?:macos|unix)\b", conditions) or re.search(r"\b(?:objc2|core_foundation)::", source):
-        selected.update(("macos-26-intel",))
+        selected.update(("ubuntu-24.04",))
     return selected
 
 
@@ -128,9 +126,9 @@ def select_pr_platforms(paths: Sequence[str]) -> set[str]:
             continue
         selected.add("ubuntu-24.04")
         if any(part.startswith(("windows", "win32", "wsl")) for part in parts) or name.endswith(".ps1"):
-            selected.update(("windows-2022", "windows-11-arm"))
+            selected.update(("windows-2022",))
         elif any(part.startswith(("macos", "darwin", "appkit", "cocoa")) or part == "unix" for part in parts) or name.endswith((".m", ".mm", ".metal")):
-            selected.update(("macos-26-intel",))
+            selected.update(("ubuntu-24.04",))
         elif "platform" in parts or "tty" in parts:
             return {p.runner for p in PLATFORMS}
         elif not path.startswith(("nebula_", "scripts/", "mobile/", "assets/", "locales/", "extra/", "tools/")):

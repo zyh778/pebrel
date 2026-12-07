@@ -127,10 +127,10 @@ class StableReleaseTests(unittest.TestCase):
                 native, release = plan_matrices(event, {})
                 self.assertCountEqual(
                     [row["os"] for row in native],
-                    ["ubuntu-24.04", "windows-2022", "windows-11-arm", "macos-26-intel"],
+                    ["ubuntu-24.04", "windows-2022"],
                 )
                 self.assertCountEqual(
-                    [row["os"] for row in release], ["macos-26-intel"],
+                    [row["os"] for row in release], ["ubuntu-24.04"],
                 )
         for trigger in ("pull_request:", "merge_group:", "branches: [main]"):
             self.assertIn(trigger, shared)
