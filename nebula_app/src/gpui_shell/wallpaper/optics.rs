@@ -14,6 +14,7 @@ pub(super) struct StripGeometry {
     pub height: f32,
     pub viewport_width: f32,
     pub scale: f32,
+    pub right_edge: bool,
     pub image: [f32; 4],
 }
 
@@ -21,6 +22,7 @@ pub(super) struct StripGeometry {
 pub(super) struct StripAppearance {
     pub tint: [u8; 3],
     pub is_light: bool,
+    pub blur_strength: f32,
 }
 
 pub(super) fn workspace_strip(
@@ -30,22 +32,34 @@ pub(super) fn workspace_strip(
     appearance: StripAppearance,
     cancelled: impl Fn() -> bool,
 ) -> Option<RgbaImage> {
-    let StripGeometry { sidebar, width, height, viewport_width, scale, image } = geometry;
+    let StripGeometry { sidebar, width, height, viewport_width, scale, right_edge, image } =
+        geometry;
+    let blur = appearance.blur_strength.clamp(0.0, nebula_settings::MAX_SIDEBAR_BLUR);
+    let padding = (blur * 2.5).clamp(PADDING, 48.0);
     // Bound the strip and its filter intermediates even for giant virtual desktops.
     let scale = scale
         .min(1.5)
         .min((MAX_STRIP_PIXELS / (width * height)).sqrt())
-        .min(1024.0 / (width + 2.0 * PADDING))
-        .min(2048.0 / (height + 2.0 * PADDING));
+        .min(1024.0 / (width + 2.0 * padding))
+        .min(2048.0 / (height + 2.0 * padding));
     let w = (width * scale).floor().max(1.0) as u32;
     let h = (height * scale).floor().max(1.0) as u32;
-    let pad = (PADDING * scale).ceil() as u32;
+    let pad = (padding * scale).ceil() as u32;
     let pitch_x = width / w as f32;
     let pitch_y = height / h as f32;
+    let x_offset = if right_edge { (viewport_width - width).max(0.0) } else { 0.0 };
     let columns: Vec<_> = (0..w + 2 * pad)
-        .map(|x| sample_axis(x, pad, pitch_x, image[0], image[2], source_width, viewport_width))
+        .map(|x| {
+            sample_axis(x, pad, pitch_x, x_offset, image[0], image[2], source_width, viewport_width)
+        })
         .collect();
-    let weights: Vec<_> = (0..w).map(|x| masks((x as f32 + 0.5) * pitch_x, sidebar)).collect();
+    let weights: Vec<_> = (0..w)
+        .map(|x| {
+            let local_x = (x as f32 + 0.5) * pitch_x;
+            let dist = if right_edge { width - local_x } else { local_x };
+            masks(dist, sidebar)
+        })
+        .collect();
 
     let mut source = RgbaImage::new(w + 2 * pad, h + 2 * pad);
     for (y, row) in source.rows_mut().enumerate() {
@@ -53,7 +67,7 @@ pub(super) fn workspace_strip(
             return None;
         }
         if let Some(vertical) =
-            sample_axis(y as u32, pad, pitch_y, image[1], image[3], source_height, height)
+            sample_axis(y as u32, pad, pitch_y, 0.0, image[1], image[3], source_height, height)
         {
             let stride = source_width as usize * 4;
             let top = &bytes[vertical.low * stride..][..stride];
@@ -68,7 +82,7 @@ pub(super) fn workspace_strip(
 
     let mut result = RgbaImage::new(w, h);
     {
-        let mid = filtered(&source, 2.6 * scale, 0.55, appearance.is_light);
+        let mid = filtered(&source, (blur * 0.45 * scale).max(0.5), 0.55, appearance.is_light);
         for (x, y, pixel) in result.enumerate_pixels_mut() {
             let (mid_alpha, _) = weights[x as usize];
             *pixel = mix(
@@ -81,7 +95,7 @@ pub(super) fn workspace_strip(
     if cancelled() {
         return None;
     }
-    let soft = filtered(&source, 5.5 * scale, 1.0, appearance.is_light);
+    let soft = filtered(&source, (blur * scale).max(0.5), 1.0, appearance.is_light);
     drop(source);
     if cancelled() {
         return None;
@@ -157,10 +171,12 @@ struct Sample {
     weight: u32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sample_axis(
     index: u32,
     pad: u32,
     pitch: f32,
+    axis_offset: f32,
     origin: f32,
     length: f32,
     extent: u32,
@@ -168,8 +184,8 @@ fn sample_axis(
 ) -> Option<Sample> {
     // Extend the viewport edge into filter padding. Letterboxing inside the
     // viewport still returns None; transparent pixels in the source stay transparent.
-    let position =
-        ((index as f32 - pad as f32 + 0.5) * pitch).clamp(0.0, (viewport - pitch * 0.5).max(0.0));
+    let position = (axis_offset + (index as f32 - pad as f32 + 0.5) * pitch)
+        .clamp(0.0, (viewport - pitch * 0.5).max(0.0));
     let coordinate = (position - origin) / length;
     if !(0.0..1.0).contains(&coordinate) {
         return None;
@@ -249,8 +265,10 @@ fn byte(value: f32) -> u8 {
 mod tests {
     use super::*;
 
-    const DARK: StripAppearance = StripAppearance { tint: [24; 3], is_light: false };
-    const LIGHT: StripAppearance = StripAppearance { tint: [242; 3], is_light: true };
+    const DARK: StripAppearance =
+        StripAppearance { tint: [24; 3], is_light: false, blur_strength: 5.5 };
+    const LIGHT: StripAppearance =
+        StripAppearance { tint: [242; 3], is_light: true, blur_strength: 5.5 };
 
     #[test]
     fn opaque_cover_stays_opaque_at_viewport_edges_at_every_scale() {
@@ -263,6 +281,7 @@ mod tests {
                     height: 600.0,
                     viewport_width,
                     scale,
+                    right_edge: false,
                     image: [0.0, 0.0, viewport_width, 600.0],
                 };
                 for appearance in [DARK, LIGHT] {
@@ -293,6 +312,7 @@ mod tests {
             height: 300.0,
             viewport_width: 300.0,
             scale: 1.0,
+            right_edge: false,
             image: [40.0, 60.0, 200.0, 100.0],
         };
         let strip = workspace_strip(source.as_raw(), source.dimensions(), geometry, DARK, || false)
@@ -328,6 +348,7 @@ mod tests {
             height: 80.0,
             viewport_width: 360.0,
             scale: 1.0,
+            right_edge: false,
             image: [0.0, 0.0, 360.0, 80.0],
         };
         let strip =

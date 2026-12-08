@@ -12,6 +12,7 @@ impl SettingsPane {
         let opacity: SharedString = format!("{:.0}%", self.runtime.opacity * 100.0).into();
         let wallpaper_opacity: SharedString =
             format!("{:.0}%", self.runtime.background_image_opacity * 100.0).into();
+        let sidebar_blur: SharedString = format!("{:.0} px", self.runtime.sidebar_blur).into();
         let custom_background = self
             .nav_group(NavChild::Background, cx)
             .child(self.background_color_row(cx))
@@ -55,6 +56,13 @@ impl SettingsPane {
                 language.text(crate::i18n::Message::SettingsAppearanceExtendTheBackgroundImageInto),
                 help("background_image_cover_chrome", language),
                 self.runtime.background_image_cover_chrome,
+                cx,
+            ))
+            .child(self.slider_row(
+                language.text(crate::i18n::Message::SettingsAppearanceSidebarBlur),
+                language.text(crate::i18n::Message::SettingsAppearanceSidebarBlurDescription),
+                &self.sidebar_blur_slider,
+                sidebar_blur,
                 cx,
             ))
             .child(self.custom_effect_settings(window, cx));

@@ -412,11 +412,6 @@ impl SettingsPane {
             return;
         }
         let Some(index) = self.active_provider_index() else { return };
-        if self.provider_store.providers.len() <= 1 {
-            self.provider_status = Some(ProviderStatus::AtLeastOneRequired);
-            cx.notify();
-            return;
-        }
         let id = self.provider_store.providers[index].id.clone();
         let mut store = self.provider_store.clone();
         let work = cx.background_executor().spawn(async move {

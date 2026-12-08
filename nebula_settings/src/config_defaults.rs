@@ -59,6 +59,7 @@ pub fn ui_value_kind(key: &str) -> Option<UiValueKind> {
         | "opacity"
         | "tab_bar_opacity"
         | "background_image_opacity"
+        | "sidebar_blur"
         | "sidebar_width"
         | "sidebar_w"
         | "quick_terminal_width"

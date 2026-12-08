@@ -77,6 +77,7 @@ struct WallpaperLayout {
     alignment: BackgroundImageAlignment,
     cover_chrome: bool,
     opacity: f32,
+    sidebar_blur: f32,
 }
 
 impl Default for WallpaperLayout {
@@ -86,6 +87,7 @@ impl Default for WallpaperLayout {
             alignment: BackgroundImageAlignment::default(),
             cover_chrome: false,
             opacity: 1.0,
+            sidebar_blur: nebula_settings::DEFAULT_SIDEBAR_BLUR,
         }
     }
 }
@@ -162,6 +164,7 @@ fn update_wallpaper(
             .unwrap_or_default(),
         cover_chrome: rt.background_image_cover_chrome,
         opacity: rt.background_image_opacity.clamp(0.0, 1.0),
+        sidebar_blur: rt.sidebar_blur.clamp(0.0, nebula_settings::MAX_SIDEBAR_BLUR),
     };
     effects.generation.fetch_add(1, Ordering::Release);
     retire_wallpaper(retired, cx);
@@ -402,6 +405,14 @@ pub(super) fn set_image_opacity_live(opacity: f32, cx: &mut App) {
     }
 }
 
+pub(super) fn set_sidebar_blur_live(blur: f32, cx: &mut App) {
+    if cx.try_global::<VisualEffects>().is_some_and(|effects| !effects.kind.is_animated()) {
+        cx.global_mut::<VisualEffects>().layout.sidebar_blur =
+            blur.clamp(0.0, nebula_settings::MAX_SIDEBAR_BLUR);
+        cx.refresh_windows();
+    }
+}
+
 /// 开窗参数用。GPUI 通用层在窗口创建时就会把这个值下发到平台层
 /// （`gpui::Window::new` → `platform_window.set_background_appearance`）。
 /// Mica / Mica Alt 因此从首帧就走平台原生 backdrop，不再先挂一层普通透明背景。
@@ -617,21 +628,21 @@ pub fn paint_glass_overlay(bounds: Bounds<Pixels>, window: &mut Window, cx: &App
 
 /// Preserve the usual extended-wallpaper scrim through the default setting,
 /// then reveal the same fitted image above the terminal surface toward 100%.
-pub(super) fn card_layer(strip: Option<(Pixels, Arc<RenderImage>)>, cx: &App) -> impl IntoElement {
-    layer(WallpaperLayer::Card, strip, cx)
+pub(super) fn card_layer(strips: workspace_strip::SidebarStrips, cx: &App) -> impl IntoElement {
+    layer(WallpaperLayer::Card, strips, cx)
 }
 
 pub(super) fn window_layer(
     settings_open: bool,
-    strip: Option<(Pixels, Arc<RenderImage>)>,
+    strips: workspace_strip::SidebarStrips,
     cx: &App,
 ) -> impl IntoElement {
     let mode = if settings_open { WallpaperLayer::Settings } else { WallpaperLayer::Window };
-    layer(mode, strip, cx)
+    layer(mode, strips, cx)
 }
 
-pub(super) fn peek_layer(strip: Option<(Pixels, Arc<RenderImage>)>, cx: &App) -> impl IntoElement {
-    layer(WallpaperLayer::Preview, strip, cx)
+pub(super) fn peek_layer(strips: workspace_strip::SidebarStrips, cx: &App) -> impl IntoElement {
+    layer(WallpaperLayer::Preview, strips, cx)
 }
 
 #[derive(Clone, Copy)]
@@ -644,7 +655,7 @@ enum WallpaperLayer {
 
 fn layer(
     layer: WallpaperLayer,
-    strip: Option<(Pixels, Arc<RenderImage>)>,
+    strips: workspace_strip::SidebarStrips,
     cx: &App,
 ) -> impl IntoElement {
     let effects = cx.try_global::<VisualEffects>();
@@ -677,7 +688,7 @@ fn layer(
             |_, _, _| (),
             move |bounds, _, window, cx| {
                 if opacity > 0.0 {
-                    paint_wallpaper(bounds, layer, strip, window, cx);
+                    paint_wallpaper(bounds, layer, strips, window, cx);
                 }
             },
         )
@@ -719,7 +730,7 @@ fn image_bounds(
 fn paint_wallpaper(
     bounds: Bounds<Pixels>,
     layer: WallpaperLayer,
-    strip: Option<(Pixels, Arc<RenderImage>)>,
+    strips: workspace_strip::SidebarStrips,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -763,22 +774,50 @@ fn paint_wallpaper(
     let paint_sharp = |window: &mut Window| {
         window.paint_image(bounds, image_bounds, corners, image.clone(), 0, false)
     };
-    let result = if let Some((width, strip)) =
-        strip.filter(|_| !matches!(layer, WallpaperLayer::Settings))
-    {
-        let strip_rect = Bounds::new(anchor.origin, size(width, anchor.size.height));
-        let strip_corners = image_corners(bounds, strip_rect, radius);
-        let right = Bounds::from_corners(
-            point(bounds.left().max(strip_rect.right()), bounds.top()),
-            bounds.bottom_right(),
-        );
-        window.paint_image(bounds, strip_rect, strip_corners, strip, 0, false).and_then(|()| {
-            if right.size.width > px(0.0) {
-                window.with_content_mask(Some(ContentMask { bounds: right }), paint_sharp)
-            } else {
-                Ok(())
+    let allow_strips = !matches!(layer, WallpaperLayer::Settings);
+    let left_strip = strips.left.filter(|_| allow_strips);
+    let right_strip = strips.right.filter(|_| allow_strips);
+    let result = if left_strip.is_some() || right_strip.is_some() {
+        let mut left_end = anchor.origin.x;
+        let mut res = Ok(());
+        if let Some((width, strip)) = left_strip {
+            let strip_rect = Bounds::new(anchor.origin, size(width, anchor.size.height));
+            let strip_corners = image_corners(bounds, strip_rect, radius);
+            left_end = strip_rect.right();
+            res = window.paint_image(bounds, strip_rect, strip_corners, strip, 0, false);
+        }
+        let mut right_start = anchor.right();
+        if res.is_ok()
+            && let Some((width, strip)) = right_strip
+        {
+            let origin_x = (anchor.right() - width).max(anchor.origin.x);
+            let strip_rect =
+                Bounds::new(point(origin_x, anchor.origin.y), size(width, anchor.size.height));
+            let clip_left = origin_x.max(left_end);
+            right_start = clip_left;
+            if anchor.right() > clip_left {
+                let clip = Bounds::from_corners(
+                    point(bounds.left().max(clip_left), bounds.top()),
+                    bounds.bottom_right(),
+                );
+                if clip.size.width > px(0.0) {
+                    let strip_corners = image_corners(bounds, strip_rect, radius);
+                    res = window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                        window.paint_image(bounds, strip_rect, strip_corners, strip, 0, false)
+                    });
+                }
             }
-        })
+        }
+        if res.is_ok() && right_start > left_end {
+            let middle = Bounds::from_corners(
+                point(bounds.left().max(left_end), bounds.top()),
+                point(bounds.right().min(right_start), bounds.bottom()),
+            );
+            if middle.size.width > px(0.0) {
+                res = window.with_content_mask(Some(ContentMask { bounds: middle }), paint_sharp);
+            }
+        }
+        res
     } else {
         paint_sharp(window)
     };

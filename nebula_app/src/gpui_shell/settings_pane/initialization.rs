@@ -375,6 +375,21 @@ impl SettingsPane {
                 }
             },
         ));
+        let sidebar_blur_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(nebula_settings::MAX_SIDEBAR_BLUR)
+                .step(1.0)
+                .default_value(runtime.sidebar_blur)
+        });
+        subscriptions.push(cx.subscribe(
+            &sidebar_blur_slider,
+            |this, _, event: &SliderEvent, cx| {
+                if let SliderEvent::Change(value) = event {
+                    this.set_sidebar_blur(value.start(), cx);
+                }
+            },
+        ));
         let (proxy_protocol, proxy_address) =
             crate::display::manual_proxy_parts(&runtime.ssh_proxy_url);
         let proxy_protocol_ix = crate::display::MANUAL_PROXY_PROTOCOL_OPTIONS
@@ -727,6 +742,7 @@ impl SettingsPane {
             theme_foreground_picker: theme_foreground::ThemeForegroundState::new(cx),
             opacity_slider,
             wallpaper_opacity_slider,
+            sidebar_blur_slider,
             wallpaper_peek: false,
             wallpaper_peek_changed: false,
             collapsed_nav_section: None,

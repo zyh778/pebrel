@@ -362,13 +362,27 @@ pub fn load() -> ProviderStore {
     store
 }
 
-/// 首次使用提供预设；已有目录保持用户的添加、删除和线路顺序。
+fn is_unmodified_auto_seed(store: &ProviderStore) -> bool {
+    store.providers.len() == ProviderKind::PRESETS.len()
+        && store.providers.iter().zip(ProviderKind::PRESETS).all(|(provider, kind)| {
+            provider.kind == kind
+                && provider.id == preset_id(kind)
+                && provider.name == kind.label()
+                && provider.base_url == kind.default_base_url()
+                && provider.model == kind.default_model()
+                && provider.models.is_empty()
+                && provider.note.is_empty()
+                && provider.website_url.is_empty()
+                && !provider.api_key_set
+                && !provider.auth_document_set
+        })
+}
+
+/// 默认不自动填充预设节点，仅在用户主动新增后显示；同时兼容清理旧版自动写入的未修改预设。
 fn normalize(store: &mut ProviderStore) {
-    if store.providers.is_empty() {
-        store.providers = ProviderKind::PRESETS
-            .into_iter()
-            .map(|kind| AiProvider::preset(kind, preset_id(kind)))
-            .collect();
+    if is_unmodified_auto_seed(store) {
+        store.providers.clear();
+        store.active_id.clear();
     }
     if !store.providers.iter().any(|provider| provider.id == store.active_id) {
         store.active_id =

@@ -401,6 +401,8 @@
       "interface_density": "Interface density",
       "terminal_content_opacity": "Terminal content opacity",
       "background_blur": "Background blur",
+      "sidebar_blur": "Sidebar Gaussian blur",
+      "sidebar_blur_description": "Adjusts the Gaussian blur strength on left and right sidebars over the wallpaper (0 px disables).",
       "terminal_appearance": "Terminal appearance",
       "character_spacing": "Character spacing",
       "startup_system_information": "Startup system information",

@@ -73,6 +73,7 @@ const RESET_KEYS: &[&str] = &[
     "background_image",
     "background_media_kind",
     "background_image_opacity",
+    "sidebar_blur",
     "background_image_fit",
     "background_image_alignment",
     "background_image_cover_chrome",

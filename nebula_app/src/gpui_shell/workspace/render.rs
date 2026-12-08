@@ -83,12 +83,12 @@ impl Render for NebulaWorkspace {
         self.sync_monitor(cx);
         let sidebar_collapsed =
             self.settings_restore_sidebar_collapsed.unwrap_or(self.sidebar_collapsed);
-        let wallpaper_sidebar =
+        let wallpaper_left_sidebar =
             (!top_tabs && !reader_focus && !sidebar_collapsed).then_some(self.sidebar_width);
-        let workspace_strip = self
-            .window_backdrop
-            .wallpaper
-            .update(cx, |strip, cx| strip.configure(wallpaper_sidebar, window, cx));
+        let wallpaper_right_sidebar = self.details_panel_visible_width(window, cx);
+        let workspace_strip = self.window_backdrop.wallpaper.update(cx, |strip, cx| {
+            strip.configure(wallpaper_left_sidebar, wallpaper_right_sidebar, window, cx)
+        });
         // dock 预览：被拖 tab 悬于终端区时高亮目标半区（松手即挂到那侧）。
         let dock_preview = self
             .tab_drag

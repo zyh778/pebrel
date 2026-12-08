@@ -4,6 +4,46 @@ Every release entry is provided in English and Simplified Chinese.
 
 每个版本条目均同时提供英文和简体中文说明。
 
+## 2.4.2 - 2026-12-07
+
+### English
+
+This release of `zyh778/pebrel` fixes AI provider editor translucency, starts the AI provider list cleanly empty until you add a provider, and adds adjustable Gaussian blur for both left and right sidebars over wallpapers. Release packages are built for Windows x64 and Linux x64 (Preview).
+
+#### Fixed
+
+- Fixed the AI provider editor drawer rendering with excessive translucency over wallpapers and transparent themes.
+
+#### Improved
+
+- Improved the AI provider list so it starts empty until you explicitly add a preset or custom provider, and allows deleting the last configured provider.
+- Improved wallpaper rendering so both the left and right sidebars receive Gaussian blur with an adjustable blur strength slider (`0–40 px`) in Appearance settings.
+
+### 中文
+
+`zyh778/pebrel` 本版本修复了 AI 供应商编辑抽屉过透的问题，调整 AI 供应商列表在未手动添加节点前默认保持为空，并为左右两侧边栏新增可调节强度的壁纸高斯模糊效果。本版本仅构建并发布 Windows x64 与 Linux x64（Preview）安装包。
+
+#### 修复
+
+- 修复壁纸或透明主题下「编辑节点」侧边抽屉透明度过高导致底层内容透出的显示问题。
+
+#### 改进
+
+- 优化「AI 供应商」列表，在用户手动新增预设或自定义节点前默认保持为空，并支持删除全部节点。
+- 为左右两个侧边栏同时启用壁纸高斯模糊，并在「外观 → 自定义背景」中提供可调节的高斯模糊强度滑块（`0–40 px`）。
+
+### Contributors
+
+[@zyh778](https://github.com/zyh778)
+
+**SHA256**
+
+- `Pebrel-v2.4.2-linux-x64-preview.AppImage`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.2-linux-x64-preview.deb`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.2-linux-x64-preview.tar.gz`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.2-windows-x64.zip`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.2-windows-x64-setup.exe`: `PENDING FINAL BUILD`
+
 ## 2.4.1 - 2026-12-07
 
 ### English

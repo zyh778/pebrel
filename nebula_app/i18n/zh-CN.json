@@ -401,6 +401,8 @@
       "interface_density": "界面外观",
       "terminal_content_opacity": "终端正文不透明度",
       "background_blur": "背景模糊",
+      "sidebar_blur": "侧边栏高斯模糊",
+      "sidebar_blur_description": "调节左右侧边栏覆盖壁纸时的高斯模糊强度（0 px 关闭）。",
       "terminal_appearance": "终端外观",
       "character_spacing": "字体间距",
       "startup_system_information": "启动欢迎信息",

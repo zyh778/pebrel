@@ -176,6 +176,7 @@ pub struct SettingsPane {
     pub(super) theme_foreground_picker: theme_foreground::ThemeForegroundState,
     opacity_slider: Entity<SliderState>,
     wallpaper_opacity_slider: Entity<SliderState>,
+    sidebar_blur_slider: Entity<SliderState>,
     wallpaper_peek: bool,
     wallpaper_peek_changed: bool,
     collapsed_nav_section: Option<usize>,
@@ -568,6 +569,17 @@ impl SettingsPane {
             vec![("background_image_opacity", format!("{opacity:.2}"))],
             cx,
         );
+    }
+
+    fn set_sidebar_blur(&mut self, blur: f32, cx: &mut Context<Self>) {
+        let blur = blur.clamp(0.0, nebula_settings::MAX_SIDEBAR_BLUR);
+        if (self.runtime.sidebar_blur - blur).abs() < 1e-4 {
+            return;
+        }
+        self.runtime.sidebar_blur = blur;
+        super::wallpaper::set_sidebar_blur_live(blur, cx);
+        self.schedule_slider_persist(vec![("sidebar_blur", format!("{blur:.1}"))], cx);
+        cx.notify();
     }
 
     pub(super) fn wallpaper_peeking(&self) -> bool {

@@ -657,6 +657,18 @@ impl NebulaWorkspace {
         self.details_panel.resize.is_some()
     }
 
+    pub(super) fn details_panel_visible_width(&self, window: &Window, cx: &App) -> Option<f32> {
+        if !self.side_panel.open || self.settings_open || self.reader_focus_active(cx) {
+            return None;
+        }
+        let width = if self.details_panel.resize.is_some() {
+            self.details_panel.width
+        } else {
+            panel_width(self.details_panel.width, f32::from(window.viewport_size().width))
+        };
+        Some(width)
+    }
+
     pub(super) fn update_details_panel_resize(
         &mut self,
         event: &gpui::MouseMoveEvent,

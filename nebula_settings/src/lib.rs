@@ -1051,6 +1051,8 @@ pub struct RuntimeSettings {
     pub background_image_alignment: Option<String>,
     /// 壁纸铺满整窗（含侧栏/标题栏）而非仅终端卡。
     pub background_image_cover_chrome: bool,
+    /// 左右侧边栏高斯模糊强度（逻辑 px，0 = 关闭）。
+    pub sidebar_blur: f32,
     /// Local opt-in only; theme packages cannot authorize shader execution.
     pub background_effects: BackgroundEffects,
     pub terminal_effects: TerminalEffects,
@@ -1097,6 +1099,8 @@ pub struct ThemeCardGeometry {
 /// 旧壳默认快速终端热键。
 pub const DEFAULT_QUICK_TERMINAL_HOTKEY: &str = "ctrl+`";
 pub const DEFAULT_BACKGROUND_IMAGE_OPACITY: f32 = 0.38;
+pub const DEFAULT_SIDEBAR_BLUR: f32 = 12.0;
+pub const MAX_SIDEBAR_BLUR: f32 = 40.0;
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 230.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = 170.0;
 pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
@@ -1261,6 +1265,10 @@ impl RuntimeSettings {
             background_image_cover_chrome: raw
                 .bool_on("background_image_cover_chrome")
                 .unwrap_or(false),
+            sidebar_blur: raw
+                .f32("sidebar_blur")
+                .map(|v| v.clamp(0.0, MAX_SIDEBAR_BLUR))
+                .unwrap_or(DEFAULT_SIDEBAR_BLUR),
             background_effects: BackgroundEffects::from_raw(raw),
             terminal_effects: TerminalEffects::from_raw(raw),
             panel_resize: raw.bool_on("panel_resize").unwrap_or(true),

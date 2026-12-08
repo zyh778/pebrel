@@ -156,8 +156,13 @@ impl SettingsPane {
         let busy = self.provider_ui.write_task.is_some();
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let border = theme.border.opacity(0.6);
-        let surface = theme.secondary.opacity(0.4);
+        let border = theme.border.opacity(0.8);
+        let mut drawer_bg = crate::gpui_shell::theme::settings_panel_bg(cx);
+        drawer_bg.a = 1.0;
+        let mut surface = theme.secondary;
+        surface.a = 1.0;
+        let mut popover_bg = theme.popover;
+        popover_bg.a = 1.0;
         let viewport = window.viewport_size();
         let width = (f32::from(viewport.width) - 24.0).min(540.0);
         let kind = self.provider_ui.draft_kind.unwrap_or(provider.kind);
@@ -207,7 +212,7 @@ impl SettingsPane {
                 .w_full()
                 .max_h(px(210.0))
                 .rounded(px(8.0))
-                .bg(cx.theme().popover)
+                .bg(popover_bg)
                 .border_1()
                 .border_color(border)
                 .shadow_md()
@@ -388,7 +393,7 @@ impl SettingsPane {
             .w(px(width))
             .h_full()
             .flex_shrink_0()
-            .bg(theme.background)
+            .bg(drawer_bg)
             .border_l_1()
             .border_color(border)
             .track_focus(&self.provider_ui.focus)
@@ -538,7 +543,7 @@ impl SettingsPane {
                     .flex()
                     .justify_end()
                     .occlude()
-                    .bg(gpui::black().opacity(0.12))
+                    .bg(gpui::black().opacity(0.45))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| {
