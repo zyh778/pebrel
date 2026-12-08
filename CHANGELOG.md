@@ -8,41 +8,35 @@ Every release entry is provided in English and Simplified Chinese.
 
 ### English
 
-This release of `zyh778/pebrel` refines AI Chat usability, sidebar group quick-launch actions, address bar path copying, and sidebar wallpaper blur boundaries. Release packages are built for Windows x64 and Linux x64 (Preview).
-
-#### Added
-
-- Added a `+` quick-launch button at the right end of host and project group dividers in the left sidebar to open a new terminal for that host or project.
-- Added quick-action buttons next to the AI Chat code block copy button to insert code directly into the active terminal or save it to Saved Commands with AI-generated category and title.
-- Added a direct path copy button to both the local file tree address bar and the remote SFTP location bar.
-
-#### Improved
-
-- AI Chat reasoning/thinking sections now stay collapsed by default during and after streaming.
-- AI Chat defaults its reply language to the active/system language, and UI language falls back to the system locale.
+This release of `zyh778/pebrel` refines AI Chat defaults and code actions, adds quick terminal creation on host and project group dividers, adds one-click path copying to file address bars, and clamps sidebar Gaussian blur strictly within sidebar boundaries. Release packages are built for Windows x64 and Linux x64 (Preview).
 
 #### Fixed
 
-- Fixed left and right sidebar Gaussian blur overflowing past the sidebar dividers into the terminal pane.
+- Fixed wallpaper Gaussian blur overflowing beyond the left and right sidebar dividers into the center terminal area.
 
-### 简体中文
+#### Improved
 
-本版本（`zyh778/pebrel`）进一步优化了 AI 对话交互、侧边栏分组快捷新建终端、文件地址栏路径复制以及双侧边栏高斯模糊边界。安装包仅构建并发布 Windows x64 与 Linux x64（Preview）。
+- Improved AI Chat so thinking/reasoning sections stay collapsed by default (both while streaming and after completion) until explicitly expanded.
+- Improved default language behavior so UI language follows the system language and AI Chat defaults to replying in the active/system language.
+- Improved host (`By Host`) and project (`By Project`) sidebar grouping with a `+` button at the right end of each group divider to quickly open a new terminal for that host or project directory.
+- Improved AI Chat code blocks with two quick actions next to Copy: insert directly into the active terminal, or save to Saved Commands with AI auto-classification (reusing an existing group or creating a new one) and AI-generated name/description.
+- Improved local/WSL file tree and remote SFTP location bars with a one-click copy button for the current directory path.
 
-#### 新增
+### 中文
 
-- 在左侧边栏按主机或按项目分组的分界线右端新增 `+` 按钮，一键新建对应主机或项目目录的终端。
-- 在 AI 对话代码块复制按钮旁新增「插入到终端」和「AI 分类并保存到命令列表」按钮，支持由 AI 自动判断已有或新建分类并生成指令名称。
-- 在本地文件树地址栏和远程 SFTP 地址栏新增一键复制路径按钮。
-
-#### 优化
-
-- AI 对话中的思考过程在流式输出与完成后均默认折叠，点击后再展开。
-- AI 对话回复语言默认跟随系统/界面语言，界面语言缺省跟随系统语言。
+`zyh778/pebrel` 本版本优化了 AI 对话默认行为与代码块快捷操作，为侧边栏主机/项目分组分界线新增快捷新建终端按钮，为文件地址栏新增一键复制路径按钮，并修复了壁纸侧边栏高斯模糊越界问题。本版本仅构建并发布 Windows x64 与 Linux x64（Preview）安装包。
 
 #### 修复
 
-- 修复左右两侧边栏壁纸高斯模糊越界渗入中间终端区域的问题。
+- 修复左右侧边栏壁纸高斯模糊越过分界线溢出至中间终端区域的问题。
+
+#### 改进
+
+- 优化 AI 对话体验，思考过程在流式输出与生成完成后均默认折叠，按需手动展开。
+- 优化默认语言行为，界面语言默认跟随系统语言，AI 对话默认使用系统/当前界面语言回复。
+- 优化左侧边栏按主机/按项目分组体验，在分组分界线右端新增 `+` 按钮，快速新建对应主机或项目目录的终端。
+- 优化 AI 对话代码块操作，在复制按钮旁新增「插入到终端」与「AI 保存命令」按钮，保存时由 AI 自动选择已有分类或新建分类并自动生成命令名称与描述。
+- 优化本地/WSL 文件树与远端 SFTP 地址栏，新增一键复制当前目录路径的按钮。
 
 ### Contributors
 
