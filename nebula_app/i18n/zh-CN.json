@@ -1212,7 +1212,8 @@
       "file_body": "文件会移入回收站。"
     },
     "remote_session_unavailable": "远端浏览会话不可用，请重新打开文件抽屉",
-    "remote_connection_unavailable": "远端连接不可用，请稍后重试"
+    "remote_connection_unavailable": "远端连接不可用，请稍后重试",
+    "path_copied": "已复制路径"
   },
   "recipe": {
     "title": "布局配方",
@@ -1837,7 +1838,8 @@
     "recovery_restored": "已恢复 {count} 个标签",
     "resume_hint": "恢复 · {source} · {location}",
     "fork_label": "分叉 · {title}",
-    "fork_title": "{title} 分叉"
+    "fork_title": "{title} 分叉",
+    "new_terminal_for_project": "新建项目终端"
   },
   "remote": {
     "locating": "正在定位远端目录…",
@@ -2202,7 +2204,13 @@
     "you": "我",
     "assistant": "AI",
     "empty_hint": "选择模型后发送消息即可开始流式对话。",
-    "messages_count": "{count} 条消息"
+    "messages_count": "{count} 条消息",
+    "send_to_terminal": "插入到终端",
+    "add_to_commands": "AI 保存命令",
+    "adding_to_commands": "AI 保存中...",
+    "added_to_commands": "已保存：{name}",
+    "added_to_commands_in_group": "已存至「{group}」：{name}",
+    "add_to_commands_failed": "保存失败：{error}"
   },
   "settings_ai_completion": {
     "title": "AI 指令预测补全",

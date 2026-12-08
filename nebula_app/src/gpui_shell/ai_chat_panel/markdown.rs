@@ -53,11 +53,12 @@ pub(super) struct MessageViewCache {
 }
 
 impl MessageViewCache {
-    pub fn new<V: 'static>(
+    pub fn new(
         message_id: &str,
         initial_content: &str,
         is_streaming: bool,
-        cx: &mut Context<V>,
+        panel: gpui::WeakEntity<super::AiChatPanel>,
+        cx: &mut Context<super::AiChatPanel>,
     ) -> Self {
         let prepared = prepare_display_markdown(initial_content, is_streaming);
         let text = cx.new(|cx| TextViewState::markdown(&prepared, cx));
@@ -65,7 +66,10 @@ impl MessageViewCache {
         let copy_sub = cx.observe(&reply_copy_feedback, |_, _, cx| cx.notify());
         Self {
             text,
-            extensions: build_chat_markdown_extensions(SharedString::from(message_id.to_owned())),
+            extensions: build_chat_markdown_extensions(
+                SharedString::from(message_id.to_owned()),
+                panel,
+            ),
             rendered_markdown: prepared,
             reply_copy_feedback,
             reasoning_expanded: false,
@@ -171,7 +175,10 @@ fn standalone_fence_markdown(source: &str, language: Option<&str>) -> String {
     }
 }
 
-pub(super) fn build_chat_markdown_extensions(message_id: SharedString) -> MarkdownExtensions {
+pub(super) fn build_chat_markdown_extensions(
+    message_id: SharedString,
+    panel: gpui::WeakEntity<super::AiChatPanel>,
+) -> MarkdownExtensions {
     let render_msg_id = message_id.clone();
     crate::gpui_shell::molecule_view::markdown_extensions()
         .block_parser(|node, parse| {
@@ -225,13 +232,14 @@ pub(super) fn build_chat_markdown_extensions(message_id: SharedString) -> Markdo
             let Some(spec) = node.data::<ChatCodeSpec>().cloned() else {
                 return div().into_any_element();
             };
-            render_chat_code_block(render_msg_id.clone(), spec, window, cx)
+            render_chat_code_block(render_msg_id.clone(), spec, panel.clone(), window, cx)
         })
 }
 
 fn render_chat_code_block(
     message_id: SharedString,
     spec: ChatCodeSpec,
+    panel: gpui::WeakEntity<super::AiChatPanel>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -291,6 +299,38 @@ fn render_chat_code_block(
         ..TextViewStyle::default()
     };
 
+    let terminal_btn_id =
+        SharedString::from(format!("chat-terminal-code-{message_id}-{}", spec.start_offset));
+    let terminal_code = raw_code.clone();
+    let terminal_panel = panel.clone();
+    let terminal_button = Button::new(terminal_btn_id)
+        .debug_selector(|| "ai-chat-send-code-to-terminal".to_owned())
+        .custom(ButtonCustomVariant::new(cx).hover(hover_bg).active(hover_bg))
+        .size(px(26.0))
+        .icon(Icon::new(IconName::SquareTerminal).size(px(13.0)))
+        .tooltip(ui_language.text(Message::AiChatSendToTerminal))
+        .on_click(move |_, _, cx| {
+            let _ = terminal_panel.update(cx, |chat, cx| {
+                chat.emit_send_code_to_terminal(terminal_code.to_string(), cx);
+            });
+        });
+
+    let add_cmd_btn_id =
+        SharedString::from(format!("chat-add-cmd-code-{message_id}-{}", spec.start_offset));
+    let add_cmd_code = raw_code.clone();
+    let add_cmd_panel = panel;
+    let add_cmd_button = Button::new(add_cmd_btn_id)
+        .debug_selector(|| "ai-chat-add-code-to-commands".to_owned())
+        .custom(ButtonCustomVariant::new(cx).hover(hover_bg).active(hover_bg))
+        .size(px(26.0))
+        .icon(Icon::new(IconName::Plus).size(px(13.0)))
+        .tooltip(ui_language.text(Message::AiChatAddToCommands))
+        .on_click(move |_, window, cx| {
+            let _ = add_cmd_panel.update(cx, |chat, cx| {
+                chat.quick_add_code_to_commands(add_cmd_code.to_string(), window, cx);
+            });
+        });
+
     let copy_btn_id =
         SharedString::from(format!("chat-copy-code-{message_id}-{}", spec.start_offset));
     let feedback = copy_feedback;
@@ -341,12 +381,20 @@ fn render_chat_code_block(
                         .child(lang_badge),
                 )
                 .child(
-                    div()
+                    h_flex()
                         .flex_shrink_0()
-                        .when(copied, |el| {
-                            el.debug_selector(|| "ai-chat-copy-code-copied".to_owned())
-                        })
-                        .child(copy_button),
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(terminal_button)
+                        .child(add_cmd_button)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .when(copied, |el| {
+                                    el.debug_selector(|| "ai-chat-copy-code-copied".to_owned())
+                                })
+                                .child(copy_button),
+                        ),
                 ),
         )
         .child(

@@ -681,6 +681,31 @@ impl NebulaWorkspace {
                     .child(div().flex_1().min_w_0().text_xs().truncate().child(path))
                     .child(
                         remote_button(
+                            "remote-files-copy-path",
+                            IconName::Copy,
+                            language.text(Message::FilesCopyPath),
+                        )
+                        .debug_selector(|| "remote-files-copy-path".into())
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .disabled(displayed_path.is_empty())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let path = this.remote_browser.displayed_path();
+                            if path.is_empty() {
+                                return;
+                            }
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.to_owned()));
+                            let language = crate::gpui_shell::config::ui_language(cx);
+                            crate::gpui_shell::toast::toast(
+                                window,
+                                cx,
+                                crate::display::ToastKind::Info,
+                                language.text(Message::FilesPathCopied),
+                            );
+                        })),
+                    )
+                    .child(
+                        remote_button(
                             "remote-files-up",
                             IconName::ArrowUp,
                             language.text(Message::RemoteParent),

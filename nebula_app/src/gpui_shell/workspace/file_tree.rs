@@ -655,7 +655,43 @@ impl NebulaWorkspace {
                     .child(
                         div().flex_1().min_w_0().child(path_bar),
                     )
-                    .when(!editing_path, |bar| bar.child(
+                    .when(!editing_path, |bar| bar
+                        .child(
+                            color_feedback_button(
+                                "file-tree-copy-path",
+                                Icon::new(IconName::Copy).size(theme.font_size),
+                                muted,
+                                hover_ink,
+                            )
+                            .debug_selector(|| "file-tree-copy-path".into())
+                            .size(px(control::MIN_HIT_TARGET))
+                            .aria_label(language.text(Message::FilesCopyPath))
+                            .disabled(root_dir.is_none())
+                            .tooltip(language.text(Message::FilesCopyPath))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let text = this
+                                    .side_panel
+                                    .file_wsl_root()
+                                    .map(|root| root.guest.clone())
+                                    .or_else(|| {
+                                        this.side_panel
+                                            .root()
+                                            .map(|dir| dir.to_string_lossy().into_owned())
+                                    });
+                                let Some(text) = text.filter(|s| !s.is_empty()) else {
+                                    return;
+                                };
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                let language = crate::gpui_shell::config::ui_language(cx);
+                                crate::gpui_shell::toast::toast(
+                                    window,
+                                    cx,
+                                    crate::display::ToastKind::Info,
+                                    language.text(Message::FilesPathCopied),
+                                );
+                            })),
+                        )
+                        .child(
                         color_feedback_button(
                             "file-tree-terminal-here",
                             // 图标与 UI 字号同源，点击区独立保留，避免 xsmall 把图标缩成 12px。
@@ -921,7 +957,7 @@ impl NebulaWorkspace {
 
     /// `wsl.exe --cd` 不执行指定命令，因此仍由来宾 `/etc/passwd` 选择 zsh/fish；
     /// 这与普通 WSL 新标签相同，并避免重引入 v1.1.0 的 `--exec bash` 回归。
-    fn add_wsl_terminal_at(
+    pub(super) fn add_wsl_terminal_at(
         &mut self,
         distro: String,
         guest_path: String,
@@ -1069,7 +1105,7 @@ fn file_tree_popup_menu(
         let copy = PopupMenuItem::new(language.text(Message::FilesCopyLinuxPath))
             .icon(IconName::Copy)
             .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_guest.clone()));
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_guest.clone()));
             });
         let Some(distro) = wsl_distro else { return menu.item(copy) };
         let first = if is_dir {
@@ -1172,7 +1208,7 @@ fn file_tree_popup_menu(
             },
         ))
         .item(PopupMenuItem::new(language.text(Message::FilesCopyPath)).icon(IconName::Copy).on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.display().to_string()));
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path.display().to_string()));
         }))
         .separator()
         // 忽略在删除上面：两者都改工作区，但删除不可逆，危险的排最后。

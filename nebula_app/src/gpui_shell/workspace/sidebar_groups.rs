@@ -124,6 +124,25 @@ impl TabGroup {
             _ => None,
         }
     }
+
+    pub(super) fn new_terminal_tooltip(
+        &self,
+        grouping: SidebarGrouping,
+        language: UiLanguage,
+    ) -> Option<&'static str> {
+        match (grouping, self) {
+            (SidebarGrouping::Host, Self::LocalHost | Self::Host(_)) => {
+                Some(language.text(Message::WorkspaceNewTerminalForHost))
+            },
+            (SidebarGrouping::Project, Self::Host(_)) => {
+                Some(language.text(Message::WorkspaceNewTerminalForHost))
+            },
+            (SidebarGrouping::Project, Self::Directory { .. } | Self::Terminal) => {
+                Some(language.text(Message::WorkspaceNewTerminalForProject))
+            },
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,6 +264,25 @@ fn local_tab_directory_group(cwd: &str, distro: Option<&str>) -> Option<TabGroup
 }
 
 impl NebulaWorkspace {
+    pub(super) fn add_terminal_for_sidebar_group(
+        &mut self,
+        group: TabGroup,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match group {
+            TabGroup::LocalHost | TabGroup::Terminal => self.add_terminal(window, cx),
+            TabGroup::Host(host) => self.add_ssh_terminal(host, window, cx),
+            TabGroup::Directory { path, distro: Some(distro) } => {
+                self.add_wsl_terminal_at(distro, path, window, cx);
+            },
+            TabGroup::Directory { path, distro: None } => {
+                self.add_terminal_at(Some(std::path::PathBuf::from(path)), None, window, cx);
+            },
+            _ => {},
+        }
+    }
+
     pub(super) fn tab_remote_host(&self, ix: usize, cx: &App) -> Option<String> {
         if let Some(host) = self
             .tabs

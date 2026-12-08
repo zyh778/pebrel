@@ -2,6 +2,7 @@
 //! new-chat creation, searchable model selector, and thinking level selector.
 
 mod markdown;
+mod quick_command;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests;
 
@@ -40,6 +41,16 @@ const SYSTEM_PROMPT: &str = "You are a concise, accurate technical assistant int
 
 pub enum AiChatPanelEvent {
     OpenProviderSettings,
+    SendCodeToTerminal(String),
+    SavedCommandAdded { name: String, group_name: Option<String> },
+}
+
+fn chat_system_prompt(cx: &App) -> String {
+    let language = crate::gpui_shell::config::ui_language(cx);
+    let (native, code) = quick_command::language_instruction_name(language);
+    format!(
+        "{SYSTEM_PROMPT} Default to replying in {native} ({code}) unless the user explicitly writes in or requests another language."
+    )
 }
 
 impl EventEmitter<AiChatPanelEvent> for AiChatPanel {}
@@ -476,7 +487,7 @@ impl AiChatPanel {
             provider,
             model,
             thinking: self.thinking,
-            system_prompt: Some(SYSTEM_PROMPT.to_owned()),
+            system_prompt: Some(chat_system_prompt(cx)),
             messages: history,
             max_tokens: None,
             temperature: None,
@@ -534,16 +545,6 @@ impl AiChatPanel {
             },
             StreamEvent::ReasoningDelta(chunk) => {
                 self.store.append_delta(session_id, message_id, "", &chunk);
-                if let Some(cache) = self.message_views.get_mut(message_id) {
-                    if self
-                        .store
-                        .active_session()
-                        .and_then(|s| s.messages.iter().find(|m| m.id == message_id))
-                        .is_some_and(|m| m.content.is_empty())
-                    {
-                        cache.reasoning_expanded = true;
-                    }
-                }
                 self.scroll_handle.scroll_to_bottom();
                 cx.notify();
                 true
@@ -575,6 +576,81 @@ impl AiChatPanel {
         }
     }
 
+    pub(super) fn emit_send_code_to_terminal(&mut self, code: String, cx: &mut Context<Self>) {
+        let trimmed = code.trim().to_owned();
+        if !trimmed.is_empty() {
+            cx.emit(AiChatPanelEvent::SendCodeToTerminal(trimmed));
+        }
+    }
+
+    pub(super) fn quick_add_code_to_commands(
+        &mut self,
+        code: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = code.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let ui_language = crate::gpui_shell::config::ui_language(cx);
+        let provider_and_model = self
+            .provider_store
+            .providers
+            .iter()
+            .find(|p| p.id == self.selected_provider_id)
+            .cloned()
+            .or_else(|| {
+                self.provider_store.providers.iter().find(|p| is_provider_configured(p)).cloned()
+            })
+            .map(|provider| {
+                let model = if self.selected_model.trim().is_empty() {
+                    provider.model.clone()
+                } else {
+                    self.selected_model.clone()
+                };
+                (provider, model)
+            });
+
+        crate::gpui_shell::toast::toast(
+            window,
+            cx,
+            crate::display::ToastKind::Info,
+            ui_language.text(Message::AiChatAddingToCommands),
+        );
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let _ = std::thread::Builder::new().name("pebrel-ai-cmd-save".into()).spawn(move || {
+            let result =
+                quick_command::classify_and_save_command(provider_and_model, trimmed, ui_language);
+            let _ = tx.send(result);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |_panel, window, cx| match result {
+                Ok(saved) => {
+                    cx.emit(AiChatPanelEvent::SavedCommandAdded {
+                        name: saved.name,
+                        group_name: saved.group_name,
+                    });
+                },
+                Err(error) => {
+                    let language = crate::gpui_shell::config::ui_language(cx);
+                    crate::gpui_shell::toast::toast(
+                        window,
+                        cx,
+                        crate::display::ToastKind::Warning,
+                        language.format(Message::AiChatAddToCommandsFailed, &[("error", &error)]),
+                    );
+                },
+            });
+        })
+        .detach();
+    }
+
     fn sync_streaming_view(
         &mut self,
         session_id: &str,
@@ -597,7 +673,13 @@ impl AiChatPanel {
         } else {
             self.message_views.insert(
                 message_id.to_owned(),
-                MessageViewCache::new(message_id, &content, is_streaming, cx),
+                MessageViewCache::new(
+                    message_id,
+                    &content,
+                    is_streaming,
+                    cx.entity().downgrade(),
+                    cx,
+                ),
             );
         }
     }
@@ -809,7 +891,13 @@ impl AiChatPanel {
                 } else {
                     self.message_views.insert(
                         msg.id.clone(),
-                        MessageViewCache::new(&msg.id, &msg.content, is_streaming, cx),
+                        MessageViewCache::new(
+                            &msg.id,
+                            &msg.content,
+                            is_streaming,
+                            cx.entity().downgrade(),
+                            cx,
+                        ),
                     );
                 }
             }

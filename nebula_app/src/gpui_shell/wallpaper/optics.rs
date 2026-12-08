@@ -2,8 +2,7 @@
 
 use image::{Rgba, RgbaImage, imageops};
 
-pub(super) const FEATHER: f32 = 64.0;
-const SOFT_OVERHANG: f32 = 20.0;
+pub(super) const FEATHER: f32 = 0.0;
 const PADDING: f32 = 26.0;
 const MAX_STRIP_PIXELS: f32 = 512.0 * 1024.0;
 
@@ -123,23 +122,7 @@ pub(super) fn workspace_strip(
 }
 
 fn masks(x: f32, sidebar: f32) -> (f32, f32) {
-    let mid = (x - (sidebar - 12.0)) / (FEATHER + 12.0);
-    let soft = x / (sidebar + SOFT_OVERHANG);
-    (
-        stops(mid, &[(0.0, 1.0), (0.45, 0.52), (0.78, 0.14), (1.0, 0.0)]),
-        stops(soft, &[(0.0, 1.0), (0.56, 0.92), (0.84, 0.34), (1.0, 0.0)]),
-    )
-}
-
-fn stops(position: f32, stops: &[(f32, f32)]) -> f32 {
-    for pair in stops.windows(2) {
-        let [(start, from), (end, to)] = [pair[0], pair[1]];
-        if position <= end {
-            let weight = ((position - start) / (end - start)).max(0.0);
-            return from + (to - from) * weight;
-        }
-    }
-    0.0
+    if x <= sidebar { (1.0, 1.0) } else { (0.0, 0.0) }
 }
 
 fn filtered(source: &RgbaImage, sigma: f32, strength: f32, is_light: bool) -> RgbaImage {
@@ -330,21 +313,18 @@ mod tests {
     }
 
     #[test]
-    fn l4_masks_end_at_the_reference_distances() {
-        let (mid, soft) = masks(0.0, 234.0);
-        assert_eq!((mid, soft), (1.0, 1.0));
-        let (mid, soft) = masks(254.0, 234.0);
-        assert!(mid > 0.0);
-        assert_eq!(soft, 0.0);
-        assert_eq!(masks(298.0, 234.0), (0.0, 0.0));
+    fn masks_stay_strictly_within_sidebar_bounds() {
+        assert_eq!(masks(0.0, 234.0), (1.0, 1.0));
+        assert_eq!(masks(234.0, 234.0), (1.0, 1.0));
+        assert_eq!(masks(234.5, 234.0), (0.0, 0.0));
     }
 
     #[test]
-    fn white_wallpaper_is_compressed_at_the_sidebar_and_retains_its_right_edge() {
+    fn white_wallpaper_is_compressed_only_within_sidebar() {
         let source = RgbaImage::from_pixel(360, 80, Rgba([255; 4]));
         let geo = StripGeometry {
             sidebar: 234.0,
-            width: 298.0,
+            width: 234.0,
             height: 80.0,
             viewport_width: 360.0,
             scale: 1.0,
@@ -354,13 +334,13 @@ mod tests {
         let strip =
             workspace_strip(source.as_raw(), source.dimensions(), geo, DARK, || false).unwrap();
         assert!(strip.get_pixel(20, 40)[0] < 200);
-        assert_eq!(strip.get_pixel(297, 40).0, [255; 4]);
+        assert!(strip.get_pixel(233, 40)[0] < 200);
         assert!(
             workspace_strip(source.as_raw(), source.dimensions(), geo, DARK, || true).is_none()
         );
         let strip =
             workspace_strip(source.as_raw(), source.dimensions(), geo, LIGHT, || false).unwrap();
         assert!((210..250).contains(&strip.get_pixel(20, 40)[0]));
-        assert_eq!(strip.get_pixel(297, 40).0, [255; 4]);
+        assert!((210..250).contains(&strip.get_pixel(233, 40)[0]));
     }
 }

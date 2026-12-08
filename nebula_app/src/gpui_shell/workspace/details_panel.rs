@@ -75,10 +75,63 @@ impl NebulaWorkspace {
                 AiChatPanelEvent::OpenProviderSettings => {
                     workspace.open_provider_settings(window, cx);
                 },
+                AiChatPanelEvent::SendCodeToTerminal(code) => {
+                    workspace.insert_text_into_active_terminal(code.clone(), window, cx);
+                },
+                AiChatPanelEvent::SavedCommandAdded { name, group_name } => {
+                    let _ = workspace.saved_commands.reload();
+                    let language = crate::gpui_shell::config::ui_language(cx);
+                    let notice = match group_name.as_deref() {
+                        Some(group) if !group.is_empty() => language.format(
+                            Message::AiChatAddedToCommandsInGroup,
+                            &[("group", group), ("name", name.as_str())],
+                        ),
+                        _ => language
+                            .format(Message::AiChatAddedToCommands, &[("name", name.as_str())]),
+                    };
+                    crate::gpui_shell::toast::toast(
+                        window,
+                        cx,
+                        crate::display::ToastKind::Success,
+                        notice,
+                    );
+                    cx.notify();
+                },
             },
         );
         self.details_panel.ai_chat = Some((panel.clone(), sub));
         panel
+    }
+
+    fn insert_text_into_active_terminal(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let language = crate::gpui_shell::config::ui_language(cx);
+        let view = self.tabs.get(self.active).and_then(WorkspaceTab::focused_view).cloned();
+        let Some(view) = view else {
+            crate::gpui_shell::toast::toast(
+                window,
+                cx,
+                crate::display::ToastKind::Warning,
+                language.text(Message::CommandsNoTerminal),
+            );
+            return;
+        };
+        match view.update(cx, |view, cx| view.runtime_prompt(text, false, cx)) {
+            Ok(()) => {
+                self.focus_active(window, cx);
+                cx.notify();
+            },
+            Err(error) => crate::gpui_shell::toast::toast(
+                window,
+                cx,
+                crate::display::ToastKind::Warning,
+                language.format(Message::CommandsSendFailed, &[("error", &error.message)]),
+            ),
+        }
     }
 
     pub(super) fn refresh_ai_chat_providers(

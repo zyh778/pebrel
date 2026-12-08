@@ -257,13 +257,19 @@ impl NebulaWorkspace {
                         let label = group.label(language);
                         let title = group.directory_path().unwrap_or_else(|| label.clone());
                         let group_hover: SharedString = format!("sidebar-group-hover-{slot}").into();
-                        let line = || div().flex_1().min_w(px(12.0)).h(px(1.0)).bg(theme.border)
+                        let add_tip = group.new_terminal_tooltip(
+                            self.sidebar_tab_layout.grouping,
+                            language,
+                        );
+                        let add_group = group.clone();
+                        let line = || div().flex_1().min_w(px(10.0)).h(px(1.0)).bg(theme.border)
                             .group_hover(group_hover.clone(), |line| line.bg(muted));
-                        return Button::new(("sidebar-tab-group", slot))
+                        let header_button = Button::new(("sidebar-tab-group", slot))
                             .debug_selector(move || format!("sidebar-tab-group-{slot}"))
                             .group(group_hover.clone())
                             .text()
-                            .w(px(row_w))
+                            .flex_1()
+                            .min_w_0()
                             .h(px(row_height))
                             .px_0()
                             .cursor_pointer()
@@ -272,21 +278,49 @@ impl NebulaWorkspace {
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                                 this.toggle_sidebar_tab_group(group.clone(), event.modifiers().alt, cx);
                             }))
-                            .child(h_flex().w_full().px_2().gap_2().items_center()
+                            .child(h_flex().w_full().pl_2().pr(if add_tip.is_some() { px(4.0) } else { px(8.0) }).gap_2().items_center()
                                 .child(line())
                                 .child(h_flex().id("sidebar-group-label").min_w_0().gap(px(6.0))
                                     .text_color(muted)
                                     .group_hover(group_hover.clone(), |label| label.text_color(active_fg))
                                     .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
                                         .size(px(10.0)).flex_shrink_0())
-                                    .child(div().max_w(px(row_w * 0.50)).truncate()
+                                    .child(div().max_w(px(row_w * 0.45)).truncate()
                                         .font_family(chrome_family.clone())
                                         .text_size(px(10.5 * ui_scale)).font_weight(FontWeight::SEMIBOLD)
                                         .child(label))
                                     .child(div().font_family(metadata_family.clone())
                                         .text_size(px(10.5 * ui_scale)).text_color(faint)
                                         .child(count.to_string())))
-                                .child(line()))
+                                .child(line()));
+                        return h_flex()
+                            .w(px(row_w))
+                            .h(px(row_height))
+                            .items_center()
+                            .child(header_button)
+                            .when_some(add_tip, |row, tip| {
+                                let group_for_add = add_group.clone();
+                                row.child(
+                                    Button::new(("sidebar-tab-group-add", slot))
+                                        .debug_selector(move || format!("sidebar-tab-group-add-{slot}"))
+                                        .ghost()
+                                        .flex_shrink_0()
+                                        .size(px(20.0))
+                                        .mr_1()
+                                        .p_0()
+                                        .cursor_pointer()
+                                        .icon(Icon::new(IconName::Plus).size(px(12.0)).text_color(muted))
+                                        .aria_label(tip)
+                                        .tooltip(tip)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.add_terminal_for_sidebar_group(
+                                                group_for_add.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
                             .into_any_element();
                     },
                     SidebarTabRow::Divider => {

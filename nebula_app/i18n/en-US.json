@@ -1212,7 +1212,8 @@
       "file_body": "The file will be moved to the Recycle Bin."
     },
     "remote_session_unavailable": "The remote browsing session is unavailable. Reopen the file panel.",
-    "remote_connection_unavailable": "The remote connection is unavailable. Try again later."
+    "remote_connection_unavailable": "The remote connection is unavailable. Try again later.",
+    "path_copied": "Path copied"
   },
   "recipe": {
     "title": "Layout recipes",
@@ -1837,7 +1838,8 @@
     "recovery_restored": "Restored tabs: {count}",
     "resume_hint": "Resume · {source} · {location}",
     "fork_label": "Fork · {title}",
-    "fork_title": "{title} (fork)"
+    "fork_title": "{title} (fork)",
+    "new_terminal_for_project": "New terminal"
   },
   "remote": {
     "locating": "Locating the remote directory…",
@@ -2202,7 +2204,13 @@
     "you": "You",
     "assistant": "AI",
     "empty_hint": "Choose a model below and send a message to start.",
-    "messages_count": "{count} messages"
+    "messages_count": "{count} messages",
+    "send_to_terminal": "To terminal",
+    "add_to_commands": "Save (AI)",
+    "adding_to_commands": "Saving...",
+    "added_to_commands": "Saved: {name}",
+    "added_to_commands_in_group": "Saved to {group}: {name}",
+    "add_to_commands_failed": "Save failed: {error}"
   },
   "settings_ai_completion": {
     "title": "AI command prediction",

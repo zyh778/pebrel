@@ -4,6 +4,58 @@ Every release entry is provided in English and Simplified Chinese.
 
 每个版本条目均同时提供英文和简体中文说明。
 
+## 2.4.3 - 2026-12-08
+
+### English
+
+This release of `zyh778/pebrel` refines AI Chat usability, sidebar group quick-launch actions, address bar path copying, and sidebar wallpaper blur boundaries. Release packages are built for Windows x64 and Linux x64 (Preview).
+
+#### Added
+
+- Added a `+` quick-launch button at the right end of host and project group dividers in the left sidebar to open a new terminal for that host or project.
+- Added quick-action buttons next to the AI Chat code block copy button to insert code directly into the active terminal or save it to Saved Commands with AI-generated category and title.
+- Added a direct path copy button to both the local file tree address bar and the remote SFTP location bar.
+
+#### Improved
+
+- AI Chat reasoning/thinking sections now stay collapsed by default during and after streaming.
+- AI Chat defaults its reply language to the active/system language, and UI language falls back to the system locale.
+
+#### Fixed
+
+- Fixed left and right sidebar Gaussian blur overflowing past the sidebar dividers into the terminal pane.
+
+### 简体中文
+
+本版本（`zyh778/pebrel`）进一步优化了 AI 对话交互、侧边栏分组快捷新建终端、文件地址栏路径复制以及双侧边栏高斯模糊边界。安装包仅构建并发布 Windows x64 与 Linux x64（Preview）。
+
+#### 新增
+
+- 在左侧边栏按主机或按项目分组的分界线右端新增 `+` 按钮，一键新建对应主机或项目目录的终端。
+- 在 AI 对话代码块复制按钮旁新增「插入到终端」和「AI 分类并保存到命令列表」按钮，支持由 AI 自动判断已有或新建分类并生成指令名称。
+- 在本地文件树地址栏和远程 SFTP 地址栏新增一键复制路径按钮。
+
+#### 优化
+
+- AI 对话中的思考过程在流式输出与完成后均默认折叠，点击后再展开。
+- AI 对话回复语言默认跟随系统/界面语言，界面语言缺省跟随系统语言。
+
+#### 修复
+
+- 修复左右两侧边栏壁纸高斯模糊越界渗入中间终端区域的问题。
+
+### Contributors
+
+[@zyh778](https://github.com/zyh778)
+
+**SHA256**
+
+- `Pebrel-v2.4.3-linux-x64-preview.AppImage`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.3-linux-x64-preview.deb`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.3-linux-x64-preview.tar.gz`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.3-windows-x64.zip`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.3-windows-x64-setup.exe`: `PENDING FINAL BUILD`
+
 ## 2.4.2 - 2026-12-07
 
 ### English
