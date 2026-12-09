@@ -84,7 +84,7 @@ impl BackupProtocol {
 
 /// `nebula_backup.txt` 的解析结果。每个协议的字段独立保存：来回切换协议
 /// 不丢已填的配置。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupRemoteConfig {
     pub protocol: BackupProtocol,
     pub folder_path: String,
@@ -108,6 +108,29 @@ pub struct BackupRemoteConfig {
     pub auto_backup_interval_hours: u32,
     /// 上次定时备份时间戳（UTC 秒）。
     pub last_auto_backup_at: u64,
+}
+
+impl Default for BackupRemoteConfig {
+    fn default() -> Self {
+        Self {
+            protocol: BackupProtocol::Off,
+            folder_path: String::new(),
+            webdav_url: String::new(),
+            webdav_username: String::new(),
+            s3_endpoint: String::new(),
+            s3_region: String::new(),
+            s3_bucket: String::new(),
+            s3_access_key: String::new(),
+            sftp_destination: String::new(),
+            sftp_path: String::new(),
+            allow_http: false,
+            selection: Default::default(),
+            keep_count: KEEP_ARCHIVES,
+            auto_backup_enabled: false,
+            auto_backup_interval_hours: 24,
+            last_auto_backup_at: 0,
+        }
+    }
 }
 
 pub fn config_path() -> PathBuf {
