@@ -5,7 +5,7 @@
 <h1 align="center">Pebrel</h1>
 
 <p align="center">
-  <strong>A GPU-accelerated terminal, SSH/SFTP workspace, and integrated AI assistant.</strong>
+  <strong>Pebrel (formerly Nebula) — a GPU-accelerated terminal, SSH/SFTP workspace, and integrated AI assistant.</strong>
 </p>
 
 <p align="center">

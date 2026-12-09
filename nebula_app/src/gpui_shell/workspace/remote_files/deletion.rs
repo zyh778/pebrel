@@ -35,7 +35,8 @@ impl NebulaWorkspace {
             let entries = entries.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 title.clone(),
                 language.text(body),
                 language.text(Message::CommonDelete),

@@ -134,7 +134,8 @@ impl NebulaWorkspace {
             let workspace = workspace.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.text(Message::WorkspaceClosePaneTitle),
                 body.clone(),
                 language.text(Message::CommonClose),
@@ -176,7 +177,8 @@ impl NebulaWorkspace {
             let tab_id = tab_id.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.text(Message::WorkspaceCloseTabTitle),
                 body.clone(),
                 language.text(Message::CommonClose),

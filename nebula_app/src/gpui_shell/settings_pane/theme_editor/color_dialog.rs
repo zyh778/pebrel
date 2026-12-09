@@ -33,7 +33,8 @@ impl SettingsPane {
             let pane_for_close = pane.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.text(title),
                 language.text(Message::ThemeEditorPreviewOnly),
                 language.text(Message::ThemeTransferCompleted),

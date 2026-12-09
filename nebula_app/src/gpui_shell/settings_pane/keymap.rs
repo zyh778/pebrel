@@ -242,7 +242,8 @@ impl SettingsPane {
                 let combo = combo.clone();
                 confirm_dialog(
                     dialog,
-                    window, cx,
+                    window,
+                    cx,
                     language.text(crate::i18n::Message::SettingsKeymapBareTitle),
                     description.as_str(),
                     language.text(crate::i18n::Message::SettingsKeymapBareConfirm),

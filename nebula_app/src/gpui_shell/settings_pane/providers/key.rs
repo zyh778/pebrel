@@ -23,7 +23,8 @@ impl SettingsPane {
             let provider = provider.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 "API Key",
                 provider.name.clone(),
                 language.text(crate::i18n::Message::CommonSave),

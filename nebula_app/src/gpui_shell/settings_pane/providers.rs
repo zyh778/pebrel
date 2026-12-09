@@ -467,8 +467,7 @@ impl SettingsPane {
             });
             let _ = cx.update(|window, cx| {
                 owner.update(cx, |this, cx| {
-                    if editing_same
-                        && matches!(this.provider_status, Some(ProviderStatus::Deleted))
+                    if editing_same && matches!(this.provider_status, Some(ProviderStatus::Deleted))
                     {
                         this.close_provider_editor(window, cx);
                     }

@@ -14,7 +14,8 @@ impl SettingsPane {
             let pane = pane.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.text(Message::SettingsResetTitle),
                 language.text(Message::SettingsResetDescription),
                 language.text(Message::CommonRestoreDefaults),

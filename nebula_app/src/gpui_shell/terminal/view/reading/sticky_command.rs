@@ -104,13 +104,7 @@ impl TerminalView {
                     .text_color(fg)
                     .child(prompt_text),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(11.0))
-                    .text_color(muted)
-                    .child("↑"),
-            )
+            .child(div().flex_shrink_0().text_size(px(11.0)).text_color(muted).child("↑"))
             .on_click(cx.listener(move |view, _, window, cx| {
                 cx.stop_propagation();
                 window.focus(&view.focus_handle, cx);
@@ -123,7 +117,6 @@ impl TerminalView {
                 .on_mouse_down(button, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(button, |_, _, cx| cx.stop_propagation());
         }
-        bar.on_mouse_move(|_, _, cx| cx.stop_propagation())
-            .into_any_element()
+        bar.on_mouse_move(|_, _, cx| cx.stop_propagation()).into_any_element()
     }
 }

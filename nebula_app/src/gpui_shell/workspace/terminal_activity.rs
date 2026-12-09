@@ -199,7 +199,9 @@ impl NebulaWorkspace {
                     if cmd.is_empty() {
                         format!("请分析以下终端输出：\n\n```\n{excerpt}\n```")
                     } else {
-                        format!("请分析以下终端命令及其输出：\n\n命令：`{cmd}`\n\n```\n{excerpt}\n```")
+                        format!(
+                            "请分析以下终端命令及其输出：\n\n命令：`{cmd}`\n\n```\n{excerpt}\n```"
+                        )
                     }
                 } else if cmd.is_empty() {
                     format!("Please analyze this terminal output:\n\n```\n{excerpt}\n```")

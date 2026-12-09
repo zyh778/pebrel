@@ -577,7 +577,11 @@ fn sticky_command_pins_scrolled_off_command_and_hides_when_visible() {
     let mut term = terminal(40, 4, 100);
     let mut stream = StreamProcessor::default();
     feed(&mut term, &mut stream, b"user@host:~$ tail -f app.log");
-    term.record_submitted_command(0, "user@host:~$ tail -f app.log".into(), "tail -f app.log".into());
+    term.record_submitted_command(
+        0,
+        "user@host:~$ tail -f app.log".into(),
+        "tail -f app.log".into(),
+    );
     // When viewport top is at line 0 (command is still visible), sticky command is None.
     assert!(term.sticky_command_for_viewport(0).is_none());
 

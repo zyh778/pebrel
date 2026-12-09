@@ -246,7 +246,8 @@ impl TextFileView {
             let language = super::super::config::ui_language(cx);
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 "Edit",
                 "",
                 language.text(Message::EditorFinishEditing),

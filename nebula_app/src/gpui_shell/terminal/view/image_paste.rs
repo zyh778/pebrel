@@ -360,7 +360,8 @@ impl TerminalView {
             let persist_state = never_ask_again.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 title.clone(),
                 body.clone(),
                 ok_text.clone(),

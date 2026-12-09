@@ -109,10 +109,7 @@ pub fn modal_dialog_border(cx: &gpui::App) -> gpui::Hsla {
 
 /// 统一为所有模态弹窗附加与侧边栏一致的磨砂底色、细边框与阴影，避免继承透明壳色。
 pub fn style_modal_dialog(dialog: Dialog, cx: &gpui::App) -> Dialog {
-    dialog
-        .bg(modal_dialog_bg(cx))
-        .border_color(modal_dialog_border(cx))
-        .shadow_xl()
+    dialog.bg(modal_dialog_bg(cx)).border_color(modal_dialog_border(cx)).shadow_xl()
 }
 
 pub fn center_modal_dialog(

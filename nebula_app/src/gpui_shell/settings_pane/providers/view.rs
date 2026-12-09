@@ -132,8 +132,8 @@ impl SettingsPane {
         }
 
         let has_providers = !self.provider_store.providers.is_empty();
-        let all_enabled = has_providers
-            && self.provider_store.providers.iter().all(|provider| provider.enabled);
+        let all_enabled =
+            has_providers && self.provider_store.providers.iter().all(|provider| provider.enabled);
         let any_enabled = self.provider_store.providers.iter().any(|provider| provider.enabled);
         let write_busy = self.provider_ui.write_task.is_some();
         let add_owner = cx.entity().downgrade();

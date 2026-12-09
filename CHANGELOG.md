@@ -38,6 +38,18 @@ This release of `zyh778/pebrel` adds one-click API provider bulk controls and de
 - 重写 `README.md`、`README.zh-CN.md` 与 `README.ja.md`，优化项目说明并移除赞助商相关内容。
 - 修复壁纸模式下模态弹窗（如 SSH 端口转发、确认框、编辑器弹窗等）继承透明底色导致底层文字穿透的问题，统一应用与侧边栏一致的高斯模糊磨砂背景与边框阴影。
 
+### Contributors
+
+[@zyh778](https://github.com/zyh778)
+
+**SHA256**
+
+- `Pebrel-v2.4.4-linux-x64-preview.AppImage`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.4-linux-x64-preview.deb`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.4-linux-x64-preview.tar.gz`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.4-windows-x64.zip`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.4-windows-x64-setup.exe`: `PENDING FINAL BUILD`
+
 ## 2.4.3 - 2026-12-08
 
 ### English

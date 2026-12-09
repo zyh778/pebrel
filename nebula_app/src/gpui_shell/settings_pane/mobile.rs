@@ -543,7 +543,8 @@ impl SettingsPane {
             let id = id.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.format(Message::MobileRemoveTitle, &[("name", &name)]),
                 language.text(Message::MobileRemoveDescription),
                 language.text(Message::MobileRemove),

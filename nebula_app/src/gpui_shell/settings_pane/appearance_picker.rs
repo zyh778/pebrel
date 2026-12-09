@@ -386,7 +386,8 @@ impl SettingsPane {
             let pane = pane.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.text(Message::ThemeEditorDiscardTitle),
                 language.text(Message::ThemePickerDiscardBody),
                 language.text(Message::ThemeEditorDiscard),

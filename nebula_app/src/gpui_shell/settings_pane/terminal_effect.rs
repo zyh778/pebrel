@@ -89,7 +89,8 @@ impl SettingsPane {
             let entity = entity.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.text(Message::TerminalEffectConfirm),
                 SharedString::from(language.text(Message::TerminalEffectConfirmDescription)),
                 language.text(Message::TerminalEffectEnable),

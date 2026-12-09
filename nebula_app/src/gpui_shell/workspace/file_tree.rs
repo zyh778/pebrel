@@ -1018,7 +1018,8 @@ impl NebulaWorkspace {
             let path = path.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 title.clone(),
                 body.clone(),
                 language.text(Message::CommonDelete),

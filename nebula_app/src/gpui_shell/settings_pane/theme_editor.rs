@@ -347,7 +347,8 @@ impl SettingsPane {
             let document = document.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.text(Message::ThemeEditorChangeTemplateTitle),
                 language.text(Message::ThemeEditorChangeTemplateBody),
                 language.text(Message::ThemeEditorChangeTemplate),
@@ -810,7 +811,8 @@ impl SettingsPane {
             let pane_for_close = pane.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.text(Message::ThemeEditorChangeTemplateTitle),
                 language.text(Message::ThemeEditorChangeTemplateBody),
                 language.text(Message::ThemeEditorChangeTemplate),
@@ -1065,7 +1067,8 @@ impl SettingsPane {
             let pane = pane.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.text(Message::ThemeEditorDiscardTitle),
                 language.text(Message::ThemeEditorDiscardBody),
                 language.text(Message::ThemeEditorDiscard),
@@ -1098,7 +1101,8 @@ impl SettingsPane {
             let pane = pane.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.text(Message::ThemeEditorDiscardTitle),
                 language.text(Message::ThemeEditorDiscardBody),
                 language.text(Message::ThemeEditorDiscard),

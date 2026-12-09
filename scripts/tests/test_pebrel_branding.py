@@ -136,7 +136,7 @@ class PebrelBrandingTests(unittest.TestCase):
         readme = self.source("README.md")
         self.assertIn('<h1 align="center">Pebrel</h1>', readme)
         self.assertIn("Pebrel (formerly Nebula)", readme)
-        self.assertIn("https://github.com/Kuddev/pebrel/releases", readme)
+        self.assertIn("https://github.com/zyh778/pebrel/releases", readme)
         self.assertNotIn("Local branding preview", readme)
         self.assertNotIn("本地品牌预览", readme)
         self.assertNotIn("A name change does not create a new published release", readme)

@@ -60,7 +60,8 @@ pub(super) fn show(request: Arc<Prompt>, window: &mut Window, cx: &mut App) {
         }
         confirm_dialog(
             dialog,
-            window, cx,
+            window,
+            cx,
             title,
             description.clone(),
             if is_secret {
@@ -447,7 +448,8 @@ fn show_port_forward_dialog(
         let content_destination = destination.clone();
         confirm_dialog(
             dialog,
-            window, cx,
+            window,
+            cx,
             language.text(Message::SshPortsTitle),
             destination.clone(),
             language.text(Message::SshPortsForward),

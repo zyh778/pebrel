@@ -461,7 +461,8 @@ impl SettingsPane {
             let pane = pane.clone();
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.tr("settings.appearance.background_cover_title"),
                 SharedString::from(language.tr("settings.appearance.background_cover_description")),
                 language.pick("开启", "Enable"),

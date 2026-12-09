@@ -36,7 +36,8 @@ impl SettingsPane {
                 let updates = updates.clone();
                 confirm_dialog(
                     dialog,
-                    window, cx,
+                    window,
+                    cx,
                     language.text(Message::WallpaperShaderConfirm),
                     SharedString::from(language.text(Message::WallpaperShaderConfirmDescription)),
                     language.text(Message::WallpaperShaderEnable),

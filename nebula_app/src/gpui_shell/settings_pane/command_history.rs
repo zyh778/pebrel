@@ -59,7 +59,8 @@ impl SettingsPane {
         window.open_dialog(cx, move |dialog, window, cx| {
             confirm_dialog(
                 dialog,
-                window, cx,
+                window,
+                cx,
                 language.text(Message::SettingsCompletionHistoryTitle),
                 language.text(Message::SettingsCompletionHistoryConfirm),
                 language.text(Message::SettingsCompletionHistoryClear),

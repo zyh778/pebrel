@@ -559,8 +559,8 @@ impl<T> Term<T> {
             }
         }
         for record in self.reading.commands.iter().rev() {
-            let end_line = record.command.output.end.line
-                + usize::from(record.command.output.end.column != 0);
+            let end_line =
+                record.command.output.end.line + usize::from(record.command.output.end.column != 0);
             if record.prompt_line >= retained_start
                 && record.prompt_line < viewport_top
                 && end_line > viewport_top
@@ -643,7 +643,14 @@ impl<T> Term<T> {
                 Execution::Output { id, prompt_line, prompt_text, start, command }
             },
             (b'D', Execution::Output { id, prompt_line, prompt_text, start, command }) => {
-                self.finish_reading_command(id, prompt_line, prompt_text, start, command, exit_code);
+                self.finish_reading_command(
+                    id,
+                    prompt_line,
+                    prompt_text,
+                    start,
+                    command,
+                    exit_code,
+                );
                 Execution::Idle
             },
             // 重复、缺失和乱序标记不能沿用旧 C；下一条完整 A/B/C/D 才恢复。

@@ -368,10 +368,8 @@ impl SettingsPane {
             );
         }
         let keep_count = self.backup_remote.effective_keep_count();
-        let retention_text = l.format(
-            Message::BackupFlowRetentionDynamic,
-            &[("count", &keep_count.to_string())],
-        );
+        let retention_text =
+            l.format(Message::BackupFlowRetentionDynamic, &[("count", &keep_count.to_string())]);
         history = history.child(caption(retention_text, cx).pl(px(26.0)).py_3());
         v_flex()
             .w_full()

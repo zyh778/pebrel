@@ -45,9 +45,9 @@ impl TerminalView {
         retained.epoch == target.span.epoch
             && retained.start <= target.span.start
             && target.span.end <= retained.end
-            && term
-                .any_command_output(target.id)
-                .is_some_and(|(_, span, _)| span.epoch == target.span.epoch && span.start <= span.end)
+            && term.any_command_output(target.id).is_some_and(|(_, span, _)| {
+                span.epoch == target.span.epoch && span.start <= span.end
+            })
     }
     fn output_geometry(&self, term: &SourceTerm, target: OutputTarget) -> Option<OutputGeometry> {
         if self.rows == 0 || self.cols == 0 || target.span.start >= target.span.end {
@@ -390,10 +390,7 @@ impl TerminalView {
         cx.spawn(async move |view, cx| {
             if let Ok(output) = job.await {
                 let _ = view.update(cx, |_, cx| {
-                    cx.emit(TerminalViewEvent::AskAiAboutOutput {
-                        command: command_text,
-                        output,
-                    });
+                    cx.emit(TerminalViewEvent::AskAiAboutOutput { command: command_text, output });
                 });
             }
         })
