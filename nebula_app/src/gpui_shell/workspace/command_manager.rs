@@ -429,7 +429,7 @@ impl NebulaWorkspace {
                     ),
                 );
 
-            center_modal_dialog(dialog, window, EDITOR_DIALOG_HEIGHT)
+            center_modal_dialog(dialog, window, EDITOR_DIALOG_HEIGHT, cx)
                 .close_button(false)
                 .overlay_closable(true)
                 .title(div().text_lg().font_semibold().child(title))

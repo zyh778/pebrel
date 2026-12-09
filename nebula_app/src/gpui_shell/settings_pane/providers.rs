@@ -143,7 +143,25 @@ impl ProviderUi {
 impl SettingsPane {
     pub fn focus_providers_section(&mut self, cx: &mut Context<Self>) {
         self.active_section = 3;
-        self.about_sponsor_open = false;
+        cx.notify();
+    }
+
+    pub(super) fn set_all_providers_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.provider_ui.write_task.is_some() || self.provider_store.providers.is_empty() {
+            return;
+        }
+        let mut next = self.provider_store.clone();
+        for provider in &mut next.providers {
+            provider.enabled = enabled;
+        }
+        match crate::ai_providers::save(&next) {
+            Ok(()) => {
+                self.provider_store = next;
+                self.provider_status = Some(ProviderStatus::Saved);
+                cx.emit(SettingsPaneEvent::Changed);
+            },
+            Err(error) => self.provider_status = Some(ProviderStatus::Error(error.to_string())),
+        }
         cx.notify();
     }
 
@@ -408,11 +426,24 @@ impl SettingsPane {
     }
 
     pub(super) fn delete_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active_provider_index() else { return };
+        let id = self.provider_store.providers[index].id.clone();
+        self.delete_provider_by_id(id, window, cx);
+    }
+
+    pub(super) fn delete_provider_by_id(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.provider_ui.write_task.is_some() {
             return;
         }
-        let Some(index) = self.active_provider_index() else { return };
-        let id = self.provider_store.providers[index].id.clone();
+        if !self.provider_store.providers.iter().any(|provider| provider.id == id) {
+            return;
+        }
+        let editing_same = self.provider_ui.editing.as_deref() == Some(id.as_str());
         let mut store = self.provider_store.clone();
         let work = cx.background_executor().spawn(async move {
             crate::ai_providers::remove_provider(&mut store, &id).map(|()| store)
@@ -436,7 +467,9 @@ impl SettingsPane {
             });
             let _ = cx.update(|window, cx| {
                 owner.update(cx, |this, cx| {
-                    if matches!(this.provider_status, Some(ProviderStatus::Deleted)) {
+                    if editing_same
+                        && matches!(this.provider_status, Some(ProviderStatus::Deleted))
+                    {
                         this.close_provider_editor(window, cx);
                     }
                 })

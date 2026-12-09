@@ -430,6 +430,14 @@ impl AiChatPanel {
         self.provider_store.providers.iter().any(is_provider_configured)
     }
 
+    pub fn ask_prompt(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.streaming.is_some() {
+            self.stop_streaming(cx);
+        }
+        self.composer_input.update(cx, |input, cx| input.set_value(prompt, window, cx));
+        self.send_prompt(window, cx);
+    }
+
     pub fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.streaming.is_some() {
             return;

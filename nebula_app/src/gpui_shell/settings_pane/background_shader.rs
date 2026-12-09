@@ -30,13 +30,13 @@ impl SettingsPane {
             }
             let language = crate::gpui_shell::config::ui_language(cx);
             let pane = cx.weak_entity();
-            window.open_dialog(cx, move |dialog, window, _| {
+            window.open_dialog(cx, move |dialog, window, cx| {
                 let pane = pane.clone();
                 let expected = previous.clone();
                 let updates = updates.clone();
                 confirm_dialog(
                     dialog,
-                    window,
+                    window, cx,
                     language.text(Message::WallpaperShaderConfirm),
                     SharedString::from(language.text(Message::WallpaperShaderConfirmDescription)),
                     language.text(Message::WallpaperShaderEnable),

@@ -180,8 +180,31 @@ fn build_request_body(request: &ChatStreamRequest, stream: bool, include_thinkin
             if include_thinking {
                 if let Some(effort) = request.thinking.openai_effort() {
                     body["reasoning_effort"] = Value::String(effort.to_owned());
-                } else if let Some(temp) = request.temperature {
-                    body["temperature"] = json!(temp);
+                } else {
+                    match request.provider.kind {
+                        ProviderKind::Qwen => {
+                            body["enable_thinking"] = json!(false);
+                        },
+                        ProviderKind::Doubao
+                        | ProviderKind::Zhipu
+                        | ProviderKind::Kimi
+                        | ProviderKind::Mimo => {
+                            body["thinking"] = json!({ "type": "disabled" });
+                        },
+                        ProviderKind::Ollama => {
+                            body["think"] = json!(false);
+                        },
+                        ProviderKind::OpenRouter => {
+                            body["reasoning"] = json!({ "enabled": false });
+                        },
+                        ProviderKind::OpenAi | ProviderKind::AzureOpenAi => {
+                            body["reasoning_effort"] = json!("none");
+                        },
+                        _ => {},
+                    }
+                    if let Some(temp) = request.temperature {
+                        body["temperature"] = json!(temp);
+                    }
                 }
             } else if let Some(temp) = request.temperature {
                 body["temperature"] = json!(temp);

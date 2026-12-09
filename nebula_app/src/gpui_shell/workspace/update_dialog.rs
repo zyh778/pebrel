@@ -13,7 +13,7 @@ const UPDATE_DIALOG_STATUS_HEIGHT: f32 = 280.0;
 
 fn update_dialog_frame(dialog: Dialog, window: &Window, estimated_height: f32, cx: &App) -> Dialog {
     // 默认 Dialog 继承终端壳的透明背景；更新内容需像设置页一样遮住底层文字。
-    center_modal_dialog(dialog, window, estimated_height)
+    center_modal_dialog(dialog, window, estimated_height, cx)
         .bg(crate::gpui_shell::theme::settings_panel_bg(cx))
 }
 

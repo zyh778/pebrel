@@ -9,6 +9,7 @@ use nebula_terminal::term::reading::{ReadingPoint, ReadingSpan};
 use std::sync::atomic::Ordering;
 mod chrome;
 mod output_hover;
+mod sticky_command;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod tests;
 

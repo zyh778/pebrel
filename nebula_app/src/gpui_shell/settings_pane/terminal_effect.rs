@@ -84,12 +84,12 @@ impl SettingsPane {
         }
         let expected = self.runtime.terminal_effects.clone();
         let entity = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let expected = expected.clone();
             let entity = entity.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.text(Message::TerminalEffectConfirm),
                 SharedString::from(language.text(Message::TerminalEffectConfirmDescription)),
                 language.text(Message::TerminalEffectEnable),

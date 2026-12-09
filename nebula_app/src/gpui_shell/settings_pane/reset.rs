@@ -10,11 +10,11 @@ impl SettingsPane {
 
         let language = crate::gpui_shell::config::ui_language(cx);
         let pane = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let pane = pane.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.text(Message::SettingsResetTitle),
                 language.text(Message::SettingsResetDescription),
                 language.text(Message::CommonRestoreDefaults),

@@ -231,7 +231,7 @@ impl NebulaWorkspace {
                             .danger(),
                     ),
                 );
-            center_modal_dialog(dialog, window, DELETE_DIALOG_HEIGHT)
+            center_modal_dialog(dialog, window, DELETE_DIALOG_HEIGHT, cx)
                 .close_button(false)
                 .overlay_closable(true)
                 .title(language.text(Message::CommandsDeleteTitle))

@@ -73,7 +73,6 @@ mod plugins_view;
 mod shell_picker;
 #[cfg(all(test, feature = "gpui-test-support"))]
 mod shell_picker_tests;
-mod sponsor;
 mod status;
 mod theme_advanced;
 mod theme_community;
@@ -147,8 +146,6 @@ pub struct SettingsPane {
     about_update: AboutUpdateState,
     about_update_seq: u64,
     about_last_checked: Option<String>,
-    /// 首页「项目与支持」→ 赞助商：独立页面，不是外链行。切换分区时清掉。
-    about_sponsor_open: bool,
     settings_search_input: Entity<InputState>,
     settings_search_focus: search_header::SearchFocus,
     search_origin_section: Option<usize>,
@@ -460,11 +457,11 @@ impl SettingsPane {
         }
         let language = crate::gpui_shell::config::ui_language(cx);
         let pane = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let pane = pane.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.tr("settings.appearance.background_cover_title"),
                 SharedString::from(language.tr("settings.appearance.background_cover_description")),
                 language.pick("开启", "Enable"),
@@ -1591,7 +1588,6 @@ impl SettingsPane {
                 .into_any_element();
         }
         match self.active_section {
-            0 if self.about_sponsor_open => self.section_sponsor(cx),
             0 => self.section_home(window, cx),
             1 => self.section_appearance(window, cx),
             2 => self.section_profiles(window, cx),

@@ -20,12 +20,12 @@ use crate::display::{NebulaCompletionItem, NebulaCompletionKind, SuggestEnv};
 
 const MAX_CACHE_ENTRIES: usize = 32;
 const MAX_CANDIDATES: usize = 3;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 
-const SYSTEM_PROMPT: &str = "You predict shell command completions inside a terminal. \
+const SYSTEM_PROMPT: &str = "You autocomplete a single shell command inline like shell history autosuggestion. \
 Given the shell environment, working directory, recent commands, and the exact partial command typed so far, \
-reply with 1 to 3 complete single-line shell commands that strictly begin with the exact typed prefix. \
-Output ONLY raw commands, one per line, with NO markdown fences, NO backticks, NO numbering, and NO explanations. \
+reply immediately with ONLY ONE complete single-line shell command that strictly starts with the exact typed prefix. \
+Do NOT think step by step, do NOT output markdown fences, backticks, numbering, quotes, or explanations. \
 If no safe or sensible completion exists, output nothing.";
 
 #[derive(Debug, Default)]
@@ -168,8 +168,8 @@ impl AiPredictionRequest {
             thinking: ThinkingLevel::Off,
             system_prompt: Some(SYSTEM_PROMPT.to_owned()),
             messages: vec![ChatTurnMessage { role: ChatRole::User, content: user_prompt }],
-            max_tokens: Some(96),
-            temperature: Some(0.1),
+            max_tokens: Some(48),
+            temperature: Some(0.0),
             timeout: REQUEST_TIMEOUT,
         };
         let Ok(raw) = complete_once(&stream_req, cancellation.as_atomic()) else {

@@ -28,12 +28,12 @@ impl SettingsPane {
         let language = crate::gpui_shell::config::ui_language(cx);
         let pane = cx.entity().downgrade();
         let committed = Rc::new(Cell::new(false));
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let pane_for_body = pane.clone();
             let pane_for_close = pane.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.text(title),
                 language.text(Message::ThemeEditorPreviewOnly),
                 language.text(Message::ThemeTransferCompleted),

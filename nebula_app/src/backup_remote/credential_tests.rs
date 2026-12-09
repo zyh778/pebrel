@@ -52,6 +52,17 @@ pub(super) fn store_with_username(target: &str, username: &str, secret: &[u8]) -
     })
 }
 
+pub(super) fn store(target: &str, secret: &[u8]) -> io::Result<()> {
+    store_with_username(target, "", secret)
+}
+
+pub(super) fn delete(target: &str) -> io::Result<()> {
+    state(|state| {
+        state.secrets.remove(target);
+        Ok(())
+    })
+}
+
 pub(super) fn load(target: &str) -> io::Result<Option<Vec<u8>>> {
     state(|state| {
         state.reads.push(target.into());

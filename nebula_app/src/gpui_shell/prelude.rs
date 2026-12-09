@@ -87,12 +87,45 @@ fn confirm_body_height(description: SharedString, window: &Window) -> f32 {
 
 /// gpui-component 0.5.2 默认把 Dialog 放在视口高度的 1/10；旧 GPUI 壳则
 /// 使用 480px 内容宽度并垂直居中。这里集中恢复旧壳几何，同时保留窄窗口限幅。
-pub fn center_modal_dialog(dialog: Dialog, window: &Window, estimated_height: f32) -> Dialog {
+/// 弹窗卡片表面底色：壁纸模式下与侧边栏保持一致的磨砂半透质感，无壁纸时使用实色面板。
+pub fn modal_dialog_bg(cx: &gpui::App) -> gpui::Hsla {
+    let mut bg = crate::gpui_shell::theme::settings_panel_bg(cx);
+    if crate::gpui_shell::wallpaper::unified_workspace_backdrop(cx) {
+        let is_light = crate::gpui_shell::theme::resolved_skin(cx).is_light;
+        bg.a = if is_light { 0.90 } else { 0.86 };
+    }
+    bg
+}
+
+/// 弹窗卡片边框：壁纸模式下使用柔和的磨砂玻璃描边，提升层次感。
+pub fn modal_dialog_border(cx: &gpui::App) -> gpui::Hsla {
+    if crate::gpui_shell::wallpaper::unified_workspace_backdrop(cx) {
+        let is_light = crate::gpui_shell::theme::resolved_skin(cx).is_light;
+        if is_light { gpui::hsla(0.0, 0.0, 0.0, 0.14) } else { gpui::hsla(0.0, 0.0, 1.0, 0.14) }
+    } else {
+        cx.theme().border
+    }
+}
+
+/// 统一为所有模态弹窗附加与侧边栏一致的磨砂底色、细边框与阴影，避免继承透明壳色。
+pub fn style_modal_dialog(dialog: Dialog, cx: &gpui::App) -> Dialog {
+    dialog
+        .bg(modal_dialog_bg(cx))
+        .border_color(modal_dialog_border(cx))
+        .shadow_xl()
+}
+
+pub fn center_modal_dialog(
+    dialog: Dialog,
+    window: &Window,
+    estimated_height: f32,
+    cx: &gpui::App,
+) -> Dialog {
     let viewport = window.viewport_size();
     let width = modal_dialog_width(window);
     let margin_top = ((f32::from(viewport.height) - estimated_height) * 0.5).max(16.0);
 
-    dialog
+    style_modal_dialog(dialog, cx)
         .width(px(width))
         .margin_top(px(margin_top))
         .pt(px(CONFIRM_DIALOG_TOP_PADDING))
@@ -106,6 +139,7 @@ pub fn center_modal_dialog(dialog: Dialog, window: &Window, estimated_height: f3
 pub fn confirm_dialog(
     dialog: Dialog,
     window: &mut Window,
+    cx: &gpui::App,
     title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     ok_text: impl Into<SharedString>,
@@ -121,7 +155,7 @@ pub fn confirm_dialog(
         CONFIRM_DIALOG_BASE_HEIGHT + confirm_body_height(description.clone(), window);
 
     let content_description = description.clone();
-    center_modal_dialog(dialog, window, estimated_height)
+    center_modal_dialog(dialog, window, estimated_height, cx)
         .close_button(false)
         // 新 Dialog 的遮罩点击与 Esc 共用 on_cancel 合同，不能为了旧版几何
         // 关闭这项交互，否则业务取消回调也不会执行。
@@ -207,10 +241,11 @@ mod tests {
             let confirmed = confirmed.clone();
             let cancelled = cancelled.clone();
             cx.update(|window, cx| {
-                window.open_dialog(cx, move |dialog, window, _| {
+                window.open_dialog(cx, move |dialog, window, cx| {
                     confirm_dialog(
                         dialog,
                         window,
+                        cx,
                         "Confirm action?",
                         "example.test:22\n\nSHA256:verify-me\n\nChoose an action.",
                         "Confirm",

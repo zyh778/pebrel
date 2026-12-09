@@ -56,10 +56,10 @@ impl SettingsPane {
             return;
         }
         let language = crate::gpui_shell::config::ui_language(cx);
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.text(Message::SettingsCompletionHistoryTitle),
                 language.text(Message::SettingsCompletionHistoryConfirm),
                 language.text(Message::SettingsCompletionHistoryClear),

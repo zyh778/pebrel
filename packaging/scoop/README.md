@@ -44,7 +44,7 @@ submission is separate and has not been performed.
 The generator is offline and requires metadata from a published stable release:
 
 ```powershell
-$json = gh api repos/Kuddev/pebrel/releases/tags/vVERSION
+$json = gh api repos/zyh778/pebrel/releases/tags/vVERSION
 [IO.File]::WriteAllText('release.json', ($json -join "`n"), [Text.UTF8Encoding]::new($false))
 python scripts/generate-scoop-manifest.py --release-json release.json --output packaging/scoop/bucket/pebrel.json
 ```

@@ -102,6 +102,17 @@ pub(in crate::gpui_shell::terminal) fn copy_command(
     generation: Arc<AtomicU64>,
     expected: u64,
 ) -> Result<String, ReadingIssue> {
+    copy_any_command(source, command, span, true, generation, expected)
+}
+
+pub(in crate::gpui_shell::terminal) fn copy_any_command(
+    source: Source,
+    command: u64,
+    span: ReadingSpan,
+    strict_osc133: bool,
+    generation: Arc<AtomicU64>,
+    expected: u64,
+) -> Result<String, ReadingIssue> {
     let mut collector = TextCollector::new(MAX_COPY_BYTES);
     let mut cursor = None;
     loop {
@@ -121,7 +132,14 @@ pub(in crate::gpui_shell::terminal) fn copy_command(
         cursor = chunk.next;
         std::thread::yield_now();
     }
-    if cancelled(&generation, expected) || source.lock().command_output_span(command)? != span {
+    if cancelled(&generation, expected) {
+        return Err(ReadingIssue::Changed);
+    }
+    if strict_osc133 {
+        if source.lock().command_output_span(command)? != span {
+            return Err(ReadingIssue::Changed);
+        }
+    } else if source.lock().any_command_output(command).is_none() {
         return Err(ReadingIssue::Changed);
     }
     // D 在行中结束时，之前的空格是真实输出而非整行 padding。

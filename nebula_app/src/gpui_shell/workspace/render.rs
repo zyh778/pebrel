@@ -507,7 +507,19 @@ impl Render for NebulaWorkspace {
             // 少了这两行，`window.open_dialog` 只会把模态推进 `Root` 并抢走
             // 焦点而不画任何东西——终端看着就像卡死了。
             .children(Root::render_dialog_layer(window, cx).map(|layer| {
-                gpui::deferred(layer).with_priority(10)
+                let modal_layer = if let Some(backdrop) =
+                    crate::gpui_shell::wallpaper::modal_backdrop_layer(cx)
+                {
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(backdrop)
+                        .child(layer)
+                        .into_any_element()
+                } else {
+                    layer.into_any_element()
+                };
+                gpui::deferred(modal_layer).with_priority(10)
             }))
             .children(crate::gpui_shell::toast::render_layer(window, cx).map(|layer| {
                 gpui::deferred(layer).with_priority(11)

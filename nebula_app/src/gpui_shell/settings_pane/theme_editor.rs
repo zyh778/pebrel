@@ -342,12 +342,12 @@ impl SettingsPane {
         let session = editor.session_seq;
         let language = crate::gpui_shell::config::ui_language(cx);
         let pane = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let pane = pane.clone();
             let document = document.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.text(Message::ThemeEditorChangeTemplateTitle),
                 language.text(Message::ThemeEditorChangeTemplateBody),
                 language.text(Message::ThemeEditorChangeTemplate),
@@ -805,12 +805,12 @@ impl SettingsPane {
         editor.pending_template = Some(index);
         let language = crate::gpui_shell::config::ui_language(cx);
         let pane = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let pane = pane.clone();
             let pane_for_close = pane.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.text(Message::ThemeEditorChangeTemplateTitle),
                 language.text(Message::ThemeEditorChangeTemplateBody),
                 language.text(Message::ThemeEditorChangeTemplate),
@@ -1061,11 +1061,11 @@ impl SettingsPane {
         }
         let language = crate::gpui_shell::config::ui_language(cx);
         let pane = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let pane = pane.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.text(Message::ThemeEditorDiscardTitle),
                 language.text(Message::ThemeEditorDiscardBody),
                 language.text(Message::ThemeEditorDiscard),
@@ -1094,11 +1094,11 @@ impl SettingsPane {
         }
         let language = crate::gpui_shell::config::ui_language(cx);
         let pane = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let pane = pane.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.text(Message::ThemeEditorDiscardTitle),
                 language.text(Message::ThemeEditorDiscardBody),
                 language.text(Message::ThemeEditorDiscard),

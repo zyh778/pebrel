@@ -54,7 +54,7 @@ impl TerminalView {
             .gap_1()
             .border_t_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .bg(crate::gpui_shell::theme::settings_panel_bg(cx))
             .text_color(cx.theme().foreground)
             .text_sm()
             .occlude()

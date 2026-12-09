@@ -641,6 +641,45 @@ pub(super) fn window_layer(
     layer(mode, strips, cx)
 }
 
+/// 模态弹窗打开时在遮罩下绘制与侧边栏/设置页一致的高斯模糊磨砂壁纸层。
+pub(super) fn modal_backdrop_layer(cx: &App) -> Option<gpui::AnyElement> {
+    let effects = cx.try_global::<VisualEffects>()?;
+    if effects.layout.opacity <= 0.0 || effects.kind.is_animated() {
+        return None;
+    }
+    effects.wallpaper.as_ref()?.images.as_ref()?;
+    let is_light = crate::gpui_shell::theme::resolved_skin(cx).is_light;
+    let image_opacity = effects.layout.opacity.min(if is_light { 0.44 } else { 0.56 });
+    let mut veil = crate::gpui_shell::theme::settings_panel_bg(cx);
+    if !is_light {
+        veil.l *= 0.65;
+    }
+    veil.a = if is_light { 0.28 } else { 0.36 };
+    let blurred = div().absolute().inset_0().opacity(image_opacity).child(
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                paint_wallpaper(
+                    bounds,
+                    WallpaperLayer::Settings,
+                    workspace_strip::SidebarStrips::default(),
+                    window,
+                    cx,
+                );
+            },
+        )
+        .size_full(),
+    );
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .child(blurred)
+            .child(div().absolute().inset_0().bg(veil))
+            .into_any_element(),
+    )
+}
+
 pub(super) fn peek_layer(strips: workspace_strip::SidebarStrips, cx: &App) -> impl IntoElement {
     layer(WallpaperLayer::Preview, strips, cx)
 }

@@ -47,6 +47,7 @@ pub(crate) const KEEP_ARCHIVES: usize = 10;
 /// 系统安全凭据存储中的条目；保留已有 Windows target 名称。
 const WEBDAV_PASSWORD_TARGET: &str = "Pebrel Backup WebDAV Password";
 const S3_SECRET_TARGET: &str = "Pebrel Backup S3 Secret Key";
+const AUTO_BACKUP_PASSPHRASE_TARGET: &str = "Pebrel Auto Backup Passphrase";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackupProtocol {
@@ -99,6 +100,14 @@ pub struct BackupRemoteConfig {
     /// 手写豁免开关（UI 故意不给入口）：自建内网 WebDAV/S3 允许 http。
     pub allow_http: bool,
     pub selection: crate::encrypted_backup::BackupSelection,
+    /// 远端保留归档份数（0 表示使用默认值 KEEP_ARCHIVES）。
+    pub keep_count: usize,
+    /// 是否启用定时自动备份。
+    pub auto_backup_enabled: bool,
+    /// 定时备份间隔（小时，0 表示默认 24 小时）。
+    pub auto_backup_interval_hours: u32,
+    /// 上次定时备份时间戳（UTC 秒）。
+    pub last_auto_backup_at: u64,
 }
 
 pub fn config_path() -> PathBuf {
@@ -157,6 +166,24 @@ impl BackupRemoteConfig {
                         cfg.selection = selection;
                     }
                 },
+                "keep_count" => {
+                    if let Ok(n) = value.parse::<usize>() {
+                        cfg.keep_count = n.clamp(1, 100);
+                    }
+                },
+                "auto_backup_enabled" => {
+                    cfg.auto_backup_enabled = matches!(value, "1" | "true" | "on");
+                },
+                "auto_backup_interval_hours" => {
+                    if let Ok(h) = value.parse::<u32>() {
+                        cfg.auto_backup_interval_hours = h.clamp(1, 720);
+                    }
+                },
+                "last_auto_backup_at" => {
+                    if let Ok(ts) = value.parse::<u64>() {
+                        cfg.last_auto_backup_at = ts;
+                    }
+                },
                 _ => {},
             }
         }
@@ -198,6 +225,18 @@ impl BackupRemoteConfig {
         true
     }
 
+    pub fn effective_keep_count(&self) -> usize {
+        if self.keep_count == 0 { KEEP_ARCHIVES } else { self.keep_count.clamp(1, 100) }
+    }
+
+    pub fn effective_interval_hours(&self) -> u32 {
+        if self.auto_backup_interval_hours == 0 {
+            24
+        } else {
+            self.auto_backup_interval_hours.clamp(1, 720)
+        }
+    }
+
     pub fn save(&self) -> Result<(), String> {
         self.save_at(&config_path())
     }
@@ -221,7 +260,7 @@ impl BackupRemoteConfig {
             return Err("Configuration values cannot contain line breaks".into());
         }
         let text = format!(
-            "protocol={}\nfolder_path={}\nwebdav_url={}\nwebdav_username={}\ns3_endpoint={}\ns3_region={}\ns3_bucket={}\ns3_access_key={}\nsftp_destination={}\nsftp_path={}\nallow_http={}\nselection={}\n",
+            "protocol={}\nfolder_path={}\nwebdav_url={}\nwebdav_username={}\ns3_endpoint={}\ns3_region={}\ns3_bucket={}\ns3_access_key={}\nsftp_destination={}\nsftp_path={}\nallow_http={}\nselection={}\nkeep_count={}\nauto_backup_enabled={}\nauto_backup_interval_hours={}\nlast_auto_backup_at={}\n",
             self.protocol.settings_value(),
             self.folder_path.trim(),
             self.webdav_url.trim(),
@@ -234,6 +273,10 @@ impl BackupRemoteConfig {
             self.sftp_path.trim(),
             self.allow_http as u8,
             serde_json::to_string(&self.selection).map_err(|error| error.to_string())?,
+            self.effective_keep_count(),
+            self.auto_backup_enabled as u8,
+            self.effective_interval_hours(),
+            self.last_auto_backup_at,
         );
         let parent = path.parent().ok_or("Invalid configuration path")?;
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -486,7 +529,7 @@ pub(crate) fn push_snapshot(
     let mut message =
         format!("已备份到{}（{name}，{} KB）", backend.describe(), packet.len().div_ceil(1024));
     // 清理是尽力而为：上传已经成功，旧份删不掉只降级为日志加一句提示。
-    match prune(backend.as_ref()) {
+    match prune(backend.as_ref(), cfg.effective_keep_count()) {
         Ok(kept) if kept > 1 => message.push_str(&format!("，远端保留 {kept} 份")),
         Ok(_) => {},
         Err(err) => {
@@ -541,12 +584,13 @@ pub(crate) fn pull_from(
     Ok((name, bytes))
 }
 
-/// 删除超出 [`KEEP_ARCHIVES`] 的最旧归档，返回清理后的份数。
-fn prune(backend: &dyn Backend) -> Result<usize, String> {
+/// 删除超出 `keep` 的最旧归档，返回清理后的份数。
+fn prune(backend: &dyn Backend, keep: usize) -> Result<usize, String> {
+    let keep = keep.clamp(1, 100);
     let mut names: Vec<String> =
         backend.list()?.into_iter().filter(|name| is_archive_name(name)).collect();
     sort_archives(&mut names);
-    let excess = names.len().saturating_sub(KEEP_ARCHIVES);
+    let excess = names.len().saturating_sub(keep);
     for name in &names[..excess] {
         backend.delete(name)?;
     }
@@ -1088,6 +1132,61 @@ pub fn warn_result<T>(result: &Result<T, String>) {
     }
 }
 
+pub fn save_auto_backup_passphrase(passphrase: &str) -> Result<(), String> {
+    if passphrase.len() < 8 {
+        return Err("Backup passphrase must be at least 8 characters".into());
+    }
+    credentials::store(AUTO_BACKUP_PASSPHRASE_TARGET, passphrase.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+pub fn load_auto_backup_passphrase() -> Option<String> {
+    let bytes = credentials::load(AUTO_BACKUP_PASSPHRASE_TARGET).ok()??;
+    String::from_utf8(bytes).ok().filter(|s| s.len() >= 8)
+}
+
+pub fn clear_auto_backup_passphrase() {
+    let _ = credentials::delete(AUTO_BACKUP_PASSPHRASE_TARGET);
+}
+
+/// 若已启用定时备份且距离上次备份已超过设定间隔，则自动执行一次加密推送。
+pub fn run_scheduled_backup_if_due(
+    fallback_passphrase: Option<&str>,
+) -> Result<Option<String>, String> {
+    let mut cfg = BackupRemoteConfig::load();
+    if !cfg.auto_backup_enabled || cfg.protocol == BackupProtocol::Off {
+        return Ok(None);
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let interval_secs = u64::from(cfg.effective_interval_hours()).saturating_mul(3600);
+    if cfg.last_auto_backup_at > 0 && now.saturating_sub(cfg.last_auto_backup_at) < interval_secs {
+        return Ok(None);
+    }
+    let passphrase = fallback_passphrase
+        .filter(|p| p.len() >= 8)
+        .map(ToOwned::to_owned)
+        .or_else(load_auto_backup_passphrase);
+    let Some(passphrase) = passphrase else {
+        return Ok(None);
+    };
+    let mut selection = cfg.selection;
+    if selection.is_empty() {
+        selection = crate::encrypted_backup::BackupSelection::from_categories([
+            crate::encrypted_backup::BackupCategory::Appearance,
+            crate::encrypted_backup::BackupCategory::Config,
+            crate::encrypted_backup::BackupCategory::Assistant,
+            crate::encrypted_backup::BackupCategory::Ssh,
+            crate::encrypted_backup::BackupCategory::Session,
+        ]);
+    }
+    let archive = crate::encrypted_backup::collect(selection)?;
+    let packet = crate::encrypted_backup::seal(&archive, &passphrase)?;
+    let (_, message) = push_snapshot(&cfg, &packet)?;
+    cfg.last_auto_backup_at = now;
+    let _ = cfg.save();
+    Ok(Some(message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1142,9 +1241,13 @@ mod tests {
             sftp_path: "/home/dev/backups".into(),
             allow_http: true,
             selection: Default::default(),
+            keep_count: 20,
+            auto_backup_enabled: true,
+            auto_backup_interval_hours: 24,
+            last_auto_backup_at: 1700000000,
         };
         let text = format!(
-            "protocol={}\nfolder_path={}\nwebdav_url={}\nwebdav_username={}\ns3_endpoint={}\ns3_region={}\ns3_bucket={}\ns3_access_key={}\nsftp_destination={}\nsftp_path={}\nallow_http=1\n",
+            "protocol={}\nfolder_path={}\nwebdav_url={}\nwebdav_username={}\ns3_endpoint={}\ns3_region={}\ns3_bucket={}\ns3_access_key={}\nsftp_destination={}\nsftp_path={}\nallow_http=1\nkeep_count=20\nauto_backup_enabled=1\nauto_backup_interval_hours=24\nlast_auto_backup_at=1700000000\n",
             cfg.protocol.settings_value(),
             cfg.folder_path,
             cfg.webdav_url,
@@ -1428,7 +1531,7 @@ mod tests {
             .chain(["keep-me.txt".to_owned()])
             .collect();
         let backend = MemoryBackend(std::cell::RefCell::new(names));
-        assert_eq!(prune(&backend).unwrap(), KEEP_ARCHIVES);
+        assert_eq!(prune(&backend, KEEP_ARCHIVES).unwrap(), KEEP_ARCHIVES);
         let survivors = backend.0.borrow();
         // 13 份归档删到 10 份（删最旧的 01/02/03 号），外来文件不动。
         assert_eq!(survivors.len(), KEEP_ARCHIVES + 1);

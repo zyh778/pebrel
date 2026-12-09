@@ -19,6 +19,7 @@ impl TerminalView {
             return div()
                 .absolute()
                 .inset_0()
+                .child(self.sticky_command_chrome(cx))
                 .child(self.output_hover_chrome(cx))
                 .into_any_element();
         };

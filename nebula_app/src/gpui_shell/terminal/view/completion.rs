@@ -153,9 +153,11 @@ impl TerminalView {
         }
         self.suggest.pending_command_prompt = None;
         if let Some(session) = &self.session {
-            let term = session.term.lock();
+            let mut term = session.term.lock();
             if !term.mode().intersects(TermMode::ALT_SCREEN | TermMode::VI) {
                 let cursor = term.grid().cursor.point;
+                let prompt_abs_line = term.nebula_cursor_abs_line();
+                let raw_prompt_text = term.reading_line_text(prompt_abs_line).unwrap_or_default();
                 match crate::display::nebula_prompt_line_from_raw_grid(
                     &term,
                     cursor,
@@ -170,6 +172,23 @@ impl TerminalView {
                         self.suggest.screen_line.clear();
                         self.suggest.pending_command_prompt = None;
                     },
+                }
+                let submitted_cmd = if !self.suggest.screen_line.trim().is_empty() {
+                    self.suggest.screen_line.trim().to_owned()
+                } else if !self.suggest.line_buf.trim().is_empty() {
+                    self.suggest.line_buf.trim().to_owned()
+                } else {
+                    raw_prompt_text
+                        .rsplit_once("$ ")
+                        .or_else(|| raw_prompt_text.rsplit_once("# "))
+                        .or_else(|| raw_prompt_text.rsplit_once("% "))
+                        .or_else(|| raw_prompt_text.rsplit_once("> "))
+                        .or_else(|| raw_prompt_text.rsplit_once("❯ "))
+                        .map(|(_, cmd)| cmd.trim().to_owned())
+                        .unwrap_or_default()
+                };
+                if !submitted_cmd.is_empty() {
+                    term.record_submitted_command(prompt_abs_line, raw_prompt_text, submitted_cmd);
                 }
             } else {
                 self.suggest.screen_line.clear();

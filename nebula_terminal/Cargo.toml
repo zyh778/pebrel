@@ -1,11 +1,11 @@
 [package]
 name = "nebula_terminal"
-version = "2.4.3"
+version = "2.4.4"
 license = "GPL-3.0-or-later"
 description = "Nebula terminal emulation core"
 readme = "../README.md"
-homepage = "https://github.com/Kuddev/pebrel"
-repository = "https://github.com/Kuddev/pebrel"
+homepage = "https://github.com/zyh778/pebrel"
+repository = "https://github.com/zyh778/pebrel"
 edition.workspace = true
 rust-version.workspace = true
 

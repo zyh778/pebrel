@@ -29,13 +29,13 @@ impl NebulaWorkspace {
             Message::RemoteDeleteBody
         };
         let workspace = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let workspace = workspace.clone();
             let target = target.clone();
             let entries = entries.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 title.clone(),
                 language.text(body),
                 language.text(Message::CommonDelete),

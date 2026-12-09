@@ -245,6 +245,11 @@ pub enum TerminalViewEvent {
     ProgressChanged(crate::taskbar::TaskProgress),
     /// 远端 rz/sz 发起的 ZMODEM 已被终端核心取消；宿主负责提示用户。
     ZmodemCancelled,
+    /// 一键将本次命令及输出发送到当前 AI 对话面板。
+    AskAiAboutOutput {
+        command: String,
+        output: String,
+    },
 }
 
 /// 会话种类：本地 shell 或 SSH 直连（russh，共享旧壳业务层）。

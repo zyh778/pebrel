@@ -63,6 +63,8 @@ impl TerminalView {
                 None if copied => Message::TerminalReadingCopied,
                 None => Message::TerminalReadingCopy,
             });
+            let ask_ai_label = language.text(Message::TerminalReadingAskAi);
+            let ask_ai_tooltip = language.text(Message::TerminalReadingAskAiTooltip);
             let mut control = div()
                 .id(("terminal-output-copy", target.id))
                 .debug_selector(move || format!("terminal-output-copy-{}", target.id))
@@ -71,7 +73,13 @@ impl TerminalView {
                 .right(px(12.0))
                 .max_w(geometry.region.size.width)
                 .occlude()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .px(px(2.0))
                 .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.5))
                 .bg(cx.theme().popover)
                 .child(
                     Button::new(("terminal-output-copy-button", target.id))
@@ -92,6 +100,17 @@ impl TerminalView {
                             window.focus(&view.focus_handle, cx);
                             cx.emit(TerminalViewEvent::FocusRequested);
                             view.copy_hovered_output(target, cx);
+                        })),
+                )
+                .child(
+                    Button::new(("terminal-output-ask-ai-button", target.id))
+                        .small()
+                        .ghost()
+                        .icon(IconName::Bot)
+                        .label(ask_ai_label)
+                        .tooltip(ask_ai_tooltip)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.ask_ai_hovered_output(target, cx);
                         })),
                 );
             // 子Button先消费点击；外围只阻止PTY鼠标处理，不能抢占Input或Button的事件。

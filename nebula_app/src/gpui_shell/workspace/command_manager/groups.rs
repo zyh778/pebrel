@@ -492,12 +492,12 @@ impl NebulaWorkspace {
         input.update(cx, |input, cx| input.set_value(initial_name, window, cx));
         let dialog_input = input.clone();
         let workspace = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let save_input = dialog_input.clone();
             let save_workspace = workspace.clone();
             let close_workspace = workspace.clone();
             let save_id = group_id.clone();
-            center_modal_dialog(dialog, window, 220.0)
+            center_modal_dialog(dialog, window, 220.0, cx)
                 .close_button(false)
                 .title(title)
                 .child(Input::new(&dialog_input).w_full().accessibility_id("command-group-name"))

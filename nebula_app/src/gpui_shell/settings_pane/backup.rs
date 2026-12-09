@@ -101,6 +101,118 @@ impl SettingsPane {
         if self.backup_remote.protocol != BackupProtocol::Off {
             self.refresh_backup_snapshots(cx);
         }
+        self.start_auto_backup_loop(cx);
+    }
+
+    fn start_auto_backup_loop(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(300)).await;
+                let mem_pass = cx.update(|cx| {
+                    cx.try_global::<BackupPassword>()
+                        .and_then(|p| p.0.as_ref().map(|s| s.to_string()))
+                });
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { remote::run_scheduled_backup_if_due(mem_pass.as_deref()) })
+                    .await;
+                if let Ok(Some(_)) = res {
+                    let _ = this.update(cx, |this, cx| {
+                        this.backup_remote = BackupRemoteConfig::load();
+                        this.refresh_backup_snapshots(cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn set_backup_keep_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        if self.backup_busy {
+            return;
+        }
+        let mut next = self.backup_remote.clone();
+        next.keep_count = count.clamp(1, 100);
+        match next.save() {
+            Ok(()) => {
+                self.backup_remote = next;
+                self.backup_ui.draft.keep_count = self.backup_remote.keep_count;
+            },
+            Err(error) => self.backup_status = Some(BackupStatus::Error(error)),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_auto_backup_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.backup_busy {
+            return;
+        }
+        let mut next = self.backup_remote.clone();
+        next.auto_backup_enabled = enabled;
+        if enabled {
+            if let Some(pass) =
+                cx.try_global::<BackupPassword>().and_then(|p| p.0.as_ref().map(|s| s.to_string()))
+            {
+                let _ = remote::save_auto_backup_passphrase(&pass);
+            }
+        }
+        match next.save() {
+            Ok(()) => {
+                self.backup_remote = next;
+                self.backup_ui.draft.auto_backup_enabled = enabled;
+            },
+            Err(error) => self.backup_status = Some(BackupStatus::Error(error)),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_auto_backup_interval_hours(&mut self, hours: u32, cx: &mut Context<Self>) {
+        if self.backup_busy {
+            return;
+        }
+        let mut next = self.backup_remote.clone();
+        next.auto_backup_interval_hours = hours.clamp(1, 720);
+        match next.save() {
+            Ok(()) => {
+                self.backup_remote = next;
+                self.backup_ui.draft.auto_backup_interval_hours =
+                    self.backup_remote.auto_backup_interval_hours;
+            },
+            Err(error) => self.backup_status = Some(BackupStatus::Error(error)),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn restore_from_remote_latest(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backup_busy || self.backup_remote.protocol == BackupProtocol::Off {
+            return;
+        }
+        if let Some(latest) = self.backup_ui.snapshots.first().cloned() {
+            self.open_backup_restore(RestoreSource::Remote(latest.name), window, cx);
+            return;
+        }
+        let config = self.backup_remote.clone();
+        self.backup_task(
+            window,
+            cx,
+            async move { remote::snapshot_details(&config, None) },
+            |this, entries, window, cx| {
+                this.backup_ui.snapshots = entries;
+                if let Some(latest) = this.backup_ui.snapshots.first().cloned() {
+                    this.open_backup_restore(RestoreSource::Remote(latest.name), window, cx);
+                } else {
+                    let l = crate::gpui_shell::config::ui_language(cx);
+                    this.backup_status = Some(BackupStatus::Error(
+                        l.text(Message::BackupFlowNoRemoteBackups).to_owned(),
+                    ));
+                }
+            },
+        );
     }
 
     fn read_backup_fields(&mut self, cx: &App) {

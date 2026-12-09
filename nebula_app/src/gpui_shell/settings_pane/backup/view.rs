@@ -110,6 +110,7 @@ impl SettingsPane {
             .when(wizard, |page| page.child(self.backup_wizard(window, cx)))
             .when(!wizard, |page| {
                 page.child(self.backup_dashboard(cx))
+                    .child(self.backup_schedule_and_retention(cx))
                     .children(self.backup_status_view(cx))
                     .child(self.backup_local_archive(cx))
             })
@@ -189,6 +190,18 @@ impl SettingsPane {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_backup_sheet(BackupSheet::Backup, window, cx)
                         })),
+                )
+                .child(
+                    backup_button(
+                        "backup-restore-remote",
+                        l.text(Message::BackupFlowRestoreFromRemote),
+                        cx,
+                    )
+                    .debug_selector(|| "backup-restore-remote".into())
+                    .disabled(off || busy || self.backup_ui.list_error.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.restore_from_remote_latest(window, cx)
+                    })),
                 ),
             cx,
         );
@@ -354,8 +367,12 @@ impl SettingsPane {
                     ),
             );
         }
-        history =
-            history.child(caption(l.text(Message::BackupFlowRetention), cx).pl(px(26.0)).py_3());
+        let keep_count = self.backup_remote.effective_keep_count();
+        let retention_text = l.format(
+            Message::BackupFlowRetentionDynamic,
+            &[("count", &keep_count.to_string())],
+        );
+        history = history.child(caption(retention_text, cx).pl(px(26.0)).py_3());
         v_flex()
             .w_full()
             .gap(px(8.0))
@@ -369,6 +386,106 @@ impl SettingsPane {
                     .child(storage)
                     .children(status)
                     .when(latest.is_some(), |card| card.child(history)),
+            )
+    }
+
+    fn backup_schedule_and_retention(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let l = crate::gpui_shell::config::ui_language(cx);
+        let hairline = crate::gpui_shell::theme::settings_hairline(cx);
+        let off = self.backup_remote.protocol == BackupProtocol::Off;
+        let auto_enabled = self.backup_remote.auto_backup_enabled;
+        let interval_hours = self.backup_remote.effective_interval_hours();
+        let keep_count = self.backup_remote.effective_keep_count();
+
+        let auto_switch = crate::gpui_shell::widgets::NebulaSwitch::new("backup-auto-switch")
+            .checked(auto_enabled)
+            .disabled(off || self.backup_busy)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                this.set_auto_backup_enabled(*checked, cx);
+            }));
+
+        let intervals: &[(u32, Message)] = &[
+            (1, Message::BackupFlowIntervalHourly),
+            (6, Message::BackupFlowIntervalSixHours),
+            (12, Message::BackupFlowIntervalHalfDay),
+            (24, Message::BackupFlowIntervalDaily),
+            (168, Message::BackupFlowIntervalWeekly),
+        ];
+        let mut interval_bar = h_flex().gap(px(6.0)).flex_wrap();
+        for &(hours, msg) in intervals {
+            let selected = interval_hours == hours;
+            interval_bar = interval_bar.child(
+                crate::gpui_shell::widgets::settings_button(
+                    Button::new(("backup-interval", hours as usize)).label(l.text(msg)),
+                    selected,
+                    cx,
+                )
+                .h(px(28.0))
+                .text_size(px(12.0))
+                .disabled(off || self.backup_busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_auto_backup_interval_hours(hours, cx);
+                })),
+            );
+        }
+
+        let keep_choices: &[usize] = &[3, 5, 10, 20, 50];
+        let mut keep_bar = h_flex().gap(px(6.0)).flex_wrap().items_center();
+        for &count in keep_choices {
+            let selected = keep_count == count;
+            keep_bar = keep_bar.child(
+                crate::gpui_shell::widgets::settings_button(
+                    Button::new(("backup-keep", count)).label(count.to_string()),
+                    selected,
+                    cx,
+                )
+                .h(px(28.0))
+                .min_w(px(36.0))
+                .text_size(px(12.0))
+                .disabled(self.backup_busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_backup_keep_count(count, cx);
+                })),
+            );
+        }
+
+        v_flex()
+            .w_full()
+            .gap(px(8.0))
+            .child(backup_group_heading(l.text(Message::BackupFlowScheduleTitle), cx))
+            .child(
+                panel(cx)
+                    .border_1()
+                    .border_color(hairline)
+                    .rounded(px(8.0))
+                    .child(backup_row(
+                        l.text(Message::BackupFlowAutoBackup),
+                        caption(l.text(Message::BackupFlowAutoBackupHint), cx),
+                        auto_switch,
+                        cx,
+                    ))
+                    .when(auto_enabled, |card| {
+                        card.child(
+                            backup_row(
+                                l.text(Message::BackupFlowAutoInterval),
+                                caption(l.text(Message::BackupFlowAutoIntervalHint), cx),
+                                interval_bar,
+                                cx,
+                            )
+                            .border_t_1()
+                            .border_color(hairline),
+                        )
+                    })
+                    .child(
+                        backup_row(
+                            l.text(Message::BackupFlowRetentionCount),
+                            caption(l.text(Message::BackupFlowRetentionCountHint), cx),
+                            keep_bar,
+                            cx,
+                        )
+                        .border_t_1()
+                        .border_color(hairline),
+                    ),
             )
     }
 
@@ -390,6 +507,7 @@ impl SettingsPane {
             .on_click(cx.listener(move |this, _, window, cx| {
                 if ready {
                     cx.set_global(BackupPassword::default());
+                    remote::clear_auto_backup_passphrase();
                     this.clear_backup_inputs(window, cx);
                     cx.notify();
                 } else {

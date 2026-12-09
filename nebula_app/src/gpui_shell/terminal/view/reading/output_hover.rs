@@ -46,8 +46,8 @@ impl TerminalView {
             && retained.start <= target.span.start
             && target.span.end <= retained.end
             && term
-                .completed_commands()
-                .any(|command| command.id == target.id && command.output == target.span)
+                .any_command_output(target.id)
+                .is_some_and(|(_, span, _)| span.epoch == target.span.epoch && span.start <= span.end)
     }
     fn output_geometry(&self, term: &SourceTerm, target: OutputTarget) -> Option<OutputGeometry> {
         if self.rows == 0 || self.cols == 0 || target.span.start >= target.span.end {
@@ -73,10 +73,10 @@ impl TerminalView {
             ),
             button_zone: Bounds::new(
                 point(
-                    self.origin.x + (self.cell_width * self.cols as f32 - px(180.0)).max(px(0.0)),
+                    self.origin.x + (self.cell_width * self.cols as f32 - px(290.0)).max(px(0.0)),
                     self.origin.y + offset,
                 ),
-                gpui::size((self.cell_width * self.cols as f32).min(px(180.0)), px(32.0)),
+                gpui::size((self.cell_width * self.cols as f32).min(px(290.0)), px(34.0)),
             ),
             // 此偏移相对终端 root 的8px内边距，不参与网格或PTY尺寸计算。
             top: px(8.0) + offset,
@@ -179,13 +179,12 @@ impl TerminalView {
         let point = ReadingPoint { line: line as usize, column: source_point.column.0 };
         let previous = self.reading.output_hover.hovered;
         let mut target = term
-            .completed_commands()
-            .find(|command| command.output.start <= point && point < command.output.end)
+            .hovered_command_at(point)
             .filter(|command| {
                 previous.is_some_and(|target| target.id == command.id)
                     || !is_agent_command(&command.command)
             })
-            .map(|command| OutputTarget { id: command.id, span: command.output });
+            .map(|command| OutputTarget { id: command.id, span: command.span });
         if target.is_none() {
             // 结果正文通往右侧按钮的同一行留白也属于这次手势，不能跨过去就消失。
             target = previous.filter(|target| {
@@ -196,8 +195,10 @@ impl TerminalView {
             });
         }
         if target != previous {
-            target = target
-                .filter(|target| term.command_output_span(target.id).ok() == Some(target.span));
+            target = target.and_then(|target| {
+                term.any_command_output(target.id)
+                    .map(|(_, span, _)| OutputTarget { id: target.id, span })
+            });
         }
         drop(term);
         self.reading.output_hover.viewport = Some(viewport);
@@ -249,9 +250,15 @@ impl TerminalView {
             return;
         };
         let term = source.lock();
+        let resolved = term.any_command_output(target.id);
+        let Some((_, resolved_span, strict_osc133)) = resolved else {
+            drop(term);
+            self.clear_output_hover(cx);
+            return;
+        };
         if !self.output_hover_allowed(*term.mode())
             || self.output_geometry(&term, target).is_none()
-            || term.command_output_span(target.id).ok() != Some(target.span)
+            || (strict_osc133 && resolved_span != target.span)
         {
             drop(term);
             self.clear_output_hover(cx);
@@ -278,7 +285,14 @@ impl TerminalView {
         let checked_source = source.clone();
         let executor = cx.background_executor().clone();
         let job = executor.spawn(async move {
-            worker::copy_command(checked_source, target.id, target.span, generation, expected)
+            worker::copy_any_command(
+                checked_source,
+                target.id,
+                resolved_span,
+                strict_osc133,
+                generation,
+                expected,
+            )
         });
         state.task = Some(cx.spawn(async move |view, cx| {
             let result = job.await;
@@ -292,7 +306,11 @@ impl TerminalView {
                     let term = source.lock();
                     let valid = view.output_hover_allowed(*term.mode())
                         && view.output_geometry(&term, target).is_some()
-                        && term.command_output_span(target.id).ok() == Some(target.span);
+                        && if strict_osc133 {
+                            term.command_output_span(target.id).ok() == Some(resolved_span)
+                        } else {
+                            term.any_command_output(target.id).is_some()
+                        };
                     if !valid {
                         drop(term);
                         view.clear_output_hover(cx);
@@ -336,5 +354,49 @@ impl TerminalView {
             }
         }));
         cx.notify();
+    }
+
+    pub(in crate::gpui_shell::terminal) fn ask_ai_hovered_output(
+        &mut self,
+        target: OutputTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.session.as_ref().map(|s| s.term.clone()) else {
+            return;
+        };
+        let (command_text, resolved_span, strict_osc133) = {
+            let term = source.lock();
+            if !self.output_hover_allowed(*term.mode()) {
+                return;
+            }
+            let Some((cmd, span, strict)) = term.any_command_output(target.id) else {
+                return;
+            };
+            (cmd, span, strict)
+        };
+        let generation = self.reading.output_hover.generation.clone();
+        let expected = generation.load(Ordering::Acquire);
+        let checked_source = source.clone();
+        let job = cx.background_executor().spawn(async move {
+            worker::copy_any_command(
+                checked_source,
+                target.id,
+                resolved_span,
+                strict_osc133,
+                generation,
+                expected,
+            )
+        });
+        cx.spawn(async move |view, cx| {
+            if let Ok(output) = job.await {
+                let _ = view.update(cx, |_, cx| {
+                    cx.emit(TerminalViewEvent::AskAiAboutOutput {
+                        command: command_text,
+                        output,
+                    });
+                });
+            }
+        })
+        .detach();
     }
 }

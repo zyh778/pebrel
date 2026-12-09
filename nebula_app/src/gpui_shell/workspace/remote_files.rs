@@ -754,12 +754,12 @@ impl NebulaWorkspace {
                         remote_button(
                             "remote-files-copy",
                             IconName::Copy,
-                            language.text(Message::RemoteCopyItem),
+                            language.text(Message::FilesCopyPath),
                         )
                         .disabled(!has_selection)
                         .on_click(
                             cx.listener(|this, _, window, cx| {
-                                this.remote_copy_selected(window, cx)
+                                this.remote_copy_selected_paths(window, cx)
                             }),
                         ),
                     )
@@ -1188,7 +1188,7 @@ impl NebulaWorkspace {
                                     remote_button(
                                         SharedString::from(format!("remote-copy-{}", row.path)),
                                         IconName::Copy,
-                                        language.text(Message::RemoteCopyItem),
+                                        language.text(Message::FilesCopyPath),
                                     )
                                     .w(px(28.0))
                                     .h(px(26.0))
@@ -1197,7 +1197,7 @@ impl NebulaWorkspace {
                                         move |this, _, window, cx| {
                                             cx.stop_propagation();
                                             this.remote_action_selection(&copy);
-                                            this.remote_copy_selected(window, cx);
+                                            this.remote_copy_selected_paths(window, cx);
                                         },
                                     )),
                                 ),

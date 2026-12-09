@@ -1013,12 +1013,12 @@ impl NebulaWorkspace {
             language.text(Message::FilesDeleteFileBody).into()
         };
         let workspace = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let workspace = workspace.clone();
             let path = path.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 title.clone(),
                 body.clone(),
                 language.text(Message::CommonDelete),

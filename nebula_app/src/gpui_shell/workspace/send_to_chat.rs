@@ -465,7 +465,7 @@ impl NebulaWorkspace {
             let send_comment = comment.clone();
             let send_target = dialog_target_select.clone();
             let send_labels = target_labels.clone();
-            center_modal_dialog(dialog, window, SEND_TO_CHAT_DIALOG_HEIGHT)
+            center_modal_dialog(dialog, window, SEND_TO_CHAT_DIALOG_HEIGHT, cx)
                 .close_button(false)
                 .overlay_closable(true)
                 .title(

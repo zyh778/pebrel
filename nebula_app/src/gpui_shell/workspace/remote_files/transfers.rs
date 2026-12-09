@@ -302,7 +302,7 @@ impl NebulaWorkspace {
             },
             _ => format!("{}: {}", target.destination, target.path),
         };
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let skip_workspace = workspace.clone();
             let skip_pending = pending.clone();
             let skip_target = target.clone();
@@ -377,7 +377,7 @@ impl NebulaWorkspace {
                         }),
                 );
 
-            center_modal_dialog(dialog, window, 220.0)
+            center_modal_dialog(dialog, window, 220.0, cx)
                 .close_button(false)
                 .overlay_closable(true)
                 // 此处没有默认传输策略。Enter 应交给聚焦按钮的按下/抬起处理，
@@ -397,7 +397,7 @@ impl NebulaWorkspace {
                     v_flex()
                         .w_full()
                         .gap_2()
-                        .child(div().text_xs().text_color(_cx.theme().muted_foreground).child(
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
                             language.format(
                                 Message::TransferDestination,
                                 &[("destination", &target_label)],
@@ -411,7 +411,7 @@ impl NebulaWorkspace {
                             body.child(
                                 div()
                                     .text_sm()
-                                    .text_color(_cx.theme().danger)
+                                    .text_color(cx.theme().danger)
                                     .child(language.text(Message::TransferIncompatible)),
                             )
                         })
@@ -419,12 +419,36 @@ impl NebulaWorkspace {
                             body.child(
                                 div()
                                     .text_sm()
-                                    .text_color(_cx.theme().danger)
+                                    .text_color(cx.theme().danger)
                                     .child(language.text(Message::TransferSymlinkWarning)),
                             )
                         }),
                 )
         });
+    }
+
+    pub(super) fn remote_copy_selected_paths(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let entries = self.selected_remote_entries();
+        if entries.is_empty() {
+            return;
+        }
+        let paths = entries
+            .iter()
+            .map(|entry| crate::ssh_sftp::remote_shell_path(&entry.path))
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(paths));
+        crate::gpui_shell::toast::toast(
+            window,
+            cx,
+            crate::display::ToastKind::Info,
+            workspace_ui_language().text(Message::RemotePathCopied).to_owned(),
+        );
+        cx.notify();
     }
 
     pub(super) fn remote_copy_selected(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {

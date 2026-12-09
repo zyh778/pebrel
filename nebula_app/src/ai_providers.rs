@@ -224,7 +224,7 @@ impl AiProvider {
             agent: String::new(),
             wire_api: String::new(),
             config_toml: String::new(),
-            enabled: true,
+            enabled: false,
             api_key_set: false,
             auth_document_set: false,
             api_key_hint: String::new(),

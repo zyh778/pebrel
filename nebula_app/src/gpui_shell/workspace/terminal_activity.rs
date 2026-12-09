@@ -175,6 +175,41 @@ impl NebulaWorkspace {
                     );
                 }
             },
+            TerminalViewEvent::AskAiAboutOutput { command, output } => {
+                let language = crate::gpui_shell::config::ui_language(cx);
+                const MAX_CHARS: usize = 12_000;
+                let trimmed = output.trim();
+                let excerpt = if trimmed.chars().count() > MAX_CHARS {
+                    let tail: String = trimmed
+                        .chars()
+                        .rev()
+                        .take(MAX_CHARS)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    format!("...\n{tail}")
+                } else {
+                    trimmed.to_owned()
+                };
+                let cmd = command.trim();
+                let prompt = if language == crate::display::UiLanguage::ZhCn
+                    || language == crate::display::UiLanguage::ZhTw
+                {
+                    if cmd.is_empty() {
+                        format!("请分析以下终端输出：\n\n```\n{excerpt}\n```")
+                    } else {
+                        format!("请分析以下终端命令及其输出：\n\n命令：`{cmd}`\n\n```\n{excerpt}\n```")
+                    }
+                } else if cmd.is_empty() {
+                    format!("Please analyze this terminal output:\n\n```\n{excerpt}\n```")
+                } else {
+                    format!(
+                        "Please analyze this terminal command and its output:\n\nCommand: `{cmd}`\n\n```\n{excerpt}\n```"
+                    )
+                };
+                self.ask_ai_chat(prompt, window, cx);
+            },
         }
     }
 

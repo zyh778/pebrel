@@ -112,6 +112,9 @@ impl SettingsPane {
                 let Some((config, pass, manifest, snapshot, completion, saved)) = result else {
                     return;
                 };
+                if config.auto_backup_enabled {
+                    let _ = remote::save_auto_backup_passphrase(&pass);
+                }
                 this.backup_remote = config;
                 cx.set_global(BackupPassword(Some(pass)));
                 if let Some(snapshot) = snapshot {

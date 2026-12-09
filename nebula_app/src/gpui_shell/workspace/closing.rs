@@ -70,13 +70,12 @@ fn busy_window_dialog(
                     .child(key(shortcut)),
             )
     };
-    dialog
+    crate::gpui_shell::prelude::style_modal_dialog(dialog, cx)
         .width(width)
         .margin_top(((window.viewport_size().height - px(148.0)) * 0.5).max(px(16.0)))
         .px(px(20.0))
         .py(px(18.0))
         .rounded(px(10.0))
-        .bg(theme.popover)
         .close_button(false)
         .overlay_closable(true)
         .title(
@@ -131,11 +130,11 @@ impl NebulaWorkspace {
         let body: SharedString =
             language.format(Message::WorkspaceCloseRunningProcess, &[("process", &process)]).into();
         let workspace = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let workspace = workspace.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.text(Message::WorkspaceClosePaneTitle),
                 body.clone(),
                 language.text(Message::CommonClose),
@@ -172,12 +171,12 @@ impl NebulaWorkspace {
         let body: SharedString =
             language.format(Message::WorkspaceCloseRunningProcess, &[("process", &process)]).into();
         let workspace = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let workspace = workspace.clone();
             let tab_id = tab_id.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.text(Message::WorkspaceCloseTabTitle),
                 body.clone(),
                 language.text(Message::CommonClose),

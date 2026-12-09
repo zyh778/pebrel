@@ -36,8 +36,11 @@ impl NebulaWorkspace {
         })
         .detach();
         let language = crate::gpui_shell::config::ui_language(cx);
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog.title(language.text(Message::RecipeTitle)).w(px(600.0)).child(library.clone())
+        window.open_dialog(cx, move |dialog, _, cx| {
+            crate::gpui_shell::prelude::style_modal_dialog(dialog, cx)
+                .title(language.text(Message::RecipeTitle))
+                .w(px(600.0))
+                .child(library.clone())
         });
     }
 }

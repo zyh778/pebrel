@@ -106,7 +106,7 @@ impl SettingsPane {
                     )
                     .child(
                         div()
-                            .w(px(128.0))
+                            .w(px(176.0))
                             .flex_shrink_0()
                             .text_right()
                             .child(language.text(Message::ProvidersActions)),
@@ -131,6 +131,11 @@ impl SettingsPane {
             );
         }
 
+        let has_providers = !self.provider_store.providers.is_empty();
+        let all_enabled = has_providers
+            && self.provider_store.providers.iter().all(|provider| provider.enabled);
+        let any_enabled = self.provider_store.providers.iter().any(|provider| provider.enabled);
+        let write_busy = self.provider_ui.write_task.is_some();
         let add_owner = cx.entity().downgrade();
         let custom_label =
             format!("{} ({})", language.text(Message::CommonCustom), ProviderKind::Custom.label());
@@ -218,6 +223,29 @@ impl SettingsPane {
                                 .prefix(IconName::Search),
                         ),
                     )
+                    .when(has_providers, |header| {
+                        header
+                            .child(
+                                Button::new("provider-enable-all")
+                                    .outline()
+                                    .h(px(32.0))
+                                    .disabled(write_busy || all_enabled)
+                                    .label(language.text(Message::ProvidersEnableAll))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_all_providers_enabled(true, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("provider-disable-all")
+                                    .outline()
+                                    .h(px(32.0))
+                                    .disabled(write_busy || !any_enabled)
+                                    .label(language.text(Message::ProvidersDisableAll))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_all_providers_enabled(false, cx);
+                                    })),
+                            )
+                    })
                     .child(add_button),
             )
             .child(
@@ -256,6 +284,7 @@ impl SettingsPane {
         let model_id = id.clone();
         let toggle_id = id.clone();
         let switch_id = id.clone();
+        let delete_id = id.clone();
         let current_model = provider.model.clone();
         let model_choices = models.clone();
         let model_owner = owner.clone();
@@ -453,7 +482,7 @@ impl SettingsPane {
             )
             .child(
                 h_flex()
-                    .w(px(128.0))
+                    .w(px(176.0))
                     .flex_shrink_0()
                     .gap_1()
                     .justify_end()
@@ -476,12 +505,25 @@ impl SettingsPane {
                     .child(
                         Button::new(SharedString::from(format!("provider-edit-{id}")))
                             .ghost()
-                            .w(px(56.0))
+                            .w(px(52.0))
                             .flex_shrink_0()
                             .h(px(32.0))
                             .label(language.text(Message::ProvidersEditAction))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_provider(id.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("provider-delete-{delete_id}")))
+                            .ghost()
+                            .w(px(52.0))
+                            .flex_shrink_0()
+                            .h(px(32.0))
+                            .text_color(cx.theme().danger)
+                            .disabled(self.provider_ui.write_task.is_some())
+                            .label(language.text(Message::CommonDelete))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.delete_provider_by_id(delete_id.clone(), window, cx)
                             })),
                     ),
             )

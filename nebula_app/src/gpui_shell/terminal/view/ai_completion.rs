@@ -20,7 +20,7 @@ use gpui::Context;
 use super::{TerminalView, suggest};
 use crate::display::CompletionStyle;
 
-const AI_PREDICTION_DEBOUNCE: Duration = Duration::from_millis(280);
+const AI_PREDICTION_DEBOUNCE: Duration = Duration::from_millis(180);
 
 impl TerminalView {
     pub(super) fn schedule_ai_prediction(
@@ -105,7 +105,12 @@ impl TerminalView {
                         }
                     },
                     CompletionStyle::Popup => {
-                        let mut added = false;
+                        let mut changed = false;
+                        if view.suggest.suggestion.is_empty() {
+                            view.suggest.suggestion = permitted[0].insert.clone();
+                            view.suggest.suggestion_edit = None;
+                            changed = true;
+                        }
                         for candidate in permitted {
                             let duplicate = view
                                 .suggest
@@ -114,10 +119,10 @@ impl TerminalView {
                                 .any(|existing| existing.label == candidate.label);
                             if !duplicate {
                                 view.suggest.completion_items.push(candidate);
-                                added = true;
+                                changed = true;
                             }
                         }
-                        if added {
+                        if changed {
                             if view.suggest.completion_selected.is_none()
                                 && view.suggest.completion_popup_requested
                                 && !view.suggest.completion_items.is_empty()

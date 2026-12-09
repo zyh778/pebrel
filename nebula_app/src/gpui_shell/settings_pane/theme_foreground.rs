@@ -230,6 +230,7 @@ impl SettingsPane {
             confirm_dialog(
                 dialog,
                 window,
+                dialog_cx,
                 language.text(Message::ThemePickerColorTitle),
                 language.text(Message::ThemePickerColorHint),
                 language.text(Message::ThemeTransferCompleted),

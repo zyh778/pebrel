@@ -151,7 +151,7 @@ impl TextFileView {
             .rounded(px(12.0))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .bg(cx.theme().popover)
             .shadow_sm()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(|view, hovered, _, cx| {
@@ -246,7 +246,7 @@ impl TextFileView {
             let language = super::super::config::ui_language(cx);
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 "Edit",
                 "",
                 language.text(Message::EditorFinishEditing),

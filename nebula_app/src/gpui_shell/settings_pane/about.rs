@@ -13,19 +13,6 @@ impl SettingsPane {
             .into_any_element()
     }
 
-    /// 与外链行同一条骨架，尾标是「进入页面」而不是「离开应用」。
-    pub(super) fn about_page_row(
-        id: &'static str,
-        icon: IconName,
-        title: &'static str,
-        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-        cx: &Context<Self>,
-    ) -> gpui::AnyElement {
-        Self::about_row(id, icon, title, IconName::ChevronRight, cx)
-            .on_click(on_click)
-            .into_any_element()
-    }
-
     fn about_row(
         id: &'static str,
         icon: IconName,
@@ -312,13 +299,6 @@ impl SettingsPane {
                 IconName::BookOpen,
                 language.text(crate::i18n::Message::SettingsAboutReleaseNotes),
                 crate::update_check::RELEASES_PAGE.to_owned(),
-                cx,
-            ))
-            .child(Self::about_page_row(
-                "about-sponsors",
-                IconName::Heart,
-                language.text(crate::i18n::Message::SettingsAboutSponsors),
-                cx.listener(|this, _, _, cx| this.open_sponsor_page(cx)),
                 cx,
             ));
 

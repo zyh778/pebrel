@@ -237,12 +237,12 @@ impl SettingsPane {
                 crate::i18n::Message::SettingsKeymapBareDescription,
                 &[("combo", combo.as_str())],
             );
-            window.open_dialog(cx, move |dialog, window, _cx| {
+            window.open_dialog(cx, move |dialog, window, cx| {
                 let pane = pane.clone();
                 let combo = combo.clone();
                 confirm_dialog(
                     dialog,
-                    window,
+                    window, cx,
                     language.text(crate::i18n::Message::SettingsKeymapBareTitle),
                     description.as_str(),
                     language.text(crate::i18n::Message::SettingsKeymapBareConfirm),

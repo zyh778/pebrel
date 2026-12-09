@@ -145,7 +145,9 @@
     "test": "Test connection",
     "apply_codex": "Apply to Codex",
     "save": "Save",
-    "models_fetched": "Fetched {count} models. Save to apply."
+    "models_fetched": "Fetched {count} models. Save to apply.",
+    "enable_all": "Enable All",
+    "disable_all": "Disable All"
   },
   "terminal_reading": {
     "options": "Search options",
@@ -176,7 +178,10 @@
     "copy_limit": "Output exceeds the 8 MiB copy limit. Clipboard unchanged.",
     "empty": "This execution has no output to copy.",
     "searching": "Searching…",
-    "truncated": "Showing the first 10,000 matches. Narrow your search."
+    "truncated": "Showing the first 10,000 matches. Narrow your search.",
+    "ask_ai": "Ask AI",
+    "ask_ai_tooltip": "Ask AI about this output",
+    "sticky_jump": "Jump to command"
   },
   "tray": {
     "show": "Show Pebrel",
@@ -1974,7 +1979,22 @@
     "restored": "Backup restored. Your previous files were saved separately.",
     "undo": "Undo",
     "undone": "Restore undone. The original files have been restored.",
-    "selection_save_failed": "Backup completed, but the selection could not be saved: {error}"
+    "selection_save_failed": "Backup completed, but the selection could not be saved: {error}",
+    "restore_from_remote": "Restore remote",
+    "no_remote_backups": "No remote backups found",
+    "retention_dynamic": "Keeps latest {count} backups; older ones are pruned.",
+    "schedule_title": "Schedule & Retention",
+    "auto_backup": "Scheduled backup",
+    "auto_backup_hint": "Automatically encrypt and push backups on schedule.",
+    "auto_interval": "Backup interval",
+    "auto_interval_hint": "How often scheduled backups run.",
+    "retention_count": "Retention count",
+    "retention_count_hint": "Maximum remote backups to keep.",
+    "interval_hourly": "1h",
+    "interval_six_hours": "6h",
+    "interval_half_day": "12h",
+    "interval_daily": "Daily",
+    "interval_weekly": "Weekly"
   },
   "mobile": {
     "title": "Phone Remote",

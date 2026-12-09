@@ -538,12 +538,12 @@ impl SettingsPane {
     ) {
         let language = crate::gpui_shell::config::ui_language(cx);
         let owner = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let owner = owner.clone();
             let id = id.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 language.format(Message::MobileRemoveTitle, &[("name", &name)]),
                 language.text(Message::MobileRemoveDescription),
                 language.text(Message::MobileRemove),

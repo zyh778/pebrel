@@ -16,14 +16,14 @@ impl SettingsPane {
         let focus = input.clone();
         let pane = cx.entity().downgrade();
         let language = crate::gpui_shell::config::ui_language(cx);
-        window.open_dialog(cx, move |dialog, window, _cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let value = input.clone();
             let clear = input.clone();
             let pane = pane.clone();
             let provider = provider.clone();
             confirm_dialog(
                 dialog,
-                window,
+                window, cx,
                 "API Key",
                 provider.name.clone(),
                 language.text(crate::i18n::Message::CommonSave),

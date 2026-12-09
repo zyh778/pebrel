@@ -160,6 +160,19 @@ impl NebulaWorkspace {
         cx.notify();
     }
 
+    pub(super) fn ask_ai_chat(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_ai_chat(window, cx);
+        if let Some((panel, _)) = &self.details_panel.ai_chat {
+            let panel = panel.clone();
+            panel.update(cx, |chat, cx| chat.ask_prompt(prompt, window, cx));
+        }
+    }
+
     pub(super) fn toggle_ai_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.side_panel.open && self.details_panel.ai_chat_open && !self.reader_focus_active(cx)
         {

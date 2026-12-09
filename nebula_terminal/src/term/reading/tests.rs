@@ -546,3 +546,49 @@ fn backwards_output_and_invalid_cursors_are_rejected() {
         Err(ReadingError::InvalidRange)
     );
 }
+
+#[test]
+fn fallback_submitted_commands_support_universal_hover_and_output_extraction() {
+    let mut term = terminal(40, 6, 100);
+    let mut stream = StreamProcessor::default();
+    feed(&mut term, &mut stream, b"user@host:~$ echo hello");
+    term.record_submitted_command(0, "user@host:~$ echo hello".into(), "echo hello".into());
+    feed(&mut term, &mut stream, b"\r\nhello\r\nworld\r\nuser@host:~$ ls -la");
+    term.record_submitted_command(3, "user@host:~$ ls -la".into(), "ls -la".into());
+    feed(&mut term, &mut stream, b"\r\nfile_a\r\nfile_b\r\n");
+
+    let hovered = term
+        .hovered_command_at(ReadingPoint { line: 1, column: 0 })
+        .expect("hovering output line finds fallback command");
+    assert_eq!(hovered.command, "echo hello");
+    assert!(!hovered.strict_osc133);
+    let (cmd, span, strict) =
+        term.any_command_output(hovered.id).expect("extracts fallback command output span");
+    assert_eq!(cmd, "echo hello");
+    assert!(!strict);
+    let chunk = term.reading_chunk(span, None, 4096, 4096).unwrap();
+    let text = display_text(&chunk);
+    assert!(text.contains("hello"), "got: {text:?}");
+    assert!(text.contains("world"), "got: {text:?}");
+}
+
+#[test]
+fn sticky_command_pins_scrolled_off_command_and_hides_when_visible() {
+    let mut term = terminal(40, 4, 100);
+    let mut stream = StreamProcessor::default();
+    feed(&mut term, &mut stream, b"user@host:~$ tail -f app.log");
+    term.record_submitted_command(0, "user@host:~$ tail -f app.log".into(), "tail -f app.log".into());
+    // When viewport top is at line 0 (command is still visible), sticky command is None.
+    assert!(term.sticky_command_for_viewport(0).is_none());
+
+    // Push 10 lines of output so the viewport scrolls past line 0.
+    for i in 1..=10 {
+        let line = format!("\r\nlog line {i}");
+        feed(&mut term, &mut stream, line.as_bytes());
+    }
+    let sticky = term
+        .sticky_command_for_viewport(7)
+        .expect("scrolled-off command should pin at viewport top");
+    assert!(sticky.prompt_text.contains("tail -f app.log"));
+    assert_eq!(sticky.prompt_line, 0);
+}
