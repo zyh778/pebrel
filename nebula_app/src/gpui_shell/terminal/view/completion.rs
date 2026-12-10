@@ -143,7 +143,26 @@ impl TerminalView {
             self.command_running && !self.command_running_disproved || agent_active;
         let native_submission =
             self.native_prompt_epoch == Some(self.prompt_input_epoch) && !agent_active;
+        let pending_paste = self.pending_multiline_paste.take();
         if command_already_active && !native_submission {
+            if !agent_active {
+                if let (Some((start_line, pasted_prompt, pasted_cmd)), Some(session)) =
+                    (pending_paste, &self.session)
+                {
+                    let mut term = session.term.lock();
+                    if !term.mode().intersects(TermMode::ALT_SCREEN | TermMode::VI) {
+                        let prompt_abs_line = term.nebula_cursor_abs_line();
+                        if prompt_abs_line >= start_line {
+                            term.record_submitted_command_span(
+                                start_line,
+                                prompt_abs_line.saturating_add(1),
+                                pasted_prompt,
+                                pasted_cmd,
+                            );
+                        }
+                    }
+                }
+            }
             // Input belongs to the foreground command, not a new shell submission.
             crate::display::nebula_clear_line(&mut self.suggest);
             if agent_active {
@@ -173,22 +192,47 @@ impl TerminalView {
                         self.suggest.pending_command_prompt = None;
                     },
                 }
-                let submitted_cmd = if !self.suggest.screen_line.trim().is_empty() {
-                    self.suggest.screen_line.trim().to_owned()
-                } else if !self.suggest.line_buf.trim().is_empty() {
-                    self.suggest.line_buf.trim().to_owned()
+                if let Some((start_line, pasted_prompt, pasted_cmd)) =
+                    pending_paste.filter(|(start_line, _, _)| prompt_abs_line >= *start_line)
+                {
+                    term.record_submitted_command_span(
+                        start_line,
+                        prompt_abs_line.saturating_add(1),
+                        pasted_prompt,
+                        pasted_cmd,
+                    );
                 } else {
-                    raw_prompt_text
-                        .rsplit_once("$ ")
-                        .or_else(|| raw_prompt_text.rsplit_once("# "))
-                        .or_else(|| raw_prompt_text.rsplit_once("% "))
-                        .or_else(|| raw_prompt_text.rsplit_once("> "))
-                        .or_else(|| raw_prompt_text.rsplit_once("❯ "))
-                        .map(|(_, cmd)| cmd.trim().to_owned())
-                        .unwrap_or_default()
-                };
-                if !submitted_cmd.is_empty() {
-                    term.record_submitted_command(prompt_abs_line, raw_prompt_text, submitted_cmd);
+                    let submitted_cmd = if !self.suggest.screen_line.trim().is_empty() {
+                        self.suggest.screen_line.trim().to_owned()
+                    } else if !self.suggest.line_buf.trim().is_empty() {
+                        self.suggest.line_buf.trim().to_owned()
+                    } else {
+                        raw_prompt_text
+                            .rsplit_once("$ ")
+                            .or_else(|| raw_prompt_text.rsplit_once("# "))
+                            .or_else(|| raw_prompt_text.rsplit_once("% "))
+                            .or_else(|| raw_prompt_text.rsplit_once("> "))
+                            .or_else(|| raw_prompt_text.rsplit_once("❯ "))
+                            .map(|(_, cmd)| cmd.trim().to_owned())
+                            .filter(|cmd| !cmd.is_empty())
+                            .unwrap_or_else(|| {
+                                let trimmed = raw_prompt_text.trim();
+                                if !trimmed.is_empty()
+                                    && !trimmed.ends_with(['$', '#', '%', '>', '❯'])
+                                {
+                                    trimmed.to_owned()
+                                } else {
+                                    String::new()
+                                }
+                            })
+                    };
+                    if !submitted_cmd.is_empty() {
+                        term.record_submitted_command(
+                            prompt_abs_line,
+                            raw_prompt_text,
+                            submitted_cmd,
+                        );
+                    }
                 }
             } else {
                 self.suggest.screen_line.clear();

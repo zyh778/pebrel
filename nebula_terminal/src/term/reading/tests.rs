@@ -596,3 +596,39 @@ fn sticky_command_pins_scrolled_off_command_and_hides_when_visible() {
     assert!(sticky.prompt_text.contains("tail -f app.log"));
     assert_eq!(sticky.prompt_line, 0);
 }
+
+#[test]
+fn multiline_paste_updates_output_start_on_enter_and_supports_hover() {
+    let mut term = terminal(60, 10, 100);
+    let mut stream = StreamProcessor::default();
+    feed(&mut term, &mut stream, b"user@host:~$ df -h /data");
+    // Bracketed paste records initial span at prompt line 0.
+    term.record_submitted_command_span(
+        0,
+        1,
+        "user@host:~$ df -h /data".into(),
+        "df -h /data\nfindmnt -T /data".into(),
+    );
+    feed(&mut term, &mut stream, b"\r\nfindmnt -T /data");
+    // Pressing Enter on line 1 refines output_start to line 2 without creating a duplicate entry.
+    term.record_submitted_command_span(
+        0,
+        2,
+        "user@host:~$ df -h /data".into(),
+        "df -h /data\nfindmnt -T /data".into(),
+    );
+    feed(&mut term, &mut stream, b"\r\nFilesystem Size Used\r\n/dev/sda1 3.6T 3.4T\r\n");
+
+    // Hovering on line 1 (still part of the pasted command) does not match output; line 2 & 3 do.
+    assert!(term.hovered_command_at(ReadingPoint { line: 1, column: 0 }).is_none());
+    let hovered = term
+        .hovered_command_at(ReadingPoint { line: 2, column: 0 })
+        .expect("hovering multiline output should find command");
+    assert_eq!(hovered.command, "df -h /data\nfindmnt -T /data");
+    let (_, span, _) = term.any_command_output(hovered.id).expect("extracts multiline output");
+    let chunk = term.reading_chunk(span, None, 4096, 4096).unwrap();
+    let text = display_text(&chunk);
+    assert!(text.contains("Filesystem Size Used"), "got: {text:?}");
+    assert!(text.contains("/dev/sda1 3.6T 3.4T"), "got: {text:?}");
+    assert!(!text.contains("findmnt -T /data"), "got: {text:?}");
+}

@@ -531,12 +531,10 @@ impl NebulaWorkspace {
     pub(super) fn sidebar_group_control(&self, cx: &mut Context<'_, Self>) -> gpui::AnyElement {
         let language = crate::gpui_shell::config::ui_language(cx);
         let label = language.text(Message::ChromeTabGroupingLabel);
-        let grouping = self.sidebar_tab_layout.grouping;
         let open = self.sidebar_tab_layout.menu.is_some();
         let trigger_bounds = self.sidebar_tab_layout.trigger_bounds.clone();
         let palette = cx.theme();
         let ink = palette.foreground;
-        let chrome = crate::gpui_shell::theme::tab_bar_background(cx);
         let hover_group: SharedString = "sidebar-filter-hover".into();
         let icon = gpui::svg()
             .path(crate::gpui_shell::assets::nav::TAB_GROUPING)
@@ -567,20 +565,7 @@ impl NebulaWorkspace {
                 cx.stop_propagation();
                 this.toggle_sidebar_group_menu(window, cx);
             }))
-            .child(icon)
-            .when(grouping != SidebarGrouping::None, |button| {
-                button.child(
-                    div()
-                        .absolute()
-                        .top(px(4.0))
-                        .right(px(4.0))
-                        .size(px(10.0))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(chrome)
-                        .bg(palette.primary),
-                )
-            });
+            .child(icon);
         div()
             .id("sidebar-filter-hit-area")
             .size(px(SIDEBAR_HEADER_ACTION))

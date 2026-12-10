@@ -568,6 +568,8 @@ pub struct TerminalView {
     completed_at: Option<std::time::Instant>,
     /// 上一次看门狗观察到的任务状态，用来认出「刚刚进入完成」这个边沿。
     last_task_state: Option<crate::runtime_api::RuntimeTaskState>,
+    /// 多行/多条粘贴命令的待确认边界：(起始提示行, 提示行摘要文本, 粘贴命令正文)。
+    pub(super) pending_multiline_paste: Option<(usize, String, String)>,
     /// BEL 视觉闪烁：整 pane 盖一层前景 12%，约 150ms。
     pub(super) bell_flash: bool,
     bell_flash_epoch: u64,
@@ -1334,12 +1336,44 @@ impl TerminalView {
     fn paste_now_impl(&mut self, text: &str, emit: bool, cx: &mut Context<Self>) {
         let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
         self.capture_native_paste_submission(&normalized, cx);
+        let mode = self.term_mode();
+        if !mode.intersects(TermMode::ALT_SCREEN | TermMode::VI) && normalized.contains('\r') {
+            let pasted_lines: Vec<&str> =
+                normalized.split('\r').map(str::trim).filter(|line| !line.is_empty()).collect();
+            if !pasted_lines.is_empty() {
+                if let Some(session) = &self.session {
+                    let mut term = session.term.lock();
+                    let prompt_abs_line = term.nebula_cursor_abs_line();
+                    let raw_prompt = term.reading_line_text(prompt_abs_line).unwrap_or_default();
+                    let raw_prompt_trimmed = raw_prompt.trim_end();
+                    let first_line = pasted_lines[0];
+                    let prompt_summary = if raw_prompt_trimmed.is_empty() {
+                        first_line.to_owned()
+                    } else {
+                        format!("{raw_prompt_trimmed} {first_line}")
+                    };
+                    let pasted_cmd = pasted_lines.join("\n");
+                    term.record_submitted_command_span(
+                        prompt_abs_line,
+                        prompt_abs_line.saturating_add(1),
+                        prompt_summary.clone(),
+                        pasted_cmd.clone(),
+                    );
+                    if mode.contains(TermMode::BRACKETED_PASTE) {
+                        self.pending_multiline_paste =
+                            Some((prompt_abs_line, prompt_summary, pasted_cmd));
+                    } else {
+                        self.pending_multiline_paste = None;
+                    }
+                }
+            }
+        }
         // 行镜像吃粘贴的字面文本；多行/控制字符由引擎侧作废（与旧壳
         // `nebula_input_text` 的防注入契约一致）。
-        if !self.term_mode().contains(TermMode::ALT_SCREEN) {
+        if !mode.contains(TermMode::ALT_SCREEN) {
             crate::display::nebula_input_text(&mut self.suggest, &normalized);
         }
-        let bytes = if self.term_mode().contains(TermMode::BRACKETED_PASTE) {
+        let bytes = if mode.contains(TermMode::BRACKETED_PASTE) {
             let mut b = b"\x1b[200~".to_vec();
             // 过滤粘贴内容里的收尾哨兵，防止注入截断。
             b.extend_from_slice(normalized.replace("\x1b[201~", "").as_bytes());
@@ -1362,6 +1396,9 @@ impl TerminalView {
         }
         let mods = &ks.modifiers;
         let plain_mods = !mods.control && !mods.alt && !mods.platform;
+        if mods.control && matches!(ks.key.as_str(), "c" | "d" | "u") {
+            self.pending_multiline_paste = None;
+        }
         match ks.key.as_str() {
             "enter" if keymap::preserves_enter_modifiers(ks, mode) => {
                 crate::display::nebula_clear_line(&mut self.suggest);

@@ -4,6 +4,38 @@ Every release entry is provided in English and Simplified Chinese.
 
 每个版本条目均同时提供英文和简体中文说明。
 
+## 2.4.5 - 2026-12-10
+
+### English
+
+This release of `zyh778/pebrel` improves terminal output hover detection so multi-line commands and pasted multi-command blocks reliably display the Copy Output and Ask AI buttons, and removes the circular indicator dot from the sidebar tab-grouping icon. Release packages are built for Windows x64 and Linux x64 (Preview).
+
+#### Improved
+
+- Fixed Copy Output and Ask AI hover buttons not appearing after submitting multi-line commands (such as backslash-continued commands) or pasting multi-line / multi-command blocks (including bracketed paste followed by Enter).
+- Removed the circular active indicator dot overlaid on the top-right corner of the sidebar tab-grouping filter icon.
+
+### 中文
+
+`zyh778/pebrel` 本版本修复了终端输入多行命令或一次粘贴多条命令时悬停不显示「复制本次输出」与「询问 AI」按钮的问题，并移除了侧边栏分组/筛选图标右上角的圆形指示小圆点。本版本仅构建并发布 Windows x64 与 Linux x64（Preview）安装包。
+
+#### 改进
+
+- 修复终端输入多行指令（如反斜杠续行）或一次粘贴多条指令（含括号粘贴后按回车确认）时，悬停输出区域不弹出「复制本次输出」和「询问 AI」按钮的问题。
+- 移除侧边栏顶部标签分组/筛选图标右上角的圆形小圆点标记。
+
+### Contributors
+
+[@zyh778](https://github.com/zyh778)
+
+**SHA256**
+
+- `Pebrel-v2.4.5-linux-x64-preview.AppImage`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.5-linux-x64-preview.deb`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.5-linux-x64-preview.tar.gz`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.5-windows-x64.zip`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.5-windows-x64-setup.exe`: `PENDING FINAL BUILD`
+
 ## 2.4.4 - 2026-12-09
 
 ### English

@@ -400,6 +400,22 @@ impl<T> Term<T> {
         prompt_text: String,
         command: String,
     ) {
+        self.record_submitted_command_span(
+            prompt_line,
+            prompt_line.saturating_add(1),
+            prompt_text,
+            command,
+        );
+    }
+
+    /// 通用命令提交边界（支持多行/多条粘贴命令，显式指定输出起始行，并在同一提示行回车确认时原地更新）。
+    pub fn record_submitted_command_span(
+        &mut self,
+        prompt_line: usize,
+        output_start_line: usize,
+        prompt_text: String,
+        command: String,
+    ) {
         if self.mode.contains(TermMode::ALT_SCREEN) {
             return;
         }
@@ -412,15 +428,20 @@ impl<T> Term<T> {
         } else {
             prompt_text.trim().to_owned()
         };
+        let output_start =
+            ReadingPoint { line: output_start_line.max(prompt_line.saturating_add(1)), column: 0 };
+        if let Some(active) = &mut self.reading.active_fallback {
+            if active.prompt_line == prompt_line {
+                active.prompt_text = prompt_text;
+                active.command = command;
+                active.output_start = output_start;
+                return;
+            }
+        }
         self.finish_active_fallback(ReadingPoint { line: prompt_line, column: 0 });
         let id = self.reading.alloc_id();
-        self.reading.active_fallback = Some(ActiveFallback {
-            id,
-            prompt_line,
-            prompt_text,
-            command,
-            output_start: ReadingPoint { line: prompt_line.saturating_add(1), column: 0 },
-        });
+        self.reading.active_fallback =
+            Some(ActiveFallback { id, prompt_line, prompt_text, command, output_start });
     }
 
     fn finish_active_fallback(&mut self, end: ReadingPoint) {

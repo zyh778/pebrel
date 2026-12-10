@@ -462,6 +462,7 @@ impl TerminalView {
             last_command_failed: false,
             completed_at: None,
             last_task_state: None,
+            pending_multiline_paste: None,
             bell_flash: false,
             bell_flash_epoch: 0,
         };
