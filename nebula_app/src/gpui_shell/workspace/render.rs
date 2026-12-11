@@ -17,7 +17,8 @@ impl Render for NebulaWorkspace {
         // 「各写一份」，主题在这一帧中途换掉就会出现半旧半新的卡缝。
         let card_style = crate::gpui_shell::theme::PaneCardStyle::current(cx);
         let window_backdrop = self.window_backdrop.clone();
-        let draw_file_divider = self.side_panel.open;
+        let ai_chat_fullscreen = self.ai_chat_fullscreen_active();
+        let draw_file_divider = self.side_panel.open && !ai_chat_fullscreen;
         self.dismiss_hidden_sidebar_group_menu(window, cx);
         self.cancel_hidden_split_drag(cx);
         let sidebar_logo_target_px =
@@ -84,7 +85,8 @@ impl Render for NebulaWorkspace {
         let sidebar_collapsed =
             self.settings_restore_sidebar_collapsed.unwrap_or(self.sidebar_collapsed);
         let wallpaper_left_sidebar =
-            (!top_tabs && !reader_focus && !sidebar_collapsed).then_some(self.sidebar_width);
+            (!top_tabs && !reader_focus && !ai_chat_fullscreen && !sidebar_collapsed)
+                .then_some(self.sidebar_width);
         let wallpaper_right_sidebar = self.details_panel_visible_width(window, cx);
         let workspace_strip = self.window_backdrop.wallpaper.update(cx, |strip, cx| {
             strip.configure(wallpaper_left_sidebar, wallpaper_right_sidebar, window, cx)
@@ -315,11 +317,23 @@ impl Render for NebulaWorkspace {
                     .flex_row()
                     .flex_1()
                     .min_h_0()
-                    .when(!top_tabs && !settings_active && !reader_focus, |row| {
-                        row.child(self.render_sidebar_slot(cx))
-                    })
+                    .when(
+                        !top_tabs && !settings_active && !reader_focus && !ai_chat_fullscreen,
+                        |row| row.child(self.render_sidebar_slot(cx)),
+                    )
                     .child(if settings_active {
                         div().flex_1().min_w_0().children(content).into_any_element()
+                    } else if ai_chat_fullscreen {
+                        let chat = self.ensure_ai_chat_panel(window, cx);
+                        div()
+                            .id("ai-chat-fullscreen-surface")
+                            .debug_selector(|| "ai-chat-fullscreen-surface".to_owned())
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .bg(cx.theme().background)
+                            .child(chat)
+                            .into_any_element()
                     } else {
                         // 终端卡（一体化外壳）：唯一的结构分界。圆角、卡缝、投影、
                         // 竖线四项全部来自 `PaneCardStyle`（主题默认叠用户覆盖），
@@ -395,7 +409,7 @@ impl Render for NebulaWorkspace {
                             )
                             .into_any_element()
                     })
-                    .when(!settings_active && !reader_focus, |row| {
+                    .when(!settings_active && !reader_focus && !ai_chat_fullscreen, |row| {
                         row.child(self.render_side_panel_slot(window, cx))
                     }),
             )

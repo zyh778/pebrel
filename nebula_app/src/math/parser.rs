@@ -191,9 +191,40 @@ fn normalize_ascii_math_arrows(source: &str) -> Cow<'_, str> {
 /// Anything else passes through untouched, so an unsupported command still
 /// fails the parse and keeps its source literal.
 fn substitute_unsupported_presentation(source: &str) -> Cow<'_, str> {
-    if ![r"\boxed", r"\tag", r"\label", r"\ref", r"\eqref", r"\leftroot", r"\uproot"]
-        .iter()
-        .any(|command| source.contains(command))
+    if ![
+        r"\*",
+        r"\boxed",
+        r"\tag",
+        r"\label",
+        r"\ref",
+        r"\eqref",
+        r"\leftroot",
+        r"\uproot",
+        r"\operatorname*",
+        r"\bm",
+        r"\mbox",
+        r"\hbox",
+        r"\textbf",
+        r"\textit",
+        r"\textrm",
+        r"\texttt",
+        r"\bcancel",
+        r"\xcancel",
+        r"\sout",
+        r"\notag",
+        r"\nonumber",
+        r"\allowbreak",
+        r"\limits",
+        r"\nolimits",
+        r"\strut",
+        r"\mathstrut",
+        r"\phantom",
+        r"\hphantom",
+        r"\vphantom",
+        r"\vspace",
+    ]
+    .iter()
+    .any(|command| source.contains(command))
     {
         return Cow::Borrowed(source);
     }
@@ -207,22 +238,42 @@ fn substitute_unsupported_presentation(source: &str) -> Cow<'_, str> {
             + source[name_start..]
                 .find(|character: char| !character.is_ascii_alphabetic())
                 .unwrap_or(source.len() - name_start);
+        if name_end == name_start && source[name_start..].starts_with('*') {
+            // Markdown/LLM output frequently escapes `*` inside superscripts
+            // (e.g. `o_{\text{sat}}^{\*}`), which pulldown-latex rejects.
+            output.push_str(&source[cursor..command]);
+            output.push('*');
+            cursor = name_start + 1;
+            continue;
+        }
         let name = &source[name_start..name_end];
         if matches!(name, "leftroot" | "uproot") {
             output.push_str(&source[cursor..command]);
             cursor = root_adjustment_end(source, name_end);
             continue;
         }
+        if matches!(
+            name,
+            "notag" | "nonumber" | "allowbreak" | "limits" | "nolimits" | "strut" | "mathstrut"
+        ) {
+            output.push_str(&source[cursor..command]);
+            cursor = name_end;
+            continue;
+        }
 
-        let starred = name == "tag" && source[name_end..].starts_with('*');
+        let starred = matches!(name, "tag" | "operatorname") && source[name_end..].starts_with('*');
         let argument_at = name_end + usize::from(starred);
         let (prefix, suffix, keep_argument) = match name {
             "boxed" => ("", "", true),
             "tag" if starred => (r"\quad ", "", true),
             "tag" => (r"\quad(", ")", true),
-            "label" => ("", "", false),
+            "label" | "phantom" | "hphantom" | "vphantom" | "vspace" => ("", "", false),
             "ref" => (r"\text{", "}", true),
             "eqref" => (r"\text{(", ")}", true),
+            "operatorname" if starred => (r"\operatorname{", "}", true),
+            "bm" => (r"\boldsymbol{", "}", true),
+            "mbox" | "hbox" | "textbf" | "textit" | "textrm" | "texttt" => (r"\text{", "}", true),
+            "bcancel" | "xcancel" | "sout" => (r"\cancel{", "}", true),
             // Every other command passes through. An empty name is an escaped
             // character whose second `char` must be consumed here, or `\\`
             // would be rescanned as the start of a command.
@@ -1339,5 +1390,26 @@ mod tests {
 
         assert!(!has_unscoped_line_break(r"\begin{matrix}a\\b\end{matrix}"));
         assert!(has_unscoped_line_break(r"\begin{matrix}a\\b\end{matrix}\\c"));
+    }
+
+    #[test]
+    fn llm_presentation_and_escaped_asterisk_formulas_parse() {
+        let formula = parse_formula_source(
+            r"\boxed{\ o_{\text{sat}}^{\*}=\ln(2^{25}-1)\approx 17.3287\ }",
+            true,
+            DEFAULT_LIMITS,
+        )
+        .expect("boxed formula with escaped superscript asterisk must parse");
+        assert!(formula.event_count > 0);
+
+        for sample in [
+            r"\operatorname*{argmin}_{x} \bm{x}",
+            r"\sum\limits_{i=1}^{n} \mbox{term}_i \notag",
+            r"\textbf{loss} = \bcancel{x} + \phantom{y}",
+        ] {
+            let parsed = parse_formula_source(sample, true, DEFAULT_LIMITS)
+                .unwrap_or_else(|err| panic!("expected `{sample}` to parse, got {err:?}"));
+            assert!(parsed.event_count > 0);
+        }
     }
 }

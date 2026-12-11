@@ -30,6 +30,7 @@ pub(super) struct DetailsPanelState {
     transition: u64,
     monitor: monitor::MonitorPanel,
     pub(super) ai_chat_open: bool,
+    pub(super) ai_chat_fullscreen: bool,
     ai_chat: Option<(Entity<AiChatPanel>, Subscription)>,
 }
 
@@ -46,6 +47,7 @@ impl Default for DetailsPanelState {
             transition: 0,
             monitor: monitor::MonitorPanel::default(),
             ai_chat_open: false,
+            ai_chat_fullscreen: false,
             ai_chat: None,
         }
     }
@@ -59,7 +61,7 @@ fn panel_width(preferred: f32, available: f32) -> f32 {
 }
 
 impl NebulaWorkspace {
-    fn ensure_ai_chat_panel(
+    pub(super) fn ensure_ai_chat_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -73,9 +75,17 @@ impl NebulaWorkspace {
             window,
             |workspace, _, event: &AiChatPanelEvent, window, cx| match event {
                 AiChatPanelEvent::OpenProviderSettings => {
+                    workspace.set_ai_chat_fullscreen(false, cx);
                     workspace.open_provider_settings(window, cx);
                 },
+                AiChatPanelEvent::ToggleFullscreen => {
+                    workspace.toggle_ai_chat_fullscreen(cx);
+                },
+                AiChatPanelEvent::ExitFullscreen => {
+                    workspace.set_ai_chat_fullscreen(false, cx);
+                },
                 AiChatPanelEvent::SendCodeToTerminal(code) => {
+                    workspace.set_ai_chat_fullscreen(false, cx);
                     workspace.insert_text_into_active_terminal(code.clone(), window, cx);
                 },
                 AiChatPanelEvent::SavedCommandAdded { name, group_name } => {
@@ -144,6 +154,32 @@ impl NebulaWorkspace {
         }
     }
 
+    pub(super) fn ai_chat_fullscreen_active(&self) -> bool {
+        self.side_panel.open
+            && self.details_panel.ai_chat_open
+            && self.details_panel.ai_chat_fullscreen
+            && !self.settings_open
+    }
+
+    pub(super) fn set_ai_chat_fullscreen(&mut self, fullscreen: bool, cx: &mut Context<Self>) {
+        if self.details_panel.ai_chat_fullscreen == fullscreen {
+            return;
+        }
+        self.details_panel.ai_chat_fullscreen = fullscreen;
+        if fullscreen {
+            self.details_panel.resize = None;
+        }
+        if let Some((panel, _)) = &self.details_panel.ai_chat {
+            panel.update(cx, |chat, cx| chat.set_fullscreen(fullscreen, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_ai_chat_fullscreen(&mut self, cx: &mut Context<Self>) {
+        let next = !self.details_panel.ai_chat_fullscreen;
+        self.set_ai_chat_fullscreen(next, cx);
+    }
+
     pub(super) fn select_ai_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = self.ensure_ai_chat_panel(window, cx);
         panel.update(cx, |chat, cx| chat.refresh_providers(window, cx));
@@ -187,6 +223,7 @@ impl NebulaWorkspace {
 
     /// 右侧监控入口复用既有面板开关；选中状态和后台任务同步切换。
     fn select_monitor(&mut self, kind: monitor::Kind, cx: &mut Context<Self>) {
+        self.set_ai_chat_fullscreen(false, cx);
         self.details_panel.ai_chat_open = false;
         self.details_panel.monitor.select(Some(kind));
         self.details_panel.section = None;
@@ -203,6 +240,7 @@ impl NebulaWorkspace {
         view: crate::display::side_panel::PanelView,
         cx: &mut Context<Self>,
     ) {
+        self.set_ai_chat_fullscreen(false, cx);
         self.details_panel.ai_chat_open = false;
         self.details_panel.monitor.select(None);
         if !self.side_panel.open {
@@ -257,6 +295,7 @@ impl NebulaWorkspace {
         self.side_panel.toggle(view);
         self.file_tree_menu = None;
         if !self.side_panel.open {
+            self.set_ai_chat_fullscreen(false, cx);
             cx.notify();
             return;
         }
@@ -374,7 +413,9 @@ impl NebulaWorkspace {
             .aria_label(label)
             .tooltip(label)
             .on_click(cx.listener(|this, _, _, cx| {
-                if this.reader_focus_active(cx) {
+                if this.ai_chat_fullscreen_active() {
+                    this.set_ai_chat_fullscreen(false, cx);
+                } else if this.reader_focus_active(cx) {
                     this.clear_reader_focus(cx);
                     if !this.side_panel.open {
                         this.toggle_side_panel(this.side_panel.view, cx);
@@ -395,6 +436,7 @@ impl NebulaWorkspace {
         if !self.side_panel.open {
             self.toggle_side_panel(self.side_panel.view, cx);
         }
+        self.set_ai_chat_fullscreen(false, cx);
         self.details_panel.ai_chat_open = false;
         self.details_panel.monitor.select(None);
         self.details_panel.section = Some(section);
@@ -672,7 +714,11 @@ impl NebulaWorkspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !self.side_panel.open || self.reader_focus_active(cx) || self.settings_open {
+        if !self.side_panel.open
+            || self.reader_focus_active(cx)
+            || self.ai_chat_fullscreen_active()
+            || self.settings_open
+        {
             return None;
         }
         let width = if self.details_panel.resize.is_some() {
@@ -724,7 +770,11 @@ impl NebulaWorkspace {
     }
 
     pub(super) fn details_panel_visible_width(&self, window: &Window, cx: &App) -> Option<f32> {
-        if !self.side_panel.open || self.settings_open || self.reader_focus_active(cx) {
+        if !self.side_panel.open
+            || self.settings_open
+            || self.reader_focus_active(cx)
+            || self.ai_chat_fullscreen_active()
+        {
             return None;
         }
         let width = if self.details_panel.resize.is_some() {

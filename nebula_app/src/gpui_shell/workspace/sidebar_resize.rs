@@ -62,6 +62,7 @@ impl NebulaWorkspace {
         if self.sidebar_collapsed
             || self.settings_open
             || self.reader_focus_active(cx)
+            || self.ai_chat_fullscreen_active()
             || self.tabs_position == nebula_settings::TabsPositionName::Top
             || !crate::gpui_shell::config::panel_resize(cx)
         {

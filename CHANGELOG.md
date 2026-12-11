@@ -4,6 +4,44 @@ Every release entry is provided in English and Simplified Chinese.
 
 每个版本条目均同时提供英文和简体中文说明。
 
+## 2.4.6 - 2026-12-11
+
+### English
+
+This release of `zyh778/pebrel` fixes intermittent LaTeX math formatting fallbacks in AI Chat responses and adds a fullscreen mode for the AI Chat panel. Release packages are built for Windows x64 and Linux x64 (Preview).
+
+#### Added
+
+- Added a fullscreen toggle button to the AI Chat header bar so you can expand AI conversations across the workspace with a centered reading layout, and exit fullscreen with the toggle button or `Esc`.
+
+#### Fixed
+
+- Fixed AI Chat math formulas occasionally falling back to raw LaTeX code boxes when replies contain escaped asterisks (such as `\*` in superscripts), starred `\operatorname*`, `\bm`, `\mbox`/`\textbf` text variants, layout hints (`\limits`, `\notag`, `\phantom`), or single-line/indented `\[ ... \]` display math blocks.
+
+### 中文
+
+`zyh778/pebrel` 本版本修复了 AI 对话回复中数学公式偶发回退为原始 LaTeX 代码块的问题，并为 AI 对话面板新增了全屏模式。本版本仅构建并发布 Windows x64 与 Linux x64（Preview）安装包。
+
+#### 新增
+
+- 为 AI 对话面板顶部栏新增全屏切换按钮，可将对话区扩展至整个工作区并以居中宽栏排版阅读，支持再次点击或按 `Esc` 退出全屏。
+
+#### 修复
+
+- 修复 AI 回复中出现转义星号（如上标 `\*`）、`\operatorname*`、`\bm`、`\mbox`/`\textbf` 文本命令、排版提示命令（`\limits`、`\notag`、`\phantom`）以及单行或缩进的 `\[ ... \]` 块级公式时，偶发解析失败并退化为灰色原始 LaTeX 代码块的问题。
+
+### Contributors
+
+[@zyh778](https://github.com/zyh778)
+
+**SHA256**
+
+- `Pebrel-v2.4.6-linux-x64-preview.AppImage`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.6-linux-x64-preview.deb`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.6-linux-x64-preview.tar.gz`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.6-windows-x64.zip`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.6-windows-x64-setup.exe`: `PENDING FINAL BUILD`
+
 ## 2.4.5 - 2026-12-10
 
 ### English

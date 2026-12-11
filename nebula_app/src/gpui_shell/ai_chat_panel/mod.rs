@@ -41,6 +41,8 @@ const SYSTEM_PROMPT: &str = "You are a concise, accurate technical assistant int
 
 pub enum AiChatPanelEvent {
     OpenProviderSettings,
+    ToggleFullscreen,
+    ExitFullscreen,
     SendCodeToTerminal(String),
     SavedCommandAdded { name: String, group_name: Option<String> },
 }
@@ -154,6 +156,7 @@ pub struct AiChatPanel {
     selected_model: String,
     thinking: ThinkingLevel,
     show_history: bool,
+    fullscreen: bool,
     model_select: Entity<SelectState<SearchableVec<ModelSelectItem>>>,
     syncing_model_select: bool,
     composer_input: Entity<InputState>,
@@ -270,6 +273,7 @@ impl AiChatPanel {
             selected_model,
             thinking,
             show_history: false,
+            fullscreen: false,
             model_select,
             syncing_model_select: false,
             composer_input,
@@ -282,6 +286,13 @@ impl AiChatPanel {
 
     pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer_input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    pub fn set_fullscreen(&mut self, fullscreen: bool, cx: &mut Context<Self>) {
+        if self.fullscreen != fullscreen {
+            self.fullscreen = fullscreen;
+            cx.notify();
+        }
     }
 
     pub fn refresh_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -736,15 +747,42 @@ impl AiChatPanel {
                     ),
             )
             .child(
-                Button::new("ai-chat-open-settings")
-                    .debug_selector(|| "ai-chat-open-settings".to_owned())
-                    .ghost()
-                    .size(px(28.0))
-                    .icon(Icon::new(IconName::Settings).size(px(14.0)))
-                    .tooltip(language.text(Message::AiChatConfigureProviders))
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(AiChatPanelEvent::OpenProviderSettings);
-                    })),
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("ai-chat-fullscreen-toggle")
+                            .debug_selector(|| "ai-chat-fullscreen-toggle".to_owned())
+                            .ghost()
+                            .size(px(28.0))
+                            .icon(
+                                Icon::new(if self.fullscreen {
+                                    IconName::Minimize
+                                } else {
+                                    IconName::Maximize
+                                })
+                                .size(px(14.0)),
+                            )
+                            .tooltip(language.text(if self.fullscreen {
+                                Message::EditorExitFullscreen
+                            } else {
+                                Message::EditorFullscreen
+                            }))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(AiChatPanelEvent::ToggleFullscreen);
+                            })),
+                    )
+                    .child(
+                        Button::new("ai-chat-open-settings")
+                            .debug_selector(|| "ai-chat-open-settings".to_owned())
+                            .ghost()
+                            .size(px(28.0))
+                            .icon(Icon::new(IconName::Settings).size(px(14.0)))
+                            .tooltip(language.text(Message::AiChatConfigureProviders))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(AiChatPanelEvent::OpenProviderSettings);
+                            })),
+                    ),
             );
 
         v_flex()
@@ -845,7 +883,14 @@ impl AiChatPanel {
             .min_h_0()
             .w_full()
             .overflow_y_scrollbar()
-            .child(v_flex().w_full().p_2().gap_1().children(rows))
+            .child(
+                v_flex()
+                    .w_full()
+                    .when(self.fullscreen, |col| col.max_w(px(920.0)).mx_auto())
+                    .p_2()
+                    .gap_1()
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -866,6 +911,7 @@ impl AiChatPanel {
                 .child(
                     v_flex()
                         .w_full()
+                        .when(self.fullscreen, |col| col.max_w(px(920.0)).mx_auto())
                         .p_4()
                         .gap_3()
                         .items_start()
@@ -1117,7 +1163,16 @@ impl AiChatPanel {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
-                    .child(v_flex().w_full().p_2p5().gap_2p5().children(rendered_cards)),
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .when(self.fullscreen, |col| {
+                                col.max_w(px(920.0)).mx_auto().px_6().py_4()
+                            })
+                            .when(!self.fullscreen, |col| col.p_2p5())
+                            .gap_2p5()
+                            .children(rendered_cards),
+                    ),
             )
             .child(gpui_component::scroll::Scrollbar::vertical(&self.scroll_handle))
             .into_any_element()
@@ -1184,51 +1239,52 @@ impl AiChatPanel {
                     .children(thinking_pills),
             );
 
-        v_flex()
-            .w_full()
-            .flex_shrink_0()
-            .p_2p5()
-            .gap_2()
-            .border_t_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .w_full()
-                    .h(px(76.0))
-                    .debug_selector(|| "ai-chat-composer-input".to_owned())
-                    .child(Input::new(&self.composer_input).h_full()),
-            )
-            .child(model_row)
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(thinking_group)
-                    .child(if is_streaming {
-                        Button::new("ai-chat-stop")
-                            .debug_selector(|| "ai-chat-stop".to_owned())
-                            .danger()
-                            .small()
-                            .label(language.text(Message::AiChatStop))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.stop_streaming(cx);
-                            }))
-                    } else {
-                        Button::new("ai-chat-send")
-                            .debug_selector(|| "ai-chat-send".to_owned())
-                            .primary()
-                            .small()
-                            .disabled(prompt_empty)
-                            .icon(Icon::new(IconName::ArrowUp).size(px(14.0)))
-                            .label(language.text(Message::AiChatSend))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.send_prompt(window, cx);
-                            }))
-                    }),
-            )
+        let composer_height = if self.fullscreen { px(96.0) } else { px(76.0) };
+        div().w_full().flex_shrink_0().border_t_1().border_color(theme.border).child(
+            v_flex()
+                .w_full()
+                .when(self.fullscreen, |col| col.max_w(px(920.0)).mx_auto().px_6().py_3())
+                .when(!self.fullscreen, |col| col.p_2p5())
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .h(composer_height)
+                        .debug_selector(|| "ai-chat-composer-input".to_owned())
+                        .child(Input::new(&self.composer_input).h_full()),
+                )
+                .child(model_row)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(thinking_group)
+                        .child(if is_streaming {
+                            Button::new("ai-chat-stop")
+                                .debug_selector(|| "ai-chat-stop".to_owned())
+                                .danger()
+                                .small()
+                                .label(language.text(Message::AiChatStop))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_streaming(cx);
+                                }))
+                        } else {
+                            Button::new("ai-chat-send")
+                                .debug_selector(|| "ai-chat-send".to_owned())
+                                .primary()
+                                .small()
+                                .disabled(prompt_empty)
+                                .icon(Icon::new(IconName::ArrowUp).size(px(14.0)))
+                                .label(language.text(Message::AiChatSend))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_prompt(window, cx);
+                                }))
+                        }),
+                ),
+        )
     }
 }
 
@@ -1240,6 +1296,15 @@ impl Render for AiChatPanel {
             .id("ai-chat-panel")
             .debug_selector(|| "ai-chat-panel".to_owned())
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if this.fullscreen
+                    && event.keystroke.modifiers == gpui::Modifiers::default()
+                    && event.keystroke.key == "escape"
+                {
+                    cx.emit(AiChatPanelEvent::ExitFullscreen);
+                    cx.stop_propagation();
+                }
+            }))
             .size_full()
             .min_w_0()
             .min_h_0()

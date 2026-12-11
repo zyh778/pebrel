@@ -225,12 +225,15 @@ fn normalize_math_delimiters(source: &str) -> NormalizedSource {
             offset += 2;
             continue;
         }
-        if !no_closing_display
-            && remaining.starts_with(r"\[")
-            && (offset == 0 || source.as_bytes()[offset - 1] == b'\n')
-        {
+        let at_line_start = offset == 0
+            || source[..offset]
+                .rsplit('\n')
+                .next()
+                .is_some_and(|prefix| prefix.bytes().all(|byte| matches!(byte, b' ' | b'\t')));
+        if !no_closing_display && remaining.starts_with(r"\[") && at_line_start {
             let opening_end = remaining.find('\n').unwrap_or(remaining.len());
-            if remaining[..opening_end].trim() == r"\[" {
+            let opening_line = &remaining[..opening_end];
+            if opening_line.trim() == r"\[" {
                 let body_start = offset + opening_end;
                 let mut closing_start = body_start;
                 for line in source[body_start..].split_inclusive('\n') {
@@ -250,6 +253,20 @@ fn normalize_math_delimiters(source: &str) -> NormalizedSource {
                     continue;
                 }
                 no_closing_display = true;
+            } else if let Some(closing) = opening_line[2..].rfind(r"\]") {
+                let body = opening_line[2..2 + closing].trim();
+                let trailing = opening_line[2 + closing + 2..].trim();
+                if !body.is_empty()
+                    && trailing.is_empty()
+                    && !body.contains("$$")
+                    && !body.contains('`')
+                {
+                    result.push_str("$$\n");
+                    result.push_str(body);
+                    result.push_str("\n$$");
+                    offset += opening_end;
+                    continue;
+                }
             }
         } else if offset >= inline_search_after && remaining.starts_with(r"\(") {
             let line_end = remaining.find('\n').unwrap_or(remaining.len());
@@ -470,5 +487,23 @@ mod tests {
         assert!(english.starts_with("Network images"));
         assert_ne!(english, chinese);
         assert!(!english.contains("private.png") && !chinese.contains("private.png"));
+    }
+
+    #[test]
+    fn single_line_and_indented_bracket_display_math_normalize_to_dollar_blocks() {
+        let single_line = prepare(r"\[ o_{\text{sat}}^{\*} = \ln(2^{25}-1) \]");
+        assert!(
+            single_line.markdown.contains("$$\no_{\\text{sat}}^{\\*} = \\ln(2^{25}-1)\n$$"),
+            "unexpected markdown: {}",
+            single_line.markdown
+        );
+
+        let indented = prepare("1. Derivation:\n   \\[\n   y = \\sigma(o)\n   \\]\n");
+        assert!(
+            indented.markdown.contains("$$"),
+            "expected indented display math to normalize: {}",
+            indented.markdown
+        );
+        assert!(!indented.markdown.contains(r"\["));
     }
 }
