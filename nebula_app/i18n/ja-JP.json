@@ -1303,7 +1303,7 @@
     "directories": "ディレクトリ履歴",
     "commands": "保存済みコマンドと履歴",
     "fonts": "カスタムフォント",
-    "background_media": "背景メディアとシェーダー",
+    "background_media": "背景・シェーダー",
     "ai_providers": "AI プロバイダー"
   },
   "ai_hooks": {
@@ -1425,7 +1425,7 @@
     "mismatch": "2 つのパスワードが一致しません。",
     "choose_contents": "バックアップする項目",
     "choose_contents_hint": "よく使う項目が選択されています。バックアップのたびに変更できます。",
-    "excluded": "SSH 秘密鍵やストレージパスワードは含まれません。AI API キーは「AI プロバイダー」を選択した場合のみ暗号化アーカイブに含まれます。",
+    "excluded": "SSH鍵・保存先パスワード除外。APIキーは選択時暗号化。",
     "next": "次へ",
     "back": "戻る",
     "check_next": "接続を確認して続行",
@@ -1433,9 +1433,9 @@
     "finish_later": "完了（後でバックアップ）",
     "browse": "参照…",
     "credential_hint": "完了時にシステムの資格情報ストアに保存されます。保存済みの資格情報を使う場合は空欄のままにします。",
-    "appearance_hint": "外観設定・カスタムテーマ・フォントサイズ・透明度",
-    "terminal_hint": "シェル・設定スクリプト・端末プロファイル・プラグイン・レイアウト",
-    "assistant_hint": "AI アシスタント設定・チャット履歴・エージェント検出設定",
+    "appearance_hint": "設定・テーマ・文字・透明度",
+    "terminal_hint": "シェル・スクリプト・プラグイン",
+    "assistant_hint": "設定・履歴・エージェント規則",
     "sync_hint": "同期先のアドレスとオプション（保存済みパスワードを除く）",
     "fonts_hint": "インポートしたフォントによりバックアップが大きくなる場合があります",
     "hosts_hint": "保存済みのホストアドレスと接続プロファイル",
@@ -1480,8 +1480,8 @@
     "undo": "元に戻す",
     "undone": "復元を元に戻しました。復元前のファイルに戻しました。",
     "selection_save_failed": "バックアップは完了しましたが、選択内容を保存できませんでした: {error}",
-    "background_media_hint": "壁紙・動画ファイルとカスタム WGSL/GLSL シェーダー",
-    "ai_providers_hint": "AI プロバイダー設定・モデル一覧と暗号化された API キー",
+    "background_media_hint": "壁紙・動画・シェーダー",
+    "ai_providers_hint": "接続先・モデル・暗号化キー",
     "select_all": "すべて選択"
   },
   "mobile": {

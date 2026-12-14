@@ -1727,7 +1727,7 @@
     "directories": "Directory history",
     "commands": "Commands and history",
     "fonts": "Custom fonts",
-    "background_media": "Background media & shaders",
+    "background_media": "Backgrounds & shaders",
     "ai_providers": "AI providers"
   },
   "ai_hooks": {
@@ -1921,7 +1921,7 @@
     "mismatch": "The two passwords do not match.",
     "choose_contents": "What should be backed up?",
     "choose_contents_hint": "Common items are selected. You can change these each time you back up.",
-    "excluded": "SSH private keys and storage passwords are never included. AI API keys are encrypted inside the archive only when AI providers is selected.",
+    "excluded": "SSH keys & storage passwords excluded. AI keys encrypt when selected.",
     "next": "Next",
     "back": "Back",
     "check_next": "Check connection and continue",
@@ -1929,9 +1929,9 @@
     "finish_later": "Finish, back up later",
     "browse": "Browse…",
     "credential_hint": "Saved to the system credential store on completion. Leave blank to use the stored credential.",
-    "appearance_hint": "Settings, custom themes, font size, and opacity",
-    "terminal_hint": "Shell, config scripts, terminal profiles, plugins, and layouts",
-    "assistant_hint": "AI assistant preferences, chat history, and agent detection",
+    "appearance_hint": "Settings, themes, font, opacity",
+    "terminal_hint": "Shell, scripts, profiles, plugins",
+    "assistant_hint": "Preferences, chats, agent rules",
     "sync_hint": "Sync addresses and options, without stored passwords",
     "fonts_hint": "Imported fonts can make backups larger",
     "hosts_hint": "Saved host addresses and connection profiles",
@@ -1991,8 +1991,8 @@
     "interval_half_day": "12h",
     "interval_daily": "Daily",
     "interval_weekly": "Weekly",
-    "background_media_hint": "Wallpapers, videos, and custom WGSL/GLSL shaders",
-    "ai_providers_hint": "AI provider endpoints, models, and encrypted API keys",
+    "background_media_hint": "Wallpapers, videos, shaders",
+    "ai_providers_hint": "Providers, models, encrypted keys",
     "select_all": "Select all"
   },
   "mobile": {

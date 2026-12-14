@@ -1727,7 +1727,7 @@
     "directories": "目录历史",
     "commands": "命令与历史",
     "fonts": "自定义字体",
-    "background_media": "背景图与着色器",
+    "background_media": "背景与着色器",
     "ai_providers": "AI 供应商"
   },
   "ai_hooks": {
@@ -1921,7 +1921,7 @@
     "mismatch": "两次输入的密码不一致。",
     "choose_contents": "备份哪些内容",
     "choose_contents_hint": "默认选了常用的几项。以后每次点「立即备份」时还能再改。",
-    "excluded": "不包含 SSH 私钥与云存储密码。仅当勾选「AI 供应商」时，AI API 密钥会随归档一起端到端加密备份。",
+    "excluded": "不含 SSH 私钥与存储密码；AI 密钥勾选时加密。",
     "next": "下一步",
     "back": "上一步",
     "check_next": "检查连接并继续",
@@ -1929,9 +1929,9 @@
     "finish_later": "完成，稍后备份",
     "browse": "浏览…",
     "credential_hint": "完成后写入系统凭据管理器；留空则使用已保存的凭据。",
-    "appearance_hint": "所有外观设置、自定义主题、字号与透明度",
-    "terminal_hint": "Shell、配置脚本、终端配置、插件与工作区布局",
-    "assistant_hint": "AI 助手偏好、对话历史与 Agent 探测配置",
+    "appearance_hint": "设置、主题、字号与透明度",
+    "terminal_hint": "Shell、脚本、插件与布局",
+    "assistant_hint": "偏好、对话历史与探测规则",
     "sync_hint": "云同步的地址与选项，不含存储的密码",
     "fonts_hint": "会让每份备份变大",
     "hosts_hint": "已保存的主机地址与连接配置",
@@ -1991,8 +1991,8 @@
     "interval_half_day": "12 小时",
     "interval_daily": "每天",
     "interval_weekly": "每周",
-    "background_media_hint": "背景图片、动态壁纸与自定义着色器文件",
-    "ai_providers_hint": "AI 供应商地址、模型配置与加密保存的 API 密钥",
+    "background_media_hint": "壁纸、视频与着色器",
+    "ai_providers_hint": "供应商、模型与加密密钥",
     "select_all": "全选"
   },
   "mobile": {
