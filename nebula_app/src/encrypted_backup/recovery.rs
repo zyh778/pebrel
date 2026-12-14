@@ -5,12 +5,20 @@ use super::*;
 pub(crate) struct RestorePoint {
     pub path: PathBuf,
     names: Vec<String>,
+    credential_targets: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct OriginalFile {
     name: String,
     bytes: Option<Vec<u8>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecoverySnapshot {
+    files: Vec<OriginalFile>,
+    #[serde(default)]
+    credentials: Vec<providers::OriginalProviderCredential>,
 }
 
 fn read_original(root: &Path, name: &str) -> Result<OriginalFile, String> {
@@ -50,14 +58,37 @@ pub(crate) fn restore_selected(
     selection: BackupSelection,
     passphrase: &str,
 ) -> Result<RestorePoint, String> {
-    restore_selected_at(crate::platform::dirs::data_dir(), archive, selection, passphrase)
+    restore_selected_with_creds(
+        crate::platform::dirs::data_dir(),
+        archive,
+        selection,
+        passphrase,
+        &providers::OsCredentialBackend,
+    )
 }
 
+#[cfg(test)]
 fn restore_selected_at(
     root: &Path,
     archive: &BackupArchive,
     selection: BackupSelection,
     passphrase: &str,
+) -> Result<RestorePoint, String> {
+    restore_selected_with_creds(
+        root,
+        archive,
+        selection,
+        passphrase,
+        &providers::OsCredentialBackend,
+    )
+}
+
+fn restore_selected_with_creds(
+    root: &Path,
+    archive: &BackupArchive,
+    selection: BackupSelection,
+    passphrase: &str,
+    creds: &dyn providers::CredentialBackend,
 ) -> Result<RestorePoint, String> {
     validate_archive(archive)?;
     let categories: HashSet<_> = selection.categories().collect();
@@ -67,15 +98,29 @@ fn restore_selected_at(
     let mut selected = archive.clone();
     selected.entries.retain(|entry| categories.contains(&entry.category));
     selected.manifest.categories.retain(|category| categories.contains(category));
-    let originals = selected
-        .entries
-        .iter()
-        .map(|entry| read_original(root, &entry.name))
-        .collect::<Result<Vec<_>, _>>()?;
-    // 精确保存原字节和“不存在”状态：撤回不能丢掉本机 SSH 偏好或留下恢复新建的文件。
+
+    let mut target_names = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in &selected.entries {
+        if !is_virtual_entry(&entry.name) && seen.insert(entry.name.clone()) {
+            target_names.push(entry.name.clone());
+        }
+    }
+    for extra in media::affected_files(&selected) {
+        if seen.insert(extra.clone()) {
+            target_names.push(extra);
+        }
+    }
+
+    let originals =
+        target_names.iter().map(|name| read_original(root, name)).collect::<Result<Vec<_>, _>>()?;
+    let original_credentials = providers::snapshot_originals(creds, &selected)?;
+
+    let snapshot = RecoverySnapshot { files: originals, credentials: original_credentials };
+    // 精确保存原字节、原凭据和“不存在”状态：撤回不能丢掉本机偏好或留下恢复新建的文件。
     // 恢复点只在本机加密落盘，不经过会过滤凭据字段的可分享备份收集器。
     let plaintext = zeroize::Zeroizing::new(
-        serde_json::to_vec(&originals)
+        serde_json::to_vec(&snapshot)
             .map_err(|error| format!("serialize recovery point: {error}"))?,
     );
     let packet = encrypt_bytes(&plaintext, passphrase)?;
@@ -88,29 +133,56 @@ fn restore_selected_at(
         .map_err(|error| format!("create recovery directory: {error}"))?;
     crate::atomic_file::write(&path, &packet)
         .map_err(|error| format!("save recovery point: {error}"))?;
-    if let Err(error) = restore_to(root, &selected) {
-        return match write_originals(root, &originals) {
-            Ok(()) => Err(error),
-            Err(rollback) => Err(format!("{error}; {rollback}; recovery: {}", path.display())),
+    if let Err(error) = restore_to_with_creds(root, &selected, creds) {
+        let file_rb = write_originals(root, &snapshot.files);
+        let cred_rb = providers::write_originals(creds, &snapshot.credentials);
+        return match (file_rb, cred_rb) {
+            (Ok(()), Ok(())) => Err(error),
+            (Err(rb), _) | (_, Err(rb)) => {
+                Err(format!("{error}; {rb}; recovery: {}", path.display()))
+            },
         };
     }
-    Ok(RestorePoint { path, names: originals.into_iter().map(|file| file.name).collect() })
+    Ok(RestorePoint {
+        path,
+        names: snapshot.files.into_iter().map(|file| file.name).collect(),
+        credential_targets: snapshot.credentials.into_iter().map(|cred| cred.target).collect(),
+    })
 }
 
 pub(crate) fn undo(point: &RestorePoint, passphrase: &str) -> Result<(), String> {
-    undo_at(crate::platform::dirs::data_dir(), point, passphrase)
+    undo_with_creds(
+        crate::platform::dirs::data_dir(),
+        point,
+        passphrase,
+        &providers::OsCredentialBackend,
+    )
 }
 
+#[cfg(test)]
 fn undo_at(root: &Path, point: &RestorePoint, passphrase: &str) -> Result<(), String> {
+    undo_with_creds(root, point, passphrase, &providers::OsCredentialBackend)
+}
+
+fn undo_with_creds(
+    root: &Path,
+    point: &RestorePoint,
+    passphrase: &str,
+    creds: &dyn providers::CredentialBackend,
+) -> Result<(), String> {
     let packet = fs::read(&point.path).map_err(|error| format!("read recovery point: {error}"))?;
     let plaintext = decrypt_bytes(&packet, passphrase)?;
-    let originals: Vec<OriginalFile> = serde_json::from_slice(&plaintext)
+    let snapshot: RecoverySnapshot = serde_json::from_slice(&plaintext)
         .map_err(|error| format!("invalid recovery point: {error}"))?;
     // 只接受该次已验证恢复操作拥有的目标集合，外部导入文件不能借撤回扩展白名单。
-    if originals.iter().map(|file| &file.name).ne(point.names.iter()) {
+    if snapshot.files.iter().map(|file| &file.name).ne(point.names.iter())
+        || snapshot.credentials.iter().map(|c| &c.target).ne(point.credential_targets.iter())
+    {
         return Err("recovery target mismatch".into());
     }
-    write_originals(root, &originals)
+    write_originals(root, &snapshot.files)?;
+    providers::write_originals(creds, &snapshot.credentials)?;
+    Ok(())
 }
 
 #[cfg(test)]

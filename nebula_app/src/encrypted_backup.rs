@@ -2,8 +2,9 @@
 //!
 //! This module deliberately does not discover files by walking the user's home
 //! directory. The allowlist below is the security boundary for both export and
-//! import. In particular, AI session stores, environment variables, SSH key
-//! material, and credential stores are never read or written here.
+//! import. SSH key material and backup/sync storage passwords are never read or
+//! written here; AI provider credentials are only included inside the encrypted
+//! archive when the user explicitly selects `BackupCategory::AiProviders`.
 
 use std::collections::HashSet;
 use std::fs;
@@ -13,6 +14,8 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use serde::{Deserialize, Serialize};
 
+mod media;
+mod providers;
 pub(crate) mod recovery;
 
 const MAGIC: &[u8; 8] = b"PEBRBAK1";
@@ -25,9 +28,11 @@ const KEY_LEN: usize = 32;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BackupCategory {
     Appearance,
+    BackgroundMedia,
     Config,
     Ssh,
     Sync,
+    AiProviders,
     Assistant,
     Session,
     DirectoryHistory,
@@ -40,9 +45,13 @@ pub(crate) enum BackupCategory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupSelection {
     pub appearance: bool,
+    #[serde(default)]
+    pub background_media: bool,
     pub config: bool,
     pub ssh: bool,
     pub sync: bool,
+    #[serde(default)]
+    pub ai_providers: bool,
     pub assistant: bool,
     pub session: bool,
     pub directory_history: bool,
@@ -54,9 +63,11 @@ impl Default for BackupSelection {
     fn default() -> Self {
         Self {
             appearance: true,
+            background_media: false,
             config: false,
             ssh: false,
             sync: false,
+            ai_providers: false,
             assistant: false,
             session: false,
             directory_history: false,
@@ -67,6 +78,34 @@ impl Default for BackupSelection {
 }
 
 impl BackupSelection {
+    pub(crate) fn all() -> Self {
+        Self {
+            appearance: true,
+            background_media: true,
+            config: true,
+            ssh: true,
+            sync: true,
+            ai_providers: true,
+            assistant: true,
+            session: true,
+            directory_history: true,
+            command_history: true,
+            fonts: true,
+        }
+    }
+
+    pub(crate) fn recommended() -> Self {
+        Self::from_categories([
+            BackupCategory::Appearance,
+            BackupCategory::BackgroundMedia,
+            BackupCategory::Config,
+            BackupCategory::AiProviders,
+            BackupCategory::Assistant,
+            BackupCategory::Ssh,
+            BackupCategory::Session,
+        ])
+    }
+
     pub(crate) fn is_empty(self) -> bool {
         self.categories().next().is_none()
     }
@@ -74,9 +113,11 @@ impl BackupSelection {
     pub(crate) fn set(&mut self, category: BackupCategory, enabled: bool) {
         *match category {
             BackupCategory::Appearance => &mut self.appearance,
+            BackupCategory::BackgroundMedia => &mut self.background_media,
             BackupCategory::Config => &mut self.config,
             BackupCategory::Ssh => &mut self.ssh,
             BackupCategory::Sync => &mut self.sync,
+            BackupCategory::AiProviders => &mut self.ai_providers,
             BackupCategory::Assistant => &mut self.assistant,
             BackupCategory::Session => &mut self.session,
             BackupCategory::DirectoryHistory => &mut self.directory_history,
@@ -96,9 +137,11 @@ impl BackupSelection {
     pub(crate) fn categories(self) -> impl Iterator<Item = BackupCategory> {
         [
             (self.appearance, BackupCategory::Appearance),
+            (self.background_media, BackupCategory::BackgroundMedia),
             (self.config, BackupCategory::Config),
             (self.ssh, BackupCategory::Ssh),
             (self.sync, BackupCategory::Sync),
+            (self.ai_providers, BackupCategory::AiProviders),
             (self.assistant, BackupCategory::Assistant),
             (self.session, BackupCategory::Session),
             (self.directory_history, BackupCategory::DirectoryHistory),
@@ -143,7 +186,9 @@ impl BackupArchive {
             .categories
             .iter()
             .map(|category| {
-                let entries = self.entries.iter().filter(|entry| entry.category == *category);
+                let entries = self.entries.iter().filter(|entry| {
+                    entry.category == *category && !media::is_virtual_entry(&entry.name)
+                });
                 let (files, bytes) = entries.fold((0, 0), |(files, bytes), entry| {
                     (files + 1, bytes + entry.bytes.len() as u64)
                 });
@@ -231,16 +276,31 @@ fn decrypt_bytes(packet: &[u8], passphrase: &str) -> Result<zeroize::Zeroizing<V
 }
 
 pub(crate) fn collect(selection: BackupSelection) -> Result<BackupArchive, String> {
-    collect_from(crate::platform::dirs::data_dir(), selection)
+    collect_from_with_creds(
+        crate::platform::dirs::data_dir(),
+        selection,
+        &providers::OsCredentialBackend,
+    )
 }
 
+#[cfg(test)]
 fn collect_from(root: &Path, selection: BackupSelection) -> Result<BackupArchive, String> {
+    collect_from_with_creds(root, selection, &providers::OsCredentialBackend)
+}
+
+fn collect_from_with_creds(
+    root: &Path,
+    selection: BackupSelection,
+    creds: &dyn providers::CredentialBackend,
+) -> Result<BackupArchive, String> {
     let mut entries = Vec::new();
     for category in selection.categories() {
         match category {
             BackupCategory::Appearance => {
-                add_file(root, category, "nebula_settings.txt", &mut entries, filter_settings)?
+                add_file(root, category, "nebula_settings.txt", &mut entries, filter_settings)?;
+                add_directory(root, category, "themes", &mut entries)?;
             },
+            BackupCategory::BackgroundMedia => media::collect_media(root, &mut entries)?,
             BackupCategory::Config => {
                 for name in [
                     "nebula.luau",
@@ -252,13 +312,20 @@ fn collect_from(root: &Path, selection: BackupSelection) -> Result<BackupArchive
                 ] {
                     add_file(root, category, name, &mut entries, identity)?;
                 }
+                add_directory(root, category, "plugins", &mut entries)?;
+                add_directory(root, category, "recipes", &mut entries)?;
             },
             BackupCategory::Ssh => add_sanitized_ssh(root, &mut entries)?,
             BackupCategory::Sync => {
                 add_file(root, category, "nebula_sync.txt", &mut entries, identity)?
             },
+            BackupCategory::AiProviders => {
+                providers::collect_providers(root, creds, &mut entries)?;
+            },
             BackupCategory::Assistant => {
-                add_file(root, category, "nebula_assistant.txt", &mut entries, identity)?
+                add_file(root, category, "nebula_assistant.txt", &mut entries, identity)?;
+                add_file(root, category, "pebrel_ai_chats.json", &mut entries, identity)?;
+                add_directory(root, category, "agent-detection", &mut entries)?;
             },
             BackupCategory::Session => {
                 add_file(root, category, "session.json", &mut entries, identity)?
@@ -274,7 +341,7 @@ fn collect_from(root: &Path, selection: BackupSelection) -> Result<BackupArchive
                     add_file(root, category, file_name, &mut entries, identity)?;
                 }
             },
-            BackupCategory::Fonts => add_fonts(root, &mut entries)?,
+            BackupCategory::Fonts => add_directory(root, category, "fonts", &mut entries)?,
         }
     }
     Ok(BackupArchive {
@@ -366,15 +433,27 @@ fn add_sanitized_ssh(root: &Path, entries: &mut Vec<BackupEntry>) -> Result<(), 
     Ok(())
 }
 
-fn add_fonts(root: &Path, entries: &mut Vec<BackupEntry>) -> Result<(), String> {
-    let fonts = root.join("fonts");
-    if !fonts.exists() {
+fn add_directory(
+    root: &Path,
+    category: BackupCategory,
+    subdir: &str,
+    entries: &mut Vec<BackupEntry>,
+) -> Result<(), String> {
+    let dir = root.join(subdir);
+    if !dir.is_dir() {
         return Ok(());
     }
-    let mut stack = vec![fonts.clone()];
+    let mut stack = vec![dir];
     while let Some(directory) = stack.pop() {
-        for item in fs::read_dir(directory).map_err(|error| format!("read fonts: {error}"))? {
-            let path = item.map_err(|error| format!("read fonts entry: {error}"))?.path();
+        let mut items: Vec<PathBuf> = fs::read_dir(&directory)
+            .map_err(|error| format!("read {subdir}: {error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read {subdir} entry: {error}"))?
+            .into_iter()
+            .map(|entry| entry.path())
+            .collect();
+        items.sort();
+        for path in items {
             if path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -382,18 +461,21 @@ fn add_fonts(root: &Path, entries: &mut Vec<BackupEntry>) -> Result<(), String> 
             {
                 continue;
             }
-            let metadata =
-                fs::symlink_metadata(&path).map_err(|error| format!("font metadata: {error}"))?;
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|error| format!("{subdir} metadata: {error}"))?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
             if metadata.is_dir() {
                 stack.push(path);
             } else if metadata.is_file() {
                 let name = path
                     .strip_prefix(root)
-                    .map_err(|_| "font path escaped data directory".to_owned())?;
+                    .map_err(|_| format!("{subdir} path escaped data directory"))?;
                 entries.push(BackupEntry {
-                    category: BackupCategory::Fonts,
+                    category,
                     name: name.to_string_lossy().replace('\\', "/"),
-                    bytes: fs::read(path).map_err(|error| format!("read font: {error}"))?,
+                    bytes: fs::read(path).map_err(|error| format!("read {subdir}: {error}"))?,
                 });
             }
         }
@@ -401,23 +483,43 @@ fn add_fonts(root: &Path, entries: &mut Vec<BackupEntry>) -> Result<(), String> 
     Ok(())
 }
 
+fn is_virtual_entry(name: &str) -> bool {
+    media::is_virtual_entry(name) || providers::is_virtual_entry(name)
+}
+
 /// Authenticate the complete encrypted packet before writing any entry.
 pub(crate) fn restore(packet: &[u8], passphrase: &str) -> Result<(), String> {
     let archive = open(packet, passphrase)?;
-    restore_to(crate::platform::dirs::data_dir(), &archive)
+    restore_to_with_creds(
+        crate::platform::dirs::data_dir(),
+        &archive,
+        &providers::OsCredentialBackend,
+    )
 }
 
+#[cfg(test)]
 fn restore_to(root: &Path, archive: &BackupArchive) -> Result<(), String> {
+    restore_to_with_creds(root, archive, &providers::OsCredentialBackend)
+}
+
+fn restore_to_with_creds(
+    root: &Path,
+    archive: &BackupArchive,
+    creds: &dyn providers::CredentialBackend,
+) -> Result<(), String> {
     validate_archive(archive)?;
-    let paths = archive
-        .entries
+    let disk_entries: Vec<&BackupEntry> =
+        archive.entries.iter().filter(|entry| !is_virtual_entry(&entry.name)).collect();
+    let paths = disk_entries
         .iter()
         .map(|entry| restore_path(root, &entry.name))
         .collect::<Result<Vec<_>, _>>()?;
-    for (entry, path) in archive.entries.iter().zip(paths) {
+    for (entry, path) in disk_entries.into_iter().zip(paths) {
         crate::atomic_file::write(&path, &entry.bytes)
             .map_err(|error| format!("restore {}: {error}", entry.name))?;
     }
+    media::apply_manifest(root, archive)?;
+    providers::restore_credentials(creds, archive)?;
     Ok(())
 }
 
@@ -467,11 +569,13 @@ fn validate_archive(archive: &BackupArchive) -> Result<(), String> {
         safe_path(Path::new("."), &entry.name)?;
         let allowed = match entry.category {
             BackupCategory::Appearance => {
-                canonical == "pebrel_settings.txt"
-                    && filter_settings(entry.bytes.clone()) == entry.bytes
+                (canonical == "pebrel_settings.txt"
+                    && filter_settings(entry.bytes.clone()) == entry.bytes)
+                    || (canonical.starts_with("themes/") && canonical.len() > "themes/".len())
             },
+            BackupCategory::BackgroundMedia => media::validate_entry(canonical, &entry.bytes),
             BackupCategory::Config => {
-                matches!(
+                (matches!(
                     canonical,
                     "pebrel.luau"
                         | "pebrel.lua"
@@ -480,13 +584,22 @@ fn validate_archive(archive: &BackupArchive) -> Result<(), String> {
                         | "pebrel.yaml"
                         | "terminal_profiles.json"
                 ) && (entry.name != "terminal_profiles.json"
-                    || serde_json::from_slice::<serde_json::Value>(&entry.bytes).is_ok())
+                    || serde_json::from_slice::<serde_json::Value>(&entry.bytes).is_ok()))
+                    || (canonical.starts_with("plugins/") && canonical.len() > "plugins/".len())
+                    || (canonical.starts_with("recipes/") && canonical.len() > "recipes/".len())
             },
             BackupCategory::Ssh => {
                 entry.name == "ssh_profiles.json" && ssh_is_sanitized(&entry.bytes)
             },
             BackupCategory::Sync => canonical == "pebrel_sync.txt",
-            BackupCategory::Assistant => canonical == "pebrel_assistant.txt",
+            BackupCategory::AiProviders => providers::validate_entry(canonical, &entry.bytes),
+            BackupCategory::Assistant => {
+                canonical == "pebrel_assistant.txt"
+                    || (canonical == "pebrel_ai_chats.json"
+                        && serde_json::from_slice::<serde_json::Value>(&entry.bytes).is_ok())
+                    || (canonical.starts_with("agent-detection/")
+                        && canonical.len() > "agent-detection/".len())
+            },
             BackupCategory::Session => entry.name == "session.json",
             BackupCategory::DirectoryHistory => entry.name == "directory_history.json",
             BackupCategory::CommandHistory => {
@@ -522,8 +635,30 @@ fn ssh_is_sanitized(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
     use super::*;
     use tempfile::tempdir;
+
+    #[derive(Default)]
+    struct MemoryCredentials(RefCell<BTreeMap<String, Vec<u8>>>);
+
+    impl providers::CredentialBackend for MemoryCredentials {
+        fn load_secret(&self, target: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.borrow().get(target).cloned())
+        }
+
+        fn store_secret(&self, target: &str, bytes: &[u8]) -> Result<(), String> {
+            self.0.borrow_mut().insert(target.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn delete_secret(&self, target: &str) -> Result<(), String> {
+            self.0.borrow_mut().remove(target);
+            Ok(())
+        }
+    }
 
     fn archive() -> BackupArchive {
         BackupArchive {
@@ -548,6 +683,16 @@ mod tests {
 
         let empty = BackupSelection { appearance: false, ..selection };
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn old_backup_selection_json_deserializes_with_defaults() {
+        let old_json = r#"{"appearance":true,"config":true,"ssh":false,"sync":false,"assistant":false,"session":false,"directory_history":false,"command_history":false,"fonts":false}"#;
+        let parsed: BackupSelection = serde_json::from_str(old_json).unwrap();
+        assert!(parsed.appearance);
+        assert!(parsed.config);
+        assert!(!parsed.background_media);
+        assert!(!parsed.ai_providers);
     }
 
     #[test]
@@ -639,6 +784,101 @@ mod tests {
         assert_eq!(
             collected.entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
             vec!["pebrel.lua", "terminal_profiles.json"]
+        );
+    }
+
+    #[test]
+    fn background_media_and_shaders_roundtrip_and_rewrite_settings_paths() {
+        let source = tempdir().unwrap();
+        let external = tempdir().unwrap();
+        let external_bg = external.path().join("hero-wallpaper.png");
+        let external_shader = external.path().join("custom.wgsl");
+        fs::write(&external_bg, b"png-bytes-1234").unwrap();
+        fs::write(&external_shader, b"@fragment fn main() {}").unwrap();
+        fs::write(
+            source.path().join("pebrel_settings.txt"),
+            format!(
+                "theme=dark\nbackground_image={}\nbackground_wgsl_path={}\n",
+                external_bg.display(),
+                external_shader.display()
+            ),
+        )
+        .unwrap();
+
+        let selection = BackupSelection::from_categories([
+            BackupCategory::Appearance,
+            BackupCategory::BackgroundMedia,
+        ]);
+        let archive = collect_from(source.path(), selection).unwrap();
+        let packet = seal(&archive, "correct horse").unwrap();
+        let opened = open(&packet, "correct horse").unwrap();
+
+        let destination = tempdir().unwrap();
+        restore_to(destination.path(), &opened).unwrap();
+
+        let restored_bg = destination.path().join("wallpapers/hero-wallpaper.png");
+        let restored_shader = destination.path().join("shaders/custom.wgsl");
+        assert_eq!(fs::read(&restored_bg).unwrap(), b"png-bytes-1234");
+        assert_eq!(fs::read(&restored_shader).unwrap(), b"@fragment fn main() {}");
+        assert!(!destination.path().join(media::MANIFEST_ENTRY).exists());
+
+        let restored_settings =
+            fs::read_to_string(destination.path().join("pebrel_settings.txt")).unwrap();
+        let raw = nebula_settings::RawSettings::from_text(&restored_settings);
+        assert_eq!(raw.value("background_image"), Some(restored_bg.to_string_lossy().as_ref()));
+        assert_eq!(
+            raw.value("background_wgsl_path"),
+            Some(restored_shader.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn ai_providers_and_credentials_roundtrip_without_writing_plaintext_keys_to_disk() {
+        let source = tempdir().unwrap();
+        let mut store = crate::ai_providers::ProviderStore::default();
+        let mut provider = crate::ai_providers::AiProvider::preset(
+            crate::ai_providers::ProviderKind::OpenAi,
+            "custom-1",
+        );
+        provider.enabled = true;
+        provider.api_key_set = true;
+        store.active_id = "custom-1".into();
+        store.providers.push(provider);
+        fs::write(
+            source.path().join("pebrel_providers.json"),
+            serde_json::to_vec_pretty(&store).unwrap(),
+        )
+        .unwrap();
+
+        let source_creds = MemoryCredentials::default();
+        source_creds
+            .0
+            .borrow_mut()
+            .insert("Pebrel/AI/custom-1".into(), b"sk-test-secret-key".to_vec());
+        source_creds
+            .0
+            .borrow_mut()
+            .insert("Pebrel/AI/custom-1/auth".into(), br#"{"token":"tok"}"#.to_vec());
+
+        let selection = BackupSelection::from_categories([BackupCategory::AiProviders]);
+        let archive = collect_from_with_creds(source.path(), selection, &source_creds).unwrap();
+        let packet = seal(&archive, "correct horse").unwrap();
+        assert!(!packet.windows(17).any(|w| w == b"sk-test-secret-key"));
+
+        let opened = open(&packet, "correct horse").unwrap();
+        let destination = tempdir().unwrap();
+        let dest_creds = MemoryCredentials::default();
+        restore_to_with_creds(destination.path(), &opened, &dest_creds).unwrap();
+
+        assert!(destination.path().join("pebrel_providers.json").is_file());
+        assert!(!destination.path().join(providers::CREDENTIALS_ENTRY).exists());
+        assert_eq!(
+            dest_creds.0.borrow().get("Pebrel/AI/custom-1").map(Vec::as_slice),
+            Some(b"sk-test-secret-key".as_slice())
+        );
+        assert_eq!(
+            dest_creds.0.borrow().get("Pebrel/AI/custom-1/auth").map(Vec::as_slice),
+            Some(br#"{"token":"tok"}"#.as_slice())
         );
     }
 

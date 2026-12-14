@@ -1194,13 +1194,7 @@ pub fn run_scheduled_backup_if_due(
     };
     let mut selection = cfg.selection;
     if selection.is_empty() {
-        selection = crate::encrypted_backup::BackupSelection::from_categories([
-            crate::encrypted_backup::BackupCategory::Appearance,
-            crate::encrypted_backup::BackupCategory::Config,
-            crate::encrypted_backup::BackupCategory::Assistant,
-            crate::encrypted_backup::BackupCategory::Ssh,
-            crate::encrypted_backup::BackupCategory::Session,
-        ]);
+        selection = crate::encrypted_backup::BackupSelection::recommended();
     }
     let archive = crate::encrypted_backup::collect(selection)?;
     let packet = crate::encrypted_backup::seal(&archive, &passphrase)?;

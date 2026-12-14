@@ -30,9 +30,15 @@ const PROVIDERS: [(BackupProtocol, bool, Message, Message, &'static str); 5] = [
     ),
 ];
 
-const CONTENTS: [(BackupCategory, Message, Message); 9] = [
+const CONTENTS: [(BackupCategory, Message, Message); 11] = [
     (BackupCategory::Appearance, Message::CloudAppearance, Message::BackupFlowAppearanceHint),
+    (
+        BackupCategory::BackgroundMedia,
+        Message::CloudBackgroundMedia,
+        Message::BackupFlowBackgroundMediaHint,
+    ),
     (BackupCategory::Config, Message::CloudTerminal, Message::BackupFlowTerminalHint),
+    (BackupCategory::AiProviders, Message::CloudAiProviders, Message::BackupFlowAiProvidersHint),
     (BackupCategory::Assistant, Message::CloudAssistant, Message::BackupFlowAssistantHint),
     (BackupCategory::Sync, Message::CloudSync, Message::BackupFlowSyncHint),
     (BackupCategory::Fonts, Message::CloudFonts, Message::BackupFlowFontsHint),
@@ -261,6 +267,37 @@ impl SettingsPane {
                         ),
                 ),
             _ => body
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("backup-wizard-select-all")
+                                .debug_selector(|| "backup-select-all".into())
+                                .label(l.text(Message::BackupFlowSelectAll))
+                                .map(|button| {
+                                    crate::gpui_shell::widgets::settings_button(button, false, cx)
+                                })
+                                .disabled(self.backup_busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.backup_selection = BackupSelection::all();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("backup-wizard-defaults")
+                                .label(l.text(Message::BackupFlowDefaults))
+                                .map(|button| {
+                                    crate::gpui_shell::widgets::settings_button(button, false, cx)
+                                })
+                                .disabled(self.backup_busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.backup_selection = recommended();
+                                    cx.notify();
+                                })),
+                        ),
+                )
                 .child(self.backup_content_picker(true, false, cx))
                 .child(caption(l.text(Message::BackupFlowExcluded), cx)),
         };
@@ -427,7 +464,7 @@ impl SettingsPane {
             .when(columns, |d| d.flex_row().flex_wrap())
             .when(!columns, |d| d.flex_col());
         for (start, end, title) in
-            [(0, 5, Message::BackupFlowSettings), (5, 9, Message::BackupFlowData)]
+            [(0, 7, Message::BackupFlowSettings), (7, 11, Message::BackupFlowData)]
         {
             let mut group =
                 v_flex().gap_1().min_w(px(220.0)).flex_1().child(caption(l.text(title), cx));

@@ -960,7 +960,14 @@
     "enter": "輸入密碼…",
     "export_hint": "將選取的內容加密為 .pebrel-backup 檔案，即可複製到其他電腦。",
     "import_hint": "選擇 .pebrel-backup 檔案，再以原備份密碼解鎖。",
-    "choose_file": "選擇檔案…"
+    "choose_file": "選擇檔案…",
+    "background_media_hint": "背景圖片、動態桌布與自訂著色器檔案",
+    "ai_providers_hint": "AI 供應商位址、模型設定與加密保存的 API 金鑰",
+    "select_all": "全選",
+    "appearance_hint": "所有外觀設定、自訂主題、字型大小與透明度",
+    "terminal_hint": "Shell、設定腳本、終端設定、外掛與工作區版面",
+    "assistant_hint": "AI 助手偏好、對話歷史與 Agent 偵測設定",
+    "excluded": "不包含 SSH 私鑰與雲端儲存密碼。僅在勾選「AI 供應商」時，AI API 金鑰才會隨封存檔一併端對端加密備份。"
   },
   "cloud": {
     "title": "雲備份",
@@ -1021,7 +1028,9 @@
     "sessions": "工作區中的工作階段",
     "directories": "目錄歷史紀錄",
     "commands": "命令與歷史紀錄",
-    "fonts": "自訂字型"
+    "fonts": "自訂字型",
+    "background_media": "背景圖與著色器",
+    "ai_providers": "AI 供應商"
   },
   "ai_hooks": {
     "announced": "已啟用 AI 回合通知（Claude / Codex / Kimi / Pi / opencode）。移除方式：pebrel setup-ai --remove"

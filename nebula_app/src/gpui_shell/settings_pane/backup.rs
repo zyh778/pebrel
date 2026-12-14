@@ -60,13 +60,7 @@ pub(super) struct BackupUiState {
 }
 
 fn recommended() -> BackupSelection {
-    BackupSelection::from_categories([
-        BackupCategory::Appearance,
-        BackupCategory::Config,
-        BackupCategory::Assistant,
-        BackupCategory::Ssh,
-        BackupCategory::Session,
-    ])
+    BackupSelection::recommended()
 }
 
 impl SettingsPane {
@@ -347,17 +341,7 @@ impl SettingsPane {
         }
         self.backup_ui.summary_loading = true;
         self.backup_ui.summary_error = None;
-        let all = BackupSelection {
-            appearance: true,
-            config: true,
-            ssh: true,
-            sync: true,
-            assistant: true,
-            session: true,
-            directory_history: true,
-            command_history: true,
-            fonts: true,
-        };
+        let all = BackupSelection::all();
         let task = cx
             .background_executor()
             .spawn(async move { archive::collect(all).map(|a| a.summary()) });
@@ -511,9 +495,12 @@ impl SettingsPane {
 
     pub(super) fn reload_after_restore(&mut self, cx: &mut Context<Self>) {
         self.ssh_hosts = crate::gpui_shell::ssh_hosts::SshHostLists::load();
+        self.provider_store = crate::ai_providers::load();
+        self.keymap_binds = nebula_settings::keybind_pairs();
         let (runtime, settings) = crate::gpui_shell::config::Settings::load_current_snapshot(cx);
         self.runtime = runtime;
         cx.set_global(settings);
+        crate::gpui_shell::wallpaper::refresh(cx);
         cx.emit(SettingsPaneEvent::BackupRestored);
         cx.notify();
     }

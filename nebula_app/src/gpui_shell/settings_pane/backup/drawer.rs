@@ -57,7 +57,22 @@ impl SettingsPane {
                 .child(
                     h_flex()
                         .gap_2()
+                        .flex_wrap()
+                        .items_center()
                         .child(div().flex_1().child(l.text(Message::BackupFlowChooseContents)))
+                        .child(
+                            Button::new("backup-select-all")
+                                .debug_selector(|| "backup-select-all".into())
+                                .label(l.text(Message::BackupFlowSelectAll))
+                                .map(|button| {
+                                    crate::gpui_shell::widgets::settings_button(button, false, cx)
+                                })
+                                .disabled(self.backup_busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.backup_selection = BackupSelection::all();
+                                    cx.notify();
+                                })),
+                        )
                         .child(
                             Button::new("backup-defaults")
                                 .label(l.text(Message::BackupFlowDefaults))
@@ -83,10 +98,36 @@ impl SettingsPane {
                     None => String::new(),
                 };
                 body = body.child(caption(source, cx));
-                if self.backup_ui.opened.is_some() {
-                    body.child(caption(l.text(Message::BackupFlowUnselectedUntouched), cx))
-                        .child(self.backup_content_picker(false, true, cx))
-                        .child(caption(l.text(Message::BackupFlowRestoreWarning), cx))
+                if let Some(archive) = self.backup_ui.opened.as_ref() {
+                    let available = BackupSelection::from_categories(
+                        archive.manifest.categories.iter().copied(),
+                    );
+                    body.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                caption(l.text(Message::BackupFlowUnselectedUntouched), cx)
+                                    .flex_1()
+                                    .min_w_0(),
+                            )
+                            .child(
+                                Button::new("backup-restore-select-all")
+                                    .label(l.text(Message::BackupFlowSelectAll))
+                                    .map(|button| {
+                                        crate::gpui_shell::widgets::settings_button(
+                                            button, false, cx,
+                                        )
+                                    })
+                                    .disabled(self.backup_busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.backup_selection = available;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(self.backup_content_picker(false, true, cx))
+                    .child(caption(l.text(Message::BackupFlowRestoreWarning), cx))
                 } else {
                     body.child(self.backup_password_field(cx)).child(
                         Button::new("backup-unlock")
