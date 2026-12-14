@@ -1030,9 +1030,16 @@ __nebula_precmd() {
         # behind when redrawing a wrapped line. Keep the user's locale intact.
         local prompt_mark='❯'
         if (( ${#prompt_mark} != 1 )); then
-            prompt_mark='>'
-        fi
-        if __nebula_bool_on "$(__nebula_setting powerline 1)"; then
+            # Bash 5.3.17+ (Readline 8.3) regressed cursor_bufpos when moving up
+            # onto line 0 in byte-oriented locales (LC_ALL=C) if PS1 contains
+            # invisible \[...\] escapes, leaking trailing SGR bytes ("0m") over
+            # the prompt. Keep byte-oriented prompts free of invisible escapes.
+            if __nebula_bool_on "$(__nebula_setting powerline 1)"; then
+                PS1='> '
+            else
+                PS1='\w > '
+            fi
+        elif __nebula_bool_on "$(__nebula_setting powerline 1)"; then
             # ANSI-16 only: 35=Magenta 提示符（同 PowerShell 侧），主题表决定实际色值。
             PS1='\[\033[35m\]'"$prompt_mark"' \[\033[0m\]'
         else
