@@ -4,6 +4,54 @@ Every release entry is provided in English and Simplified Chinese.
 
 每个版本条目均同时提供英文和简体中文说明。
 
+## 2.4.7 - 2026-12-14
+
+### English
+
+This release of `zyh778/pebrel` upgrades encrypted local and remote backup so you can select, archive, and restore your complete Pebrel configuration—including background images and custom shaders, AI providers with encrypted API keys, themes, plugins, recipes, AI chats, and agent-detection rules—with one-click Select All support, and fixes a Git Bash prompt redraw corruption issue in single-byte locales on Bash 5.3.17+. Release packages are built for Windows x64 and Linux x64 (Preview).
+
+#### Added
+
+- Added full settings backup coverage for background media (local background images and custom shader files), AI providers (including encrypted provider API keys), custom themes, plugins, recipes, AI chats, and agent-detection rules in both local encrypted archives and remote WebDAV/S3 backups.
+- Added a one-click Select All / Clear All toggle to the backup configuration panel and setup wizard, with automatic hot-reload and undo rollback support when restoring full settings.
+
+#### Improved
+
+- Improved backup restoration to preserve and re-link local background images and custom shaders across machines while keeping sensitive credentials encrypted inside the backup archive.
+
+#### Fixed
+
+- Fixed Windows Git Bash wrapped-input backspace redraw corrupting the prompt with trailing SGR bytes (`0m`) in byte-oriented locales (`LC_ALL=C`) on Bash 5.3.17+ / Readline 8.3.
+
+### 中文
+
+`zyh778/pebrel` 本版本全面升级了本地与远程加密备份能力，支持勾选、打包、上传与恢复全部设置项——包括本地背景图与自定义着色器、AI 供应商配置及加密 API Key、自定义主题、插件、命令配方、AI 对话记录与 Agent 检测规则，并新增一键「全选」开关；同时修复了 Windows Git Bash（Bash 5.3.17+）在单字节 locale 下折行退格导致提示符错乱的问题。本版本仅构建并发布 Windows x64 与 Linux x64（Preview）安装包。
+
+#### 新增
+
+- 为本地加密备份与 WebDAV/S3 远程备份新增完整配置项支持，涵盖背景图与自定义着色器文件、AI 供应商配置（含加密保存的 API Key）、自定义主题、插件、命令配方、AI 对话记录及 Agent 检测规则。
+- 在备份设置面板与配置向导中新增一键「全选 / 取消全选」开关，并在恢复全部配置时支持热重载与撤销回滚。
+
+#### 改进
+
+- 优化备份恢复流程，跨设备还原时自动恢复并重新关联本地背景图与自定义着色器文件，同时确保 API Key 等敏感凭据全程保持加密存储。
+
+#### 修复
+
+- 修复 Windows Git Bash 在 Bash 5.3.17+ / Readline 8.3 及单字节 locale（如 `LC_ALL=C`）下退格擦除折行输入时，提示符被截断并残留 `0m` 转义字符的问题。
+
+### Contributors
+
+[@zyh778](https://github.com/zyh778)
+
+**SHA256**
+
+- `Pebrel-v2.4.7-linux-x64-preview.AppImage`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.7-linux-x64-preview.deb`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.7-linux-x64-preview.tar.gz`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.7-windows-x64.zip`: `PENDING FINAL BUILD`
+- `Pebrel-v2.4.7-windows-x64-setup.exe`: `PENDING FINAL BUILD`
+
 ## 2.4.6 - 2026-12-11
 
 ### English
